@@ -145,6 +145,9 @@ typedef struct{
     int clk_dst;
     uint32_t prescaler;
     uint8_t divider;
+    // value of the 8-bit divider assigned to the SCB, giving division by
+    // (clock_div+1). Used as the SPEED_HIGH setting.
+    uint32_t clock_div;
     uint32_t irq_num;
     void* callback;
     void* event_callback;
@@ -164,6 +167,10 @@ typedef struct{
     const char * dev_name;
     uint8_t busid;
     uint8_t cs;
+    // when cs_gpio is set the chip select is driven as a plain GPIO, for
+    // pins that have no SCBx_SELECT alternate function
+    bool    cs_gpio;
+    uint16_t cs_pin;
 } infineon_spidev_def_t;
 
 //rcout definition
@@ -365,6 +372,7 @@ infineon_spi_def_t spi_info{id} = {{        \\
     .clk_dst = PCLK_SCB{SCB}_CLOCK,           \\
     .prescaler = {PRESCALER},                 \\
     .divider = {DIV},                     \\
+    .clock_div = {CLOCK_DIV},                 \\
     .irq_num = scb_{SCB}_interrupt_IRQn,     \\
     .callback = (void*)spi{id}_isr,          \\
     .event_callback = (void*)spi{id}_event_isr,          \\
@@ -373,7 +381,8 @@ infineon_spi_def_t spi_info{id} = {{        \\
 SPIBus spibus{id}(spi_info{id});        \\
 void spi{id}_isr(){{spibus{id}.spi_isr();}} \\
 void spi{id}_event_isr(uint32_t events){{spibus{id}.spi_event_isr(events);}}
-'''.format(SCB=spidata['SCB'], id=spidata['id'], DIV=spidata['DIVIDER'], PRESCALER=spidata['prediv'],mode = spidata['mode']))
+'''.format(SCB=spidata['SCB'], id=spidata['id'], DIV=spidata['DIVIDER'], PRESCALER=spidata['prediv'],
+             CLOCK_DIV=spidata.get('clock_div', 0), mode = spidata['mode']))
 
 
 
@@ -426,6 +435,17 @@ infineon_analog_def_t analogs[] = {{   \\'''.format(len=len(analog)))
 
 
     def write_spidev(self,dev):
+        # a device may either use one of the SCB hardware slave selects
+        # ("address": <index>) or a plain GPIO as chip select ("gpio":
+        # [port, pin]) when the pin has no SCBx_SELECT alternate function
+        if 'gpio' in dev:
+            cs_gpio = 'true'
+            cs_pin = 'MAKE_PIN({port}, {num})'.format(port=dev['gpio'][0], num=dev['gpio'][1])
+            cs = 0
+        else:
+            cs_gpio = 'false'
+            cs_pin = '0'
+            cs = dev['address']
         self.f.write('''
 //add spi device list
 #define SPIDEV_{name}_DEFINITION    \\
@@ -433,8 +453,10 @@ infineon_spidev_def_t spi_dev_{name}{{  \\
     .dev_name = "{name}",     \\
     .busid = {busid},       \\
     .cs = {cs},     \\
+    .cs_gpio = {cs_gpio},     \\
+    .cs_pin = {cs_pin},     \\
 }};
-'''.format(name=dev['name'],busid=dev['busid'],cs=dev['address']))
+'''.format(name=dev['name'],busid=dev['busid'],cs=cs,cs_gpio=cs_gpio,cs_pin=cs_pin))
         self.spilist.append([dev['name']])
 
     

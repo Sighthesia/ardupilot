@@ -33,7 +33,17 @@ public:
     bool init();
     bool deinit();
 
-   bool transfer(uint8_t address, const uint8_t *send, uint8_t *recv, uint32_t len);
+    bool transfer(uint8_t address, const uint8_t *send, uint8_t *recv, uint32_t len);
+
+    /*
+      half duplex transfer of send_len bytes followed by recv_len bytes, used
+      for register accesses. A chip select is either one of the SCB hardware
+      selects (gpio_cs == false) or a plain GPIO (gpio_cs == true).
+     */
+    bool transfer_half_duplex(uint8_t address, bool gpio_cs, uint16_t cs_pin,
+                              const uint8_t *send, uint32_t send_len,
+                              uint8_t *recv, uint32_t recv_len,
+                              uint8_t *recv_in_place = nullptr);
 
     AP_HAL::Semaphore *get_semaphore() { return &bus_lock; }
 
@@ -50,6 +60,8 @@ public:
 
     static void periodic_process(void* pdata);
 private:
+    // clock len bytes out and len bytes in on an already selected chip select
+    bool transfer_raw(CySCB_Type *scb, const uint8_t *send, uint8_t *recv, uint32_t len);
 
     bool _initialised;
     infineon_spi_def_t &_spi_info;
@@ -57,6 +69,13 @@ private:
     cy_stc_scb_spi_context_t spiContext;
     Semaphore bus_lock;
     volatile uint32_t _event;
+
+    // scratch buffers for half duplex transfers. Only touched while this bus
+    // is locked, so one set per bus is enough and it also keeps each bus's
+    // traffic from clobbering another bus that runs in parallel
+    static constexpr uint32_t xfer_buf_len = 255;
+    uint8_t tx_buf[xfer_buf_len];
+    uint8_t rx_buf[xfer_buf_len];
 
     TaskHandle_t task;
     volatile TaskHandle_t waiting_task;
@@ -80,7 +99,7 @@ public:
     bool set_speed(AP_HAL::Device::Speed speed) override;
 
     /* See AP_HAL::Device::transfer() */
-    inline bool transfer(const uint8_t *send, uint32_t send_len,
+    bool transfer(const uint8_t *send, uint32_t send_len,
                   uint8_t *recv, uint32_t recv_len) override;
 
     /* See AP_HAL::SPIDevice::transfer_fullduplex() */
@@ -102,7 +121,6 @@ private:
     SPIBus &_bus;
     infineon_spidev_def_t& dev_info;
     AP_HAL::Device::Speed _speed;
-    constexpr static uint32_t max_spi_trans_len = 255;
 };
 
 class SPIDeviceManager : public AP_HAL::SPIDeviceManager {

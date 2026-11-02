@@ -10,7 +10,20 @@ GPIO::GPIO()
 
 void GPIO::init()
 {
-
+    /*
+      configure the board level GPIO outputs defined by the hwdef. These are
+      owned by generic ArduPilot code (AP_BoardConfig / AP_Notify) which only
+      ever writes them, so the direction has to be set up here.
+     */
+#if defined(HAL_HEATER_GPIO_PIN)
+    // IMU heater: drive it to the off level before the PI controller runs
+    pinMode(HAL_HEATER_GPIO_PIN, HAL_GPIO_OUTPUT);
+    write(HAL_HEATER_GPIO_PIN, !HAL_HEATER_GPIO_ON);
+#endif
+#if defined(HAL_HEATER2_GPIO_PIN)
+    pinMode(HAL_HEATER2_GPIO_PIN, HAL_GPIO_OUTPUT);
+    write(HAL_HEATER2_GPIO_PIN, !HAL_HEATER_GPIO_ON);
+#endif
 }
 
 void GPIO::pinMode(uint8_t pin, uint8_t output)

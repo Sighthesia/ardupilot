@@ -103,6 +103,7 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     */
     console->begin(DEFAULT_SERIAL0_BAUD);
 
+    gpioDriver.init();
     i2cDeviceManager.initialize();
     spiDeviceManager.initialize();
     flashStorage.init();

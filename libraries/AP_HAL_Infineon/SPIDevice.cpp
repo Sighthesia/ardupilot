@@ -79,8 +79,10 @@ bool Infineon::SPIBus::init()
 
     Cy_SCB_SPI_Init((CySCB_Type*)_spi_info.scb, &scb_spi_config, &spiContext);
 
+    // start the bus at the board's nominal clock; a device may still change
+    // it later with set_speed()
     infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
-                        _spi_info.divider, 0);
+                        _spi_info.divider, _spi_info.clock_div);
 
     //enable
     Cy_SCB_SPI_Enable((CySCB_Type*)_spi_info.scb);
@@ -116,8 +118,14 @@ bool Infineon::SPIBus::transfer(uint8_t address, const uint8_t *send, uint8_t *r
     Cy_SCB_SPI_SetActiveSlaveSelect(scb, (cy_en_scb_spi_slave_select_t)address); // 选中片选
     //_event = 0;
 
+    return transfer_raw(scb, send, recv, len);
+}
+
+bool Infineon::SPIBus::transfer_raw(CySCB_Type *scb, const uint8_t *send, uint8_t *recv, uint32_t len)
+{
+
     uint32_t rx_len = 0,tx_len = 0;
-    const uint32_t timeout_us = len + 100U;
+    const uint32_t timeout_us = len * 8 + 200U;
     const uint32_t start_us = AP_HAL::micros();
 
 
@@ -150,6 +158,55 @@ bool Infineon::SPIBus::transfer(uint8_t address, const uint8_t *send, uint8_t *r
     
 
     return true;
+}
+
+/*
+  half duplex transfer: assert the chip select, clock out send_len bytes then
+  clock in recv_len bytes.
+
+  The chip select is either one of the SCB hardware selects, or a plain GPIO
+  for pins that have no SCBx_SELECT alternate function (eg. the BMI088 and
+  ICM42688P chip selects on the UluluDriveDayun board).
+ */
+bool Infineon::SPIBus::transfer_half_duplex(uint8_t address, bool gpio_cs, uint16_t cs_pin,
+                                            const uint8_t *send, uint32_t send_len,
+                                            uint8_t *recv, uint32_t recv_len,
+                                            uint8_t *recv_in_place)
+{
+    const uint32_t total_len = send_len + recv_len;
+    if (total_len > xfer_buf_len || !bus_lock.check_owner()) {
+        return false;
+    }
+
+    // note: send may alias recv_in_place, so snapshot it before the transfer
+    memcpy(tx_buf, send, send_len);
+    memset(&tx_buf[send_len], 0, recv_len);
+
+    CySCB_Type *const scb = (CySCB_Type*)_spi_info.scb;
+
+    if (gpio_cs) {
+        Cy_GPIO_Write(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin), 0);
+    } else {
+        Cy_SCB_SPI_SetActiveSlaveSelect(scb, (cy_en_scb_spi_slave_select_t)address);
+    }
+
+    bool ret = transfer_raw(scb, tx_buf, rx_buf, total_len);
+
+    if (gpio_cs) {
+        Cy_GPIO_Write(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin), 1);
+    }
+
+    if (ret) {
+        if (recv_len > 0) {
+            memcpy(recv, &rx_buf[send_len], recv_len);
+        }
+        if (recv_in_place) {
+            // full duplex with a single buffer: the caller gets the bytes
+            // clocked in over the same buffer it sent from
+            memcpy(recv_in_place, rx_buf, total_len);
+        }
+    }
+    return ret;
 }
 
 void Infineon::SPIBus::spi_isr()
@@ -261,12 +318,19 @@ void Infineon::SPIBus::set_speed(AP_HAL::Device::Speed speed)
     Cy_SCB_SPI_Disable((CySCB_Type*)_spi_info.scb,&spiContext);
     switch (speed) {
     case AP_HAL::Device::Speed::SPEED_LOW:
+        if (_spi_info.clock_div >= 9) {
+            // already at or below the low speed setting, no change needed
+            break;
+        }
         infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
                             _spi_info.divider, 9);
         break;
     case AP_HAL::Device::Speed::SPEED_HIGH:
+        // BMI088 on SCB9 needs a bus clock of about 10MHz, which is a
+        // divider of 16 from the 160MHz peripheral clock; other buses keep
+        // the original divider of 1 (fastest possible)
         infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
-                            _spi_info.divider, 0);
+                            _spi_info.divider, _spi_info.clock_div);
         break;
     }
     Cy_SCB_SPI_Enable((CySCB_Type*)_spi_info.scb);
@@ -302,6 +366,15 @@ Infineon::SPIDevice::SPIDevice(SPIBus &bus,infineon_spidev_def_t &_spi_dev):
     _bus(bus),dev_info(_spi_dev)
 {
     _speed = SPEED_HIGH;
+
+    set_device_bus(bus.get_bus_id());
+    set_device_address(_spi_dev.cs);
+
+    if (dev_info.cs_gpio) {
+        // drive the chip select high (deselected) before the first transfer
+        Cy_GPIO_Pin_FastInit(MAKE_PORT(dev_info.cs_pin), MAKE_NUM(dev_info.cs_pin),
+                             CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
+    }
 }
 
 Infineon::SPIDevice::~SPIDevice()
@@ -317,31 +390,22 @@ bool Infineon::SPIDevice::set_speed(AP_HAL::Device::Speed speed)
 
 bool Infineon::SPIDevice::transfer(const uint8_t *send, uint32_t send_len, uint8_t *recv, uint32_t recv_len)
 {
-    static uint8_t txbuf[max_spi_trans_len] = {0},
-     rxbuf[max_spi_trans_len] = {0};
-    const uint32_t total_len = send_len + recv_len;
-
-    memcpy(txbuf, send, send_len);
-
-    const bool ret = _bus.transfer(dev_info.cs,txbuf,rxbuf,total_len);
-    if (ret && recv_len > 0) {
-        memcpy(recv, &rxbuf[send_len], recv_len);
-    }
-
-    return ret;
+    return _bus.transfer_half_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
+                                     send, send_len, recv, recv_len);
 }
 
 bool Infineon::SPIDevice::transfer_fullduplex(const uint8_t *send, uint8_t *recv, uint32_t len)
 {
-    return _bus.transfer(dev_info.cs, send, recv, len);
+    return _bus.transfer_half_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
+                                     send, len, recv, 0, nullptr);
 }
 
 bool Infineon::SPIDevice::transfer_fullduplex(uint8_t *send_recv, uint32_t len)
 {
-    uint8_t buf[len];
-    const bool ret = _bus.transfer(dev_info.cs,send_recv,buf,len);
-    memcpy(send_recv, buf, len);
-    return ret;
+    // both directions share one buffer, so the received bytes have to be
+    // copied back over what was sent
+    return _bus.transfer_half_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
+                                     send_recv, len, nullptr, 0, send_recv);
 }
 
 AP_HAL::Semaphore *Infineon::SPIDevice::get_semaphore()
