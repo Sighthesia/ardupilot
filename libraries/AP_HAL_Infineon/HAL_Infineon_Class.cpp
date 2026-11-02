@@ -24,7 +24,12 @@ static RCOutput rcoutput_;
 
 namespace {
 
-    constexpr uint16_t HAL_INFENION_MAIN_TASK_STACK_SIZE = configMINIMAL_STACK_SIZE * 8;
+    // ArduPilot's setup() and loop() need far more than the FreeRTOS minimum.
+    // A 4K stack overflowed into the TCB of the main task (the TCB buffer sits
+    // directly above the stack), which corrupted pxTopOfStack and made SVC
+    // resume into a garbage address. 16K matches what the other HALs give
+    // their main task.
+    constexpr uint16_t HAL_INFENION_MAIN_TASK_STACK_SIZE = 4096;
     StaticTask_t hal_infineon_main_task_buffer;
     StackType_t hal_infineon_main_task_stack[HAL_INFENION_MAIN_TASK_STACK_SIZE];
 
