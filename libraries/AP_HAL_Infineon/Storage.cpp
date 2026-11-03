@@ -22,6 +22,19 @@ void Infineon::Storage::init()
 {
     Cy_Crypto_Core_Enable(CRYPTO);
     Cy_Flash_Init();
+
+    /*
+      The SROM driver registers its response IPC handler with
+      Cy_SysInt_Init() but only calls NVIC_EnableIRQ() when that call
+      *fails* (see cy_flash_srom.c). Because the registration succeeds,
+      NvicMux3 is left disabled, and every Cy_Flash_* call then blocks
+      forever waiting for a response interrupt that can never arrive.
+
+      Enable the line ourselves before touching the flash controller.
+     */
+    NVIC_ClearPendingIRQ((IRQn_Type)NvicMux3_IRQn);
+    NVIC_EnableIRQ((IRQn_Type)NvicMux3_IRQn);
+
     Cy_Flashc_MainWriteDisable();
     Cy_Flashc_WorkWriteEnable();
 

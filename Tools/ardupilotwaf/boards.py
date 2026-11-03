@@ -1728,7 +1728,6 @@ class infineon(Board):
             '--specs=nano.specs',
             '-ffunction-sections',
             '-fdata-sections',
-            '-ffat-lto-objects',
             '-Wall',
             '-pipe',
             #'-flto',
@@ -1745,7 +1744,6 @@ class infineon(Board):
             '--specs=nano.specs',
             '-ffunction-sections',
             '-fdata-sections',
-            '-ffat-lto-objects',
             '-Wall',
             '-pipe',
             #'-flto',
@@ -1771,7 +1769,6 @@ class infineon(Board):
             '--specs=nano.specs',
             '-ffunction-sections',
             '-fdata-sections',
-            '-ffat-lto-objects',
             '-Wall',
             '-pipe',
             #'-flto',
@@ -1791,12 +1788,17 @@ class infineon(Board):
             '--specs=nano.specs',
             '-ffunction-sections',
             '-fdata-sections',
-            '-ffat-lto-objects',
             '-Wall',
             '-pipe',
             #'-flto',
             '-Wl,-u,cy_m0p_image',
             '-Wl,-u,_sbrk',
+            # AP_HAL_Infineon overrides the SDK's weak fault handlers so it can
+            # report the fault over the debug UART. Without these the linker
+            # never pulls FaultHandler.o out of the archive, because the SDK
+            # already provides a (weak) definition.
+            '-Wl,-u,HardFault_Handler',
+            '-Wl,-u,UsageFault_Handler',
             '-T./linker_d.ld',
             '-Wl,--defsym=_CORE_CM7_0_=1',
             '-Wl,--gc-sections',
