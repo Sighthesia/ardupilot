@@ -164,3 +164,56 @@ The FreeRTOS tick does not advance:
 `ululu_serial_watch.py` (listen for the boot banner),
 `ululu_imu_mavlink.py` / `ululu_imu_stream.py` (decode MAVLink, the latter's
 frame builder is verified byte-for-byte against pymavlink).
+
+### Update (later in the same session)
+
+The "tick timer PERIOD reads 0" blocker recorded above was a **bad read**, not a
+real fault. `TCPWM_CNT_PERIOD` sits at counter offset **0x20**, not 0x40
+(0x40 is `TR_CMD`). With the right address the tick counter reads
+`CTRL=0x80000000`, `PERIOD=0x1E847F`, and `COUNTER` advancing normally.
+
+The real cause of the "frozen tick" was that `NDEBUG` was never defined for
+this board, so FreeRTOS `configASSERT()` stayed live and expands to
+`CY_HALT()` = `BKPT 1`. Any failed assertion raised `HFSR.DEBUGVT` and parked
+the CPU. This also explains the repeated `xTickCount` "freezes": attaching a
+debugger, and any assertion, stops the core. Fixed by defining `NDEBUG=1` in
+the Infineon flags.
+
+Also note: **`pyocd` halts the core on every connect**, including
+`--connect attach`, which re-sets `DHCSR.C_HALT`. Values read while halted
+(`xTickCount`, `ISPR0`, any frozen counter) mean nothing. To observe a running
+firmware, use the UART; to sample state, expect the core to stop.
+
+Board has **no barometer** (netlist has no SPL06/BMP/MS5611/DPS). hwdef now
+sets `HAL_BARO_ALLOW_INIT_NO_BARO`, otherwise AP_Baro aborts with
+"Config Error: Baro: unable to initialise driver". Altitude hold is therefore
+unavailable on this board.
+
+Current blocker: **`Config Error: INS: unable to initialise driver`**.
+
+- `spibus0._initialised` and `spibus1._initialised` are both **0**, so
+  `SPIBus::init()` failed for both buses.
+- `SCB9 CTRL` and `SCB8 CTRL` both read `0x0300400F` with `ENABLED (bit31)=0`,
+  i.e. the SCB is left disabled.
+- `Cy_SCB_SPI_Init()` + `Cy_SCB_SPI_Enable()` run before `xTaskCreate()`, and
+  the only `false` return in `SPIBus::init()` is `xTaskCreate() != pdPASS`.
+- Suspects, in order: `xTaskCreate` failing (the `*_PROCESS_STACK_SIZE` values
+  are passed straight to `xTaskCreate` as *words*, unlike
+  `Scheduler::thread_create` which divides by 4 first), or the generated
+  `spi_info`/`SPIBuses` tables.
+
+### Incremental build hazard
+
+Changing `hwdef.dat` does **not** rebuild the libraries that consume the
+generated macros. `AP_Baro.cpp.3.o` stayed at its old timestamp after a hwdef
+edit and the `HAL_BARO_ALLOW_INIT_NO_BARO` change had no effect until the
+object was deleted by hand. After editing hwdef, remove the affected objects
+(e.g. `rm build/UluluDriveDayun/libraries/AP_Baro/AP_Baro.cpp.*.o`) or do a
+full rebuild.
+
+### Flashing reliability
+
+SWD drops out (`SWD/JTAG communication failure (Unexpected ACK '5')`) at the
+default clock, especially after the core has been left halted or locked up.
+Flash at `-f 500k` or `-f 200k`; `pyocd cmd -c "reset halt"` recovers a target
+that no longer responds.
