@@ -67,10 +67,11 @@ private:
     volatile uint32_t head = 0;
     volatile uint32_t tail = 0;
 
-    volatile uint32_t irq;
+    // no shared state: offirq() returns the saved PRIMASK so callers can nest
 
-    inline void offirq();
-    inline void onirq();
+
+    inline uint32_t offirq();
+    inline void onirq(uint32_t primask);
 };
 
 };

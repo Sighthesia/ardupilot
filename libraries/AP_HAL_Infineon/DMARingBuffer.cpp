@@ -160,48 +160,47 @@ Infineon::DMA_RingBuffer::DMA_RingBuffer(void *external_buffer, uint32_t buffer_
 {
     buf = (uint8_t*)external_buffer;
     size = buffer_size;
-    irq = 0xFFFFFFFF;
 }
 
 uint32_t Infineon::DMA_RingBuffer::available(void)
 {
-    offirq();
+    const uint32_t primask = offirq();
     uint32_t available = tail - head;
-    onirq();
+    onirq(primask);
     return available;
 }
 
 void Infineon::DMA_RingBuffer::clear(void)
 {
-    offirq();
+    const uint32_t primask = offirq();
 
     head = tail = 0;
 
-    onirq();
+    onirq(primask);
 }
 
 uint32_t Infineon::DMA_RingBuffer::space(void)
 {
-    offirq();
+    const uint32_t primask = offirq();
     uint32_t space = size - (tail - head);
-    onirq();
+    onirq(primask);
     return space;
 }
 
 bool Infineon::DMA_RingBuffer::is_empty(void)
 {
-    offirq();
+    const uint32_t primask = offirq();
     bool ans = head == tail;
-    onirq();
+    onirq(primask);
     return ans;
 }
 
 uint32_t Infineon::DMA_RingBuffer::write(const uint8_t *data, uint32_t len)
 {
-    offirq();
+    const uint32_t primask0 = offirq();
     uint32_t space = size - (tail - head);
     uint32_t l = len>space ? space : len;
-    onirq();
+    onirq(primask0);
 
     if(l > (size - tail % size)){
         memcpy(buf + (tail % size), data, (size - tail % size));
@@ -211,10 +210,10 @@ uint32_t Infineon::DMA_RingBuffer::write(const uint8_t *data, uint32_t len)
     }
     
 
-    offirq();
+    const uint32_t primask1 = offirq();
     tail += l;
-    onirq();
-    
+    onirq(primask1);
+
     return l;
 }
 
@@ -229,32 +228,36 @@ uint32_t Infineon::DMA_RingBuffer::read(uint8_t *data, uint32_t len)
         memcpy(data, buf + (head % size), l);
     }
 
-    offirq();
+    const uint32_t primask = offirq();
     head += l;
-    onirq();
+    onirq(primask);
 
     return l;
 }
 
 bool Infineon::DMA_RingBuffer::movetail(uint32_t offset, uint32_t align)
 {
-    offirq();
+    const uint32_t primask = offirq();
     tail += offset - tail % align;
 
     if(tail -head > size){
+        // note: DEV_PRINTF goes through the UART driver and back into this
+        // buffer, so re-enable interrupts before it runs
+        onirq(primask);
         DEV_PRINTF("UART overflow!\n");
+        const uint32_t primask2 = offirq();
         head = tail;
-        onirq();
+        onirq(primask2);
         return true;
     }
-    onirq();
+    onirq(primask);
 
     return false;
 }
 
 void Infineon::DMA_RingBuffer::movehead(uint32_t offset, uint32_t align)
 {
-    offirq();
+    const uint32_t primask = offirq();
 
     head += offset - head % align;
 
@@ -262,7 +265,7 @@ void Infineon::DMA_RingBuffer::movehead(uint32_t offset, uint32_t align)
         CY_ASSERT(0);
     }
 
-    onirq();
+    onirq(primask);
 }
 
 uint32_t Infineon::DMA_RingBuffer::gethead()
@@ -280,20 +283,25 @@ uint8_t *Infineon::DMA_RingBuffer::getbase()
     return buf;
 }
 
-void Infineon::DMA_RingBuffer::offirq()
+/*
+  These were a single shared "irq" field per buffer, so they could not nest:
+  if code inside a critical section called back into the buffer (DEV_PRINTF in
+  movetail() goes through UARTDriver::_write), the inner offirq() saw the field
+  already taken and did nothing, but the inner onirq() still restored PRIMASK.
+  The outer onirq() then found the field reset and did nothing as well, which
+  left interrupts either re-enabled too early or disabled for good. A latched
+  PRIMASK hangs every interrupt, including the FreeRTOS tick.
+
+  Save and restore the state locally instead, so nesting works.
+ */
+uint32_t Infineon::DMA_RingBuffer::offirq()
 {
-    if(irq != 0xFFFFFFFF){
-        return;
-    }
-    irq = __get_PRIMASK();
+    const uint32_t primask = __get_PRIMASK();
     __disable_irq();
+    return primask;
 }
 
-void Infineon::DMA_RingBuffer::onirq()
+void Infineon::DMA_RingBuffer::onirq(uint32_t primask)
 {
-    if(irq == 0xFFFFFFFF){
-        return;
-    }
-    __set_PRIMASK(irq);
-    irq = 0xFFFFFFFF;
+    __set_PRIMASK(primask);
 }

@@ -241,12 +241,27 @@ size_t Infineon::UARTDriver::_write(const uint8_t *buffer, size_t size)
     }
     const size_t dma_written = tx_dma_ring_buffer->write(buffer,size);
     total += dma_written;
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    if(!transfering){
+
+    /*
+      Only take the critical section for the flag test. ReloadTxDMA() reads the
+      ring buffer and reprograms the DMA channel, and the tx completion
+      interrupt has to be able to run while it does: with interrupts masked
+      the channel never reports completion, "transfering" stays true, and the
+      transmitter stops for good.
+     */
+    bool start_dma = false;
+    {
+        const uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (!transfering) {
+            start_dma = true;
+        }
+        __set_PRIMASK(primask);
+    }
+    if (start_dma) {
         ReloadTxDMA();
     }
-    __set_PRIMASK(primask);
+
     _tx_stats_bytes += total;
     return total;
 
