@@ -55,3 +55,112 @@ Document above each `AP_GROUPINFO` with `// @Param:`, `@DisplayName:`, `@Descrip
 
 - Don't bypass `AP_<FEATURE>_ENABLED` guards, put platform code in shared libs, or change existing param indices (breaks stored configs).
 - Don't touch `modules/` (upstream submodules).
+
+## Infineon CYT4BB7 bring-up status (2026-11)
+
+Board: `UluluDriveDayun`, MCU `CYT4BB7CEBQ0AESGS` (Cortex-M7 + CM0+), flash
+via Horco CMSIS-DAP (`pyocd -u 134244834153 -t cyt4bb7cee`).
+
+### Goal of the current work
+
+Drive the BMI088 on the IMU daughter board (SPI) plus the IMU heater, and read
+the gyro back over the debug UART.
+
+### Netlist facts already verified
+
+From `docs/ref/Netlist_2026-10-11.txt` cross-checked against the datasheet
+144-TEQFP pin table and the PDL HSIOM enums, and confirmed at runtime:
+
+- IMU SPI is **SCB9**: `SCLK_IMU=U1.88=P15.2`, `MOSI_IMU=U1.87=P15.1`,
+  `MISO_IMU=U1.86=P15.0`. Runtime `HSIOM PRT15 SEL0 = 0x00131313` (sel 19 =
+  SCB9 SPI on all three pins).
+- BMI088 chip selects have **no SCB9_SELECT alternate function**, so they are
+  plain GPIO: `CS_BMI_ACC=U1.117=P20.2`, `CS_BMI_GYRO=U1.116=P20.1`.
+  `CS_ICM=U1.112=P19.2` is the ICM42688P, defined but not probed.
+- IMU heater is `PWM_HEAT=U1.83=P14.1`, a plain GPIO, active high.
+- Debug console is SERIAL0 on SCB0: `DEBUG_TX=U1.3=P0.1`,
+  `DEBUG_RX=U1.2=P0.0`. These only reach the `烧录接口` header, not the DAPLink
+  CDC or the on-board CH340, so a wire is needed to read them.
+- ESC bus A/B is `U1.75=P13.1` / `U1.74=P13.0` on SCB3; U16 is not populated.
+- I2C0 was moved to **SCB5** (`SCL=P7.2`, `SDA=P7.1`) because the netlist puts
+  `CS_ICM` on P19.2 and LC302 on P19.0/P19.1.
+
+`libraries/AP_HAL_Infineon/hwdef/scripts/check_ululu_netlist.py` re-checks all
+of this against the netlist and rejects any pin claimed by two peripherals.
+
+### Defects found and fixed so far
+
+All were found over SWD and are committed:
+
+1. `-ffat-lto-objects` was enabled while `-flto` is commented out. GCC then
+   emits fat objects whose `.init_array` relocations land `0x30..0x160` below
+   the real `_GLOBAL__sub_I_*` functions, so `__libc_init_array()` calls into
+   the middle of unrelated code. This is why `copter.flightmode` was garbage
+   and `Copter::notify_flight_mode()` faulted. Verify with
+   `Tools/scripts/ululu_init_array.py`.
+2. `cy_flash_srom.c` only calls `NVIC_EnableIRQ(NvicMux3)` when
+   `Cy_SysInt_Init()` *fails*, and it succeeds, so every `Cy_Flash_*` call
+   blocked forever waiting for a response IPC. `Storage::init()` now enables
+   the line itself.
+3. The SDK declares `HardFault_Handler`/`UsageFault_Handler` as weak aliases of
+   an infinite loop, and the linker never pulled our definitions out of the
+   archive. Added `-Wl,-u` plus `libraries/AP_HAL_Infineon/FaultHandler.cpp`,
+   which reports the fault straight into the SCB0 TX FIFO.
+4. The main task stack was `configMINIMAL_STACK_SIZE * 8` = 1024 words = 4K.
+   At fault time PSP was 228 bytes below the top, and the `StaticTask_t` sits
+   directly above the stack, so the overflow corrupted `pxTopOfStack`.
+   Now 4096 words (16K).
+5. `BSP_PRIORITY_TICKTIMER` was `BSP_PRIORITY_BASE - 2` = numeric 1, below
+   FreeRTOS `configMAX_SYSCALL_INTERRUPT_PRIORITY` (numeric 3), so the tick
+   stayed pending forever. Keep every FreeRTOS-API ISR at or above the syscall
+   threshold.
+6. `RCOutput::init()` assigned SCB divider 0 to every PWM channel, the same
+   divider `Scheduler::init()` claims for the tick timer. A divider feeds one
+   peripheral, so PWM stole the tick clock. Each PWM channel now gets its own.
+7. `DMA_RingBuffer::offirq()/onirq()` shared a single `irq` field and could not
+   nest. `DEV_PRINTF` inside `movetail()` re-enters through the UART driver, so
+   `PRIMASK` could latch at 1 and stop every interrupt. `offirq()` now returns
+   the saved mask and `onirq()` takes it. `UARTDriver::_write()` also ran
+   `ReloadTxDMA()` with interrupts masked, which stalls the transmitter; the
+   critical section now covers only the flag test.
+
+### Current blocker
+
+The firmware reaches the main task (`infineon_boot_marker == 12`, i.e.
+`INFINEON_BOOT_MAIN_TASK_STARTED`) and stalls inside `callbacks->setup()`,
+before `INFINEON_BOOT_VEHICLE_SETUP_DONE` (13).
+
+The FreeRTOS tick does not advance:
+
+- `xTickCount` frozen, `xSchedulerRunning == 1`, `pxCurrentTCB` valid.
+- tick timer counter 512 (TCPWM0 Group 2 Counter 0) reads
+  `CTRL = 0x80000000`, **`PERIOD = 0`**, `COUNTER = 0x100`, `INTR = 7`.
+- `CTRL` matches what `Cy_TCPWM_Counter_Init()` writes for the configured
+  options (CONTINUOUS=0, COMPARE=0, DIVBY_1=0), so the Init ran, but `PERIOD`
+  did not stick. Writing `PERIOD` by hand is cleared again immediately.
+- Suspect the TCPWM0 clock gate for `PCLK_TCPWM0_CLOCKS512` (`0x0C`), or a
+  divider assignment conflict, rather than the init sequence itself.
+
+### Debugging cautions
+
+- **Do not use `pyocd ... halt` or `write32` to inspect a running target.**
+  Both raise a debug event, which shows up as `HFSR.DEBUGVT` and sends the
+  firmware into the fault handler. Read-only inspection must use
+  `pyocd commander --connect attach -c "core 1" -c "read32 ..."`.
+- Symbol addresses move between builds; always re-read them with
+  `arm-none-eabi-nm build/UluluDriveDayun/bin/arducopter`.
+- The DAPLink CDC path is proven good: writing a marker into the SCB0 TX FIFO
+  over SWD shows up on `/dev/ttyACM0`. `Tools/scripts/ululu_txloop_check.py`.
+- 655 bytes of real MAVLink (HEARTBEAT, seq `0x42`..`0x50`) were captured once,
+  so the console path works when the firmware gets that far.
+
+### Useful scripts (`Tools/scripts/`)
+
+`ululu_boot_diag.py` (interrupt routing + UART DMA handler table),
+`ululu_fault_dump.py` (decode the captured exception frame),
+`ululu_init_array.py` (verify constructor pointers at runtime),
+`ululu_int_route.py` (CPUSS system-interrupt to NvicMux map),
+`ululu_txloop_check.py` (prove the debug UART wiring),
+`ululu_serial_watch.py` (listen for the boot banner),
+`ululu_imu_mavlink.py` / `ululu_imu_stream.py` (decode MAVLink, the latter's
+frame builder is verified byte-for-byte against pymavlink).
