@@ -8,6 +8,7 @@
 
 #include "HAL_Infineon_Class.h"
 #include "AP_HAL_Infineon_Private.h"
+#include "BootMarker.h"
 
 using namespace Infineon;
 
@@ -37,12 +38,17 @@ namespace {
     {
         auto *callbacks = static_cast<AP_HAL::HAL::Callbacks *>(arg);
 
+        infineon_boot_mark(INFINEON_BOOT_MAIN_TASK_STARTED);
+
         callbacks->setup();
+        infineon_boot_mark(INFINEON_BOOT_VEHICLE_SETUP_DONE);
 
         scheduler_.set_system_initialized();
+        infineon_boot_mark(INFINEON_BOOT_SYSTEM_INITIALISED);
         //gpioDriver.toggle(MAKE_PIN(19,0));
 
         for (;;) {
+            infineon_boot_mark(INFINEON_BOOT_MAIN_LOOP);
             callbacks->loop();
         }
     }
@@ -94,6 +100,10 @@ HAL_Infineon::HAL_Infineon() :
 
 void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
 {
+    // record how far the boot got; read infineon_boot_marker over SWD after
+    // a hang instead of keeping a debugger attached, which perturbs the target
+    infineon_boot_mark(INFINEON_BOOT_RUN_ENTER);
+
     //here initialize the bsp.
     cy_rslt_t result;
     
@@ -102,21 +112,31 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     //gpioDriver.pinMode(MAKE_PIN(19,0),HAL_GPIO_OUTPUT);
 
     __enable_irq();
+    infineon_boot_mark(INFINEON_BOOT_BSP_READY);
 
     /*
     * initial all hal component，call callbacks->setup()，then start scheduler
     */
     console->begin(DEFAULT_SERIAL0_BAUD);
+    infineon_boot_mark(INFINEON_BOOT_CONSOLE_READY);
 
     gpioDriver.init();
+    infineon_boot_mark(INFINEON_BOOT_GPIO_READY);
     i2cDeviceManager.initialize();
+    infineon_boot_mark(INFINEON_BOOT_I2C_READY);
     spiDeviceManager.initialize();
+    infineon_boot_mark(INFINEON_BOOT_SPI_READY);
     flashStorage.init();
+    infineon_boot_mark(INFINEON_BOOT_STORAGE_READY);
     analoginput.init();
+    infineon_boot_mark(INFINEON_BOOT_ANALOG_READY);
     rcinput_.init();
+    infineon_boot_mark(INFINEON_BOOT_RCIN_READY);
     rcoutput_.init();
+    infineon_boot_mark(INFINEON_BOOT_RCOUT_READY);
 
     scheduler->init();
+    infineon_boot_mark(INFINEON_BOOT_SCHEDULER_READY);
 
     scheduler_._main = 
     xTaskCreateStatic(hal_infineon_main_task,

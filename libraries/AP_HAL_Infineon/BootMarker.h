@@ -1,0 +1,35 @@
+#pragma once
+
+/*
+  Boot progress markers for the Infineon CYT4BB7 HAL.
+
+  The board can stall before the console exists, and attaching SWD perturbs
+  the target, so the firmware records how far it got into a RAM word that can
+  be read afterwards with a single non-intrusive access.
+ */
+
+#include <stdint.h>
+
+enum InfineonBootStage : uint32_t {
+    INFINEON_BOOT_NONE = 0,
+    INFINEON_BOOT_RUN_ENTER = 1,
+    INFINEON_BOOT_BSP_READY = 2,
+    INFINEON_BOOT_CONSOLE_READY = 3,
+    INFINEON_BOOT_GPIO_READY = 4,
+    INFINEON_BOOT_I2C_READY = 5,
+    INFINEON_BOOT_SPI_READY = 6,
+    INFINEON_BOOT_STORAGE_READY = 7,
+    INFINEON_BOOT_ANALOG_READY = 8,
+    INFINEON_BOOT_RCIN_READY = 9,
+    INFINEON_BOOT_RCOUT_READY = 10,
+    INFINEON_BOOT_SCHEDULER_READY = 11,
+    INFINEON_BOOT_MAIN_TASK_STARTED = 12,
+    INFINEON_BOOT_VEHICLE_SETUP_DONE = 13,
+    INFINEON_BOOT_SYSTEM_INITIALISED = 14,
+    INFINEON_BOOT_MAIN_LOOP = 15,
+};
+
+extern "C" {
+extern volatile uint32_t infineon_boot_marker;
+void infineon_boot_mark(uint32_t value);
+}
