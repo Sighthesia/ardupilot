@@ -1751,6 +1751,12 @@ class infineon(Board):
             '-falign-functions=16',
             '-fno-strict-aliasing',
             '-fno-math-errno',
+            # Release build: without NDEBUG the FreeRTOS configASSERT() is live
+            # and expands to CY_HALT(), which is a BKPT instruction. Any failing
+            # assertion then raises a debug event (HFSR.DEBUGVT) that halts the
+            # firmware for good, which is what made the boot look like a tick
+            # problem. Other HALs define NDEBUG for non-debug builds too.
+            '-DNDEBUG=1',
         ]
         
         env.CFLAGS += [

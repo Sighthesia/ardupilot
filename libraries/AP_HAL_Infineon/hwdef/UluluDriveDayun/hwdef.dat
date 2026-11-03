@@ -200,7 +200,9 @@
     "ANALOG_BAT_ID" : 1,
     "AP_COMPASS_QMC5883P_ENABLED" : 1,
     "HAL_MAG_PROBE_LIST" : "add_backend(DRIVER_QMC5883P, AP_Compass_QMC5883P::probe(GET_I2C_DEVICE(0,0x2c), false, ROTATION_YAW_90));RETURN_IF_NO_SPACE",
-    "HAL_BARO_PROBE_LIST" : "probe_i2c_dev(AP_Baro_SPL06::probe, 0, 0x77);RETURN_IF_NO_SPACE",
+
+    "NETLIST_BARO" : "the netlist lists no barometer (no SPL06/BMP/MS5611/DPS anywhere), so the firmware must boot without one; altitude hold will not be available",
+    "HAL_BARO_ALLOW_INIT_NO_BARO" : 1,
 
     "PWM"  : [
         {
