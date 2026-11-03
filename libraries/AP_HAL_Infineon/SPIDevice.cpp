@@ -77,12 +77,21 @@ bool Infineon::SPIBus::init()
         break;
     }
 
-    Cy_SCB_SPI_Init((CySCB_Type*)_spi_info.scb, &scb_spi_config, &spiContext);
-
-    // start the bus at the board's nominal clock; a device may still change
-    // it later with set_speed()
+    /*
+      Assign the peripheral clock before touching the SCB. Without a clock the
+      block does not latch its configuration writes, so Cy_SCB_SPI_Init()
+      silently leaves SCB_CTRL at its reset value (no SPI mode, no oversample)
+      and the bus never works. A device may still change the rate later with
+      set_speed().
+     */
     infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
                         _spi_info.divider, _spi_info.clock_div);
+
+    cy_en_scb_spi_status_t spi_status =
+        Cy_SCB_SPI_Init((CySCB_Type*)_spi_info.scb, &scb_spi_config, &spiContext);
+    if (spi_status != CY_SCB_SPI_SUCCESS) {
+        return false;
+    }
 
     //enable
     Cy_SCB_SPI_Enable((CySCB_Type*)_spi_info.scb);
