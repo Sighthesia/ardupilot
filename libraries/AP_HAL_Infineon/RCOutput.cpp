@@ -5,6 +5,10 @@
 
 using namespace Infineon;
 
+// Divider 0 belongs to the FreeRTOS tick timer, so PWM channels start above
+// it and each channel gets its own divider.
+static constexpr uint32_t RCOUT_CLOCK_DIVIDER_BASE = 1;
+
 RCOUT_DEFINITION;
 
 void RCOutput::init() {
@@ -28,7 +32,16 @@ void RCOutput::init() {
         };
 
         Cy_TCPWM_PWM_Init(TCPWM0, rcout_list[a]->tcpwm_counter, &pwmConfig);
-        Cy_SysClk_PeriPclkAssignDivider((en_clk_dst_t)rcout_list[a]->divider, CY_SYSCLK_DIV_8_BIT, 0);
+
+        /*
+          Assign a per-channel divider. Divider 0 is already used by the
+          FreeRTOS tick timer (Scheduler::init), and a divider can only feed
+          one peripheral: assigning 0 here would steal the tick's clock and
+          stop the scheduler.
+         */
+        Cy_SysClk_PeriPclkAssignDivider((en_clk_dst_t)rcout_list[a]->divider,
+                                        CY_SYSCLK_DIV_8_BIT,
+                                        RCOUT_CLOCK_DIVIDER_BASE + a);
 
         channel_states[a].period = 2500;
         channel_states[a].counter = 500;

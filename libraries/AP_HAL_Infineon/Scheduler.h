@@ -3,13 +3,18 @@
 #include "AP_HAL_Infineon.h"
 #include "infineon.h"
 
-// hardware interrupt priority, the lower the number, the higher the priority
-// freertos isr function SHOULD NOT be called from a lower priority BSP_PRIORITY_BASE
-// and priorities should never higher than 7
-#define BSP_PRIORITY_BASE 3         //prio less than it can't be schedule by RTOS
-#define BSP_PRIORITY_DMA            BSP_PRIORITY_BASE - 1
-#define BSP_PRIORITY_TICKTIMER      BSP_PRIORITY_BASE - 2
-#define BSP_PRIORITY_SPI1           BSP_PRIORITY_BASE + 0
+// Hardware interrupt priority. Lower numeric values mean higher priority.
+//
+// FreeRTOS masks interrupts at or below configMAX_SYSCALL_INTERRUPT_PRIORITY
+// (numeric value 3, see FreeRTOSConfig.h) while a critical section or the
+// scheduler is running. Every ISR that calls a FreeRTOS API - including the
+// tick timer, which drives the whole scheduler - must therefore use a
+// numeric priority >= 3, otherwise it stays pending forever and every
+// vTaskDelay() blocks. Keep BSP_PRIORITY_BASE at or above that value.
+#define BSP_PRIORITY_BASE 3         // prio less than it can't be scheduled by RTOS
+#define BSP_PRIORITY_DMA            BSP_PRIORITY_BASE + 0
+#define BSP_PRIORITY_TICKTIMER      BSP_PRIORITY_BASE + 1
+#define BSP_PRIORITY_SPI1           BSP_PRIORITY_BASE + 1
 #define BSP_PRIORITY_DELAYTIMER     BSP_PRIORITY_BASE + 0
 #define BSP_PRIORITY_PWM_TIMER      BSP_PRIORITY_BASE + 0
 #define BSP_PRIORITY_SPI_INTERRUPT  BSP_PRIORITY_BASE + 0
