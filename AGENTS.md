@@ -217,3 +217,49 @@ SWD drops out (`SWD/JTAG communication failure (Unexpected ACK '5')`) at the
 default clock, especially after the core has been left halted or locked up.
 Flash at `-f 500k` or `-f 200k`; `pyocd cmd -c "reset halt"` recovers a target
 that no longer responds.
+
+### SPI clock ordering fix (verified)
+
+`SPIBus::init()` used to call `Cy_SCB_SPI_Init()` **before** configuring the
+peripheral clock. An SCB with no clock does not latch configuration writes, so
+`SCB_CTRL` stayed at its reset value and the bus never worked. The failure was
+silent: the return value was ignored and `CY_ASSERT_L2/L3` compile to nothing
+under `NDEBUG`.
+
+Order is now `infineon_init_clock()` -> `Cy_SCB_SPI_Init()` -> `Cy_SCB_SPI_Enable()`.
+After the fix:
+
+```
+SCB9_CTRL     = 0x81000007   (EN=1, MODE=SPI, OVS=7)
+SCB9 SPI_CTRL = 0x8000001D   (master, Motorola, SCLK mode 3, SSEL continuous)
+SCB8_CTRL     = 0x81000009
+HSIOM PRT15   = 0x00131313   (P15.0/1/2 all sel 19 = SCB9 SPI MISO/MOSI/CLK)
+GPIO PRT20 OUT= 0x06         (P20.1/P20.2 chip selects both high = deselected)
+```
+
+### Register offset trap
+
+The SCB register map is NOT a flat 0x100-stride block. Verified offsets used
+above: `SCB_CTRL` 0x00, `STATUS` 0x04, `SPI_CTRL` **0x20**, `SPI_STATUS` 0x24.
+Reading 0x100/0x104 returns zeros and looks like "SPI not configured" when it
+is fine. Likewise `TCPWM_CNT_PERIOD` is at counter+**0x20** (0x40 is `TR_CMD`),
+and `infineon_spi_def_t` is 84 bytes with `scb`@0x30, `prescaler`@0x38,
+`clock_div`@0x40, `irq_num`@0x44, `mode`@0x50. Compute these with the real
+header rather than by hand.
+
+### Remaining blocker: BMI088 still not detected
+
+SPI is now correctly configured but `AP_InertialSensor_BMI088::probe()` still
+fails, so the firmware reports `Config Error: INS: unable to initialise
+driver`. Next step is to verify the actual transfers: the accel needs a dummy
+read of CHIPID first (datasheet section 3), reads must discard the first
+returned byte, and the chip select has to stay asserted across the whole
+register access. `SPIBus::transfer_raw()` currently has a
+`timeout_us = len * 8 + 200` budget and spins on `Cy_SCB_SPI_GetNumInRxFifo`.
+
+Note the config headers are inconsistent with the part: `cyt4bb7cee.h`
+includes `xmc7100_config.h` and `gpio_xmc7100_144_teqfp.h`. The GPIO header is
+the right one for the 144-TEQFP package, but the clock enums come from the
+XMC7100 family (`PCLK_SCB9_CLOCK = 0x121`, while tviibh16m has 0x127). TCPWM
+and UART do work with these values, so treat the mismatch as a suspect rather
+than a proven cause.
