@@ -433,3 +433,36 @@ waf through an interpreter that has them
 (`/tmp/apvenv/bin/python modules/waf/waf-light copter`); `PYTHON=... ./waf`
 does not work because `waf` re-execs `modules/waf/waf-light` with its own
 interpreter.
+
+### WIFI link verified (2026-11)
+
+The module works. With `WIFI_ENABLE=1` the driver brings the link up and
+SERIAL6 emits a valid MAVLink2 HEARTBEAT stream, confirmed by decoding what
+comes out of the debug UART:
+
+```
+HEARTBEAT type=2 (QUADROTOR) autopilot=3 (ArduPilotMega) status=5 (ACTIVE)
+```
+
+What is still unverified is only the receive direction from a real ground
+station, because the board needs `WIFI_SSID0..31` pointed at an access point
+it can actually see (the shipped default is the placeholder `WIFI`).
+
+To watch it, capture the debug UART **while the firmware runs** - resetting
+over SWD and then opening the port loses the first packets:
+
+```sh
+python3 /tmp/cap5.py 45   # see the capture helper in the session notes
+```
+
+### Register offsets that cost time in this session
+
+- `GPIO_PRT_Type.CFG` is at **0x44**, not 0x04 (0x04 is `OUT_CLR`) and
+  `IN` is at 0x10. Reading 0x04 and calling it CFG makes a correctly
+  configured port look like it is in ANALOG mode.
+- `GPIO_PRT15` is at `0x40310780`, not `0x403100F0`; the PRT stride is 0x80
+  and the port index is the *base* offset. `BootMarker.cpp` still carries the
+  wrong constants for its SPI snapshot (`0x40310044`, `0x403100F0`), so the
+  snapshot values in slots 0..2 mean nothing - fix or ignore them.
+- `DW_Type` puts the channel array at 0x8000 with a 0x40 stride, so DW1
+  channel 16 is at `0x40298400`, not 0x40290b00.
