@@ -42,9 +42,13 @@ namespace {
 
         callbacks->setup();
         infineon_boot_mark(INFINEON_BOOT_VEHICLE_SETUP_DONE);
+        // slot 1: after the vehicle setup, before the main loop
+        infineon_spi_snapshot_take(1);
 
         scheduler_.set_system_initialized();
         infineon_boot_mark(INFINEON_BOOT_SYSTEM_INITIALISED);
+        // slot 2: once the scheduler considers the system initialised
+        infineon_spi_snapshot_take(2);
         //gpioDriver.toggle(MAKE_PIN(19,0));
 
         for (;;) {
@@ -126,9 +130,8 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     infineon_boot_mark(INFINEON_BOOT_I2C_READY);
     spiDeviceManager.initialize();
     infineon_boot_mark(INFINEON_BOOT_SPI_READY);
-    // capture what the bus init actually left behind, so it can be compared
-    // with the state the running firmware ends up in
-    infineon_spi_snapshot_take();
+    // slot 0: immediately after the bus init
+    infineon_spi_snapshot_take(0);
     flashStorage.init();
     infineon_boot_mark(INFINEON_BOOT_STORAGE_READY);
     analoginput.init();

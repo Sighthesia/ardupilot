@@ -30,13 +30,19 @@ enum InfineonBootStage : uint32_t {
 };
 
 /*
-  Snapshot of the SCB9 registers taken right after spiDeviceManager.initialize()
-  returns. Comparing it with what the running firmware leaves behind shows
-  whether the configuration was never applied or was undone later.
+  Snapshots of the SCB9 / SPI pin state at three points in the boot, so a
+  register that gets clobbered later can be pinned to a phase of startup.
+  Each slot holds: SCB_CTRL, SPI_CTRL, HSIOM PRT15, PRT15 CFG, PRT15 OUT,
+  HSIOM PRT20.
+
+  Slots:
+    0 - right after spiDeviceManager.initialize()
+    1 - after callbacks->setup() returns
+    2 - after set_system_initialized()
  */
 extern "C" {
 extern volatile uint32_t infineon_boot_marker;
-extern volatile uint32_t infineon_spi_snapshot[6];
+extern volatile uint32_t infineon_spi_snapshot[3][6];
 void infineon_boot_mark(uint32_t value);
-void infineon_spi_snapshot_take(void);
+void infineon_spi_snapshot_take(uint32_t slot);
 }

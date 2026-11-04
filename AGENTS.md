@@ -247,19 +247,99 @@ and `infineon_spi_def_t` is 84 bytes with `scb`@0x30, `prescaler`@0x38,
 `clock_div`@0x40, `irq_num`@0x44, `mode`@0x50. Compute these with the real
 header rather than by hand.
 
-### Remaining blocker: BMI088 still not detected
+### Clock enum mismatch (fixed)
 
-SPI is now correctly configured but `AP_InertialSensor_BMI088::probe()` still
-fails, so the firmware reports `Config Error: INS: unable to initialise
-driver`. Next step is to verify the actual transfers: the accel needs a dummy
-read of CHIPID first (datasheet section 3), reads must discard the first
-returned byte, and the chip select has to stay asserted across the whole
-register access. `SPIBus::transfer_raw()` currently has a
-`timeout_us = len * 8 + 200` budget and spins on `Cy_SCB_SPI_GetNumInRxFifo`.
+`cyt4bb7cee.h` includes `xmc7100_config.h`, so every `PCLK_SCB<n>_CLOCK` enum
+comes from the XMC7100 family. The CYT4BB7 is a TVII-BH part whose matching
+table is `tviibh16m_config.h`, and the SCB targets there sit six entries
+higher:
 
-Note the config headers are inconsistent with the part: `cyt4bb7cee.h`
-includes `xmc7100_config.h` and `gpio_xmc7100_144_teqfp.h`. The GPIO header is
-the right one for the 144-TEQFP package, but the clock enums come from the
-XMC7100 family (`PCLK_SCB9_CLOCK = 0x121`, while tviibh16m has 0x127). TCPWM
-and UART do work with these values, so treat the mismatch as a suspect rather
-than a proven cause.
+```
+SCB0   0x0118 (xmc7100)  vs  0x011E (tviibh16m)
+SCB3   0x011B            vs  0x0121
+SCB5   0x011D            vs  0x0123
+SCB8   0x0120            vs  0x0126
+SCB9   0x0121            vs  0x0127
+```
+
+Passing the XMC7100 value to `Cy_SysClk_PeriPclk*()` targets the wrong
+peripheral: for SCB9, `0x0121` is the SCB3 clock slot, so SCB9 never received a
+divider. The calls still reported success because the `CY_ASSERT`s inside
+`infineon_init_clock()` compile to nothing under `NDEBUG`.
+
+Fixed by `libraries/AP_HAL_Infineon/cyt4bb7_clk_fix.h`, which overrides only
+the clock enums and is included from `src/infineon.h` after the PDL headers.
+The GPIO header has to stay `gpio_xmc7100_144_teqfp.h` because it is the only
+144-TEQFP pin map in the PDL and the pin names match between the families.
+
+After this, `spiDeviceManager.initialize()` really does leave SCB9 in SPI mode.
+
+### Where the SPI configuration is lost
+
+`infineon_spi_snapshot_take(slot)` (see `BootMarker.h`) records SCB9 and the
+SPI pin mux at three points in the boot. Reading the three slots after a run
+localises a clobber to a phase:
+
+| slot | when | observed |
+|---|---|---|
+| 0 | after `spiDeviceManager.initialize()` | `CTRL=0x81000007`, `HSIOM=0x00131313` — correct |
+| 1 | after `callbacks->setup()` | all zero (never reached) |
+| 2 | after `set_system_initialized()` | all zero (never reached) |
+
+`infineon_boot_marker` stays at 12 (`MAIN_TASK_STARTED`), so the firmware hangs
+inside `callbacks->setup()`. By the time it is sampled, `SCB_CTRL` reads
+`0x80000000` (MODE and OVS cleared) and `HSIOM PRT15` reads `0x00121213`
+(P15.1/P15.2 on the SCB9 **I2C** function, 18, instead of SPI, 19). So the
+clobber happens during setup(), before the IMU probe even finishes.
+
+Note `PRT15_CFG` is `0x68` in both the snapshot and at run time, i.e. P15.1
+(MOSI) is a resistive pull-up rather than the strong drive `SPIBus::init()`
+asks for. Decode CFG with a **4-bit** stride from bit 0
+(`CY_GPIO_DRIVE_MODE_OFFSET == 2`), not 3 — a 3-bit decode gives nonsense.
+
+### IMU hardware is suspect
+
+The board may simply not have a working BMI088 on the SPI bus. Confirmed on the
+netlist:
+
+- `'CS_BMI_ACC' ; 双IMU小板_FPC.14 U1.117` -> P20.2
+- `'CS_BMI_GYRO'; 双IMU小板_FPC.13 U1.116` -> P20.1
+- `'MISO_IMU'   ; 双IMU小板_FPC.6  U1.86`  -> P15.0
+- `'MOSI_IMU'   ; RN1.1 U1.87`             -> P15.1 (through resistor network RN1)
+- `'SCLK_IMU'   ; RN1.2 U1.88`             -> P15.2 (through RN1)
+
+The IMU daughter board is powered from `5V` through fuse F1
+(`'$3N126' ; 双IMU小板_FPC.1 双IMU小板_FPC.2 ... F1.2`), so firmware does not
+gate it. `EXT_PS_CTL0` (P22.1, ball 131) and `DRV_VOUT` (P8.3, ball 130) are
+the **core** external regulator control signals from the datasheet, not an IMU
+power enable — that was a wrong lead.
+
+A scope on P15.2 (SCLK) and P20.2 (CS_ACC) while the firmware runs would settle
+whether the MCU emits anything at all.
+
+### SWD drops out
+
+`SWD/JTAG communication failure (Unexpected ACK '5'/'6' or No ACK)` happens
+often, and once the target stops answering even `--connect under-reset` and
+24 kHz fail. `pyocd list` still shows the probe, so it is the target side.
+**Power-cycle the board** (battery and USB) to recover. Flash at `-f 200k`, and
+if it fails, wait ~15 s and retry rather than lowering the clock further.
+
+### hwdef.dat changes need a re-configure
+
+`generate_hwdef()` runs during `waf configure`, not during the build. Deleting
+`build/<board>/hwdef.h` and rebuilding does **not** regenerate it, and the
+build then fails with `fatal error: hwdef.h: No such file or directory`. Run
+`./waf configure --board UluluDriveDayun --disable-Werror` after editing
+`hwdef.dat`.
+
+### Debugging probes
+
+`Tools/scripts/ululu_spi_chipid.py` performs a whole CHIPID read inside a
+single pyocd command list, because issuing each step as a separate invocation
+lets the firmware resume between them and undo whatever was written.
+`ululu_spi_cs_probe.py` does the same with the chip-select drive modes forced.
+Both read the FIFO status from the correct offsets: `TX_FIFO_STATUS` 0x208,
+`RX_FIFO_STATUS` 0x308, `TX_FIFO_WR` 0x240, `RX_FIFO_RD` 0x340. Reading 0x2C or
+0x30 for FIFO status returns `SPI_RX_CTRL` and reserved space and proves
+nothing.
