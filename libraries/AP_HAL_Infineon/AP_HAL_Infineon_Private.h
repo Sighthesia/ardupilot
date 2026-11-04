@@ -19,3 +19,7 @@
 #include "Util.h"
 #include "Flash.h"
 #include "DSP.h"
+
+#if HAL_WIFI_SPI_ENABLED
+#include "WiFiDriver.h"
+#endif

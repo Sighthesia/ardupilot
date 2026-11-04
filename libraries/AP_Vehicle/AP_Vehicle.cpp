@@ -298,6 +298,12 @@ const AP_Param::GroupInfo AP_Vehicle::var_info[] = {
     AP_SUBGROUPINFO(beacon, "BCN", 33, AP_Vehicle, AP_Beacon),
 #endif  // AP_BEACON_ENABLED
 
+#if HAL_WIFI_SPI_ENABLED
+    // @Group: WIFI
+    // @Path: ../AP_HAL_Infineon/WiFiDriver.cpp
+    AP_SUBGROUPINFO(wifi, "WIFI", 34, AP_Vehicle, Infineon::WiFiDriver),
+#endif
+
     AP_GROUPEND
 };
 
@@ -677,7 +683,12 @@ const AP_Scheduler::Task AP_Vehicle::scheduler_tasks[] = {
     SCHED_TASK_CLASS(AP_Networking, &vehicle.networking,    update,                   10,  50, 238),
 #endif
 #if AP_RPM_ENABLED
-    SCHED_TASK_CLASS(AP_RPM, &vehicle.rpm_sensor, update,                             50, 100, 239),
+    SCHED_TASK_CLASS(AP_RPM, &vehicle.rpm_sensor, update,                             50, 100, 241),
+#endif
+#if HAL_WIFI_SPI_ENABLED
+    // 50Hz keeps a 10Hz MAVLink stream plus parameter reads moving without
+    // letting the module handshake occupy the main loop
+    SCHED_TASK_CLASS(Infineon::WiFiDriver, &vehicle.wifi, update,                     50,  50, 239),
 #endif
 #if OSD_ENABLED
     SCHED_TASK(publish_osd_info, 1, 10, 240),

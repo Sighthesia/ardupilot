@@ -23,6 +23,11 @@ static AnalogIn analoginput;
 static RCInput rcinput_;
 static RCOutput rcoutput_;
 
+#if HAL_WIFI_SPI_ENABLED
+// the SPI WIFI module, exposed as an ordinary serial port
+static Infineon::WiFiDriver wifiDriver;
+#endif
+
 namespace {
 
     // ArduPilot's setup() and loop() need far more than the FreeRTOS minimum.
@@ -79,7 +84,11 @@ HAL_Infineon::HAL_Infineon() :
         HAL_SERIAL_3,            /* no SERIAL3 */
         HAL_SERIAL_4,            /* no SERIAL4 */
         HAL_SERIAL_5,            /* no SERIAL5 */
+#if HAL_WIFI_SPI_ENABLED
+        &wifiDriver,             //SERIAL6 - SPI WIFI module
+#else
         HAL_SERIAL_6,            /* no SERIAL6 */
+#endif
         HAL_SERIAL_7,            /* no SERIAL7 */
         HAL_SERIAL_8,            /* no SERIAL8 */
         HAL_SERIAL_9,            /* no SERIAL9 */

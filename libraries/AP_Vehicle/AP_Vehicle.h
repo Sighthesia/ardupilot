@@ -53,6 +53,10 @@
 #include <AP_Servo_Telem/AP_Servo_Telem.h>
 #include <AP_GyroFFT/AP_GyroFFT.h>
 #include <AP_Networking/AP_Networking.h>
+
+#if HAL_WIFI_SPI_ENABLED
+#include <AP_HAL_Infineon/WiFiDriver.h>
+#endif
 #include <AP_VisualOdom/AP_VisualOdom.h>
 #include <AP_VideoTX/AP_VideoTX.h>
 #include <AP_MSP/AP_MSP.h>
@@ -460,6 +464,13 @@ protected:
 
 #if AP_TRAMP_ENABLED
     AP_Tramp tramp;
+#endif
+
+#if HAL_WIFI_SPI_ENABLED
+    // SPI WIFI module presented as a serial port (SERIAL6 on this board).
+    // The driver lives in the HAL but its parameters belong in the vehicle
+    // tree, next to NET_ and SERIAL.
+    Infineon::WiFiDriver wifi;
 #endif
 
 #if AP_NETWORKING_ENABLED

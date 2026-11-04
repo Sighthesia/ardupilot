@@ -24,4 +24,8 @@ namespace Infineon {
     class UARTDriver;
     class Util;
     class Flash;
+    class WiFiSPI;
+    class WiFiDriver;
+    class WiFiPassword;
+    class SPIBus;
 }

@@ -1,0 +1,406 @@
+#include "AP_HAL_Infineon.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include <AP_Math/AP_Math.h>
+
+#include "WiFiSPI.h"
+
+using namespace Infineon;
+
+extern const AP_HAL::HAL& hal;
+
+/*
+  INT is low while the module needs time. It is asserted as soon as the
+  request header has been clocked in, so the wait happens twice per command:
+  once before the write and once before the reply is fetched. Matching the
+  reference driver here matters more than saving the second wait: the module
+  fills its reply buffer in the gap and a premature read returns stale bytes.
+ */
+bool Infineon::WiFiSPI::wait_idle()
+{
+    for (uint32_t i = 0; i < timeouts_100us; i++) {
+        if (Cy_GPIO_Read(MAKE_PORT(int_pin), MAKE_NUM(int_pin)) != 0) {
+            return true;
+        }
+        hal.scheduler->delay_microseconds(100);
+    }
+    return false;
+}
+
+/*
+  One SPI burst on a single chip select assertion: clock len bytes out and
+  len bytes back. The module answers byte by byte, so the reply header always
+  arrives while the request header is being clocked and the caller has to
+  keep clocking to receive the payload.
+ */
+bool Infineon::WiFiSPI::burst(const uint8_t *send, uint8_t *recv, uint32_t len)
+{
+    if (!_dev) {
+        return false;
+    }
+    if (len > sizeof(_tx_buf)) {
+        return false;
+    }
+
+    memcpy(_tx_buf, send, len);
+
+    /*
+      Full duplex in one chip select assertion: the module shifts its reply
+      out while our request is shifted in, so both buffers have to be clocked
+      together. The Infineon SPIDevice implements the single buffer form as
+      one bus transaction, whereas transfer() would run the halves one after
+      the other under separate assertions.
+     */
+    bool ok;
+    {
+        WITH_SEMAPHORE(_dev->get_semaphore());
+        ok = _dev->transfer_fullduplex(_tx_buf, len);
+    }
+    if (ok) {
+        memcpy(recv, _tx_buf, len);
+    }
+    return ok;
+}
+
+/*
+  Send a command header plus an optional payload, discarding whatever the
+  module echoes back. This is the write half of every command.
+ */
+bool Infineon::WiFiSPI::write_command(Command command, uint16_t length,
+                                     const uint8_t *payload, uint32_t payload_len)
+{
+    if (payload_len > max_payload) {
+        return false;
+    }
+
+    Header header {};
+    header.command = uint8_t(command);
+    header.length = length;
+
+    uint8_t tx[sizeof(Header) + max_payload] {};
+    uint8_t rx[sizeof(Header) + max_payload] {};
+
+    memcpy(tx, &header, sizeof(Header));
+    if (payload != nullptr && payload_len > 0) {
+        memcpy(&tx[sizeof(Header)], payload, payload_len);
+    }
+
+    if (!burst(tx, rx, sizeof(Header) + payload_len)) {
+        return false;
+    }
+
+    // the reply header is only valid once the module is idle again, so do
+    // not interpret these bytes here
+    return true;
+}
+
+/*
+  Fetch the pending reply. A DATA command with a zero length asks the module
+  to hand back whatever it has buffered, framed by REPLY_DATA_START /
+  REPLY_DATA_END.
+ */
+bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t payload_len)
+{
+    if (payload_len > max_payload) {
+        return false;
+    }
+
+    Header header {};
+    header.command = uint8_t(Command::Data);
+    header.length = 0;
+
+    uint8_t tx[sizeof(Header) + max_payload] {};
+    uint8_t rx[sizeof(Header) + max_payload] {};
+
+    memcpy(tx, &header, sizeof(Header));
+
+    if (!burst(tx, rx, sizeof(Header) + payload_len)) {
+        return false;
+    }
+
+    memcpy(&reply, rx, sizeof(Header));
+
+    if (payload != nullptr && payload_len > 0) {
+        const uint32_t valid = MIN(uint32_t(reply.length), payload_len);
+        memcpy(payload, &rx[sizeof(Header)], valid);
+    }
+
+    return true;
+}
+
+// a command with a payload, acknowledged with REPLY_OK
+bool Infineon::WiFiSPI::set_parameter(Command command, const char *payload)
+{
+    const uint32_t length = payload == nullptr ? 0 : strlen(payload);
+    if (length > max_payload) {
+        return false;
+    }
+
+    if (!wait_idle()) {
+        return false;
+    }
+    if (!write_command(command, uint16_t(length),
+                       reinterpret_cast<const uint8_t *>(payload), length)) {
+        return false;
+    }
+    if (!wait_idle()) {
+        return false;
+    }
+
+    Header reply {};
+    if (!read_reply(reply, nullptr, 0)) {
+        return false;
+    }
+
+    return reply.command == uint8_t(Command::ReplyOK);
+}
+
+// a command that answers with its own command byte and a short string
+bool Infineon::WiFiSPI::get_parameter(Command command, Command expect,
+                                     char *out, uint32_t out_len)
+{
+    if (!wait_idle()) {
+        return false;
+    }
+    if (!write_command(command, 0, nullptr, 0)) {
+        return false;
+    }
+    if (!wait_idle()) {
+        return false;
+    }
+
+    Header reply {};
+    uint8_t payload[max_payload] {};
+    if (!read_reply(reply, payload, sizeof(payload))) {
+        return false;
+    }
+
+    if (reply.command != uint8_t(expect)) {
+        return false;
+    }
+
+    const uint32_t valid = MIN(MIN(uint32_t(reply.length), uint32_t(sizeof(payload))), out_len - 1);
+    memcpy(out, payload, valid);
+    out[valid] = '\0';
+    return true;
+}
+
+bool Infineon::WiFiSPI::reset_module()
+{
+    if (!wait_idle()) {
+        return false;
+    }
+    // the reference driver marks a reset with the magic 0xA5A5 length and
+    // does not expect a reply
+    return write_command(Command::Reset, 0xA5A5, nullptr, 0);
+}
+
+bool Infineon::WiFiSPI::connect_wifi(const char *ssid, const char *password)
+{
+    if (ssid == nullptr || ssid[0] == '\0') {
+        return false;
+    }
+    if (strlen(ssid) > max_ssid) {
+        return false;
+    }
+
+    // "ssid\r\npassword\r\n", or just "ssid\r\n" for an open network
+    char payload[max_ssid + max_password + 4] {};
+    if (password != nullptr && password[0] != '\0') {
+        if (strlen(password) > max_password) {
+            return false;
+        }
+        snprintf(payload, sizeof(payload), "%s\r\n%s\r\n", ssid, password);
+    } else {
+        snprintf(payload, sizeof(payload), "%s\r\n", ssid);
+    }
+
+    // the payload is longer than one burst only for long credentials, so
+    // the slow path is not worth it; truncation is caught above
+    return set_parameter(Command::SetWiFiInfo, payload);
+}
+
+bool Infineon::WiFiSPI::connect_socket(const char *remote_ip, uint16_t remote_port,
+                                      uint16_t local_port, bool use_tcp)
+{
+    if (remote_ip == nullptr || remote_ip[0] == '\0') {
+        return false;
+    }
+
+    // "type\r\nip\r\nport\r\nlocal_port\r\n"
+    char payload[64] {};
+    snprintf(payload, sizeof(payload), "%s\r\n%s\r\n%u\r\n%u\r\n",
+             use_tcp ? "TCP" : "UDP", remote_ip, unsigned(remote_port), unsigned(local_port));
+
+    return set_parameter(Command::SetSocketInfo, payload);
+}
+
+bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
+                            const char *remote_ip, uint16_t remote_port, uint16_t local_port,
+                            bool use_tcp)
+{
+    if (!_dev) {
+        _dev = hal.spi->get_device(HAL_WIFI_SPI_SPIDEV);
+        if (!_dev) {
+            return false;
+        }
+        // SPI mode 3 and the clock rate are fixed in hwdef; the module caps
+        // out at 50 Mbit/s in mode 3, which 2.5 MHz is far below
+        _dev->set_speed(AP_HAL::Device::SPEED_HIGH);
+    }
+
+    /*
+      INT is an input the module drives and RST an output we drive. Neither
+      is a SPI signal, so the bus definition does not own them and they have
+      to be configured here, once, before the first handshake.
+     */
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(int_pin), MAKE_NUM(int_pin),
+                         CY_GPIO_DM_HIGHZ, 1, HSIOM_SEL_GPIO);
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin),
+                         CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
+
+    // hardware reset, then give the module time to boot its radio
+    Cy_GPIO_Write(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin), 0);
+    hal.scheduler->delay(10);
+    Cy_GPIO_Write(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin), 1);
+    hal.scheduler->delay(100);
+
+    _initialised = false;
+    _udp = !use_tcp;
+
+    if (!reset_module()) {
+        return false;
+    }
+    // a reset needs a moment before the next handshake is answered
+    hal.scheduler->delay(20);
+
+    if (!connect_wifi(ssid, password)) {
+        return false;
+    }
+    if (!connect_socket(remote_ip, remote_port, local_port, use_tcp)) {
+        return false;
+    }
+
+    /*
+      Record what the module reports about itself. These are best effort: a
+      timeout here means the module did not answer a diagnostic query, not
+      that the link is down, so it must never fail the bring-up.
+     */
+    get_parameter(Command::GetVersion, Command::ReplyVersion, _version, sizeof(_version));
+    get_parameter(Command::GetMacAddr, Command::ReplyMacAddr, _mac_addr, sizeof(_mac_addr));
+    get_parameter(Command::GetIPAddr, Command::ReplyIPAddr, _ip_addr, sizeof(_ip_addr));
+
+    _initialised = true;
+    return true;
+}
+
+/*
+  Send data to the peer. The module wants at most one burst of payload per
+  command, so a longer buffer is split.
+ */
+uint32_t Infineon::WiFiSPI::send(const uint8_t *buffer, uint32_t length)
+{
+    if (!_initialised || buffer == nullptr || length == 0) {
+        return length;
+    }
+
+    uint32_t sent = 0;
+    while (sent < length) {
+        const uint32_t chunk = MIN(length - sent, max_payload);
+
+        if (!wait_idle()) {
+            break;
+        }
+        if (!write_command(Command::Data, uint16_t(chunk), &buffer[sent], chunk)) {
+            break;
+        }
+        sent += chunk;
+    }
+
+    return length - sent;
+}
+
+/*
+  Pull whatever the module has buffered for us. The reply is framed with
+  REPLY_DATA_START until the last chunk, which is REPLY_DATA_END, so keep
+  asking while the module reports more. A short read is normal: call again.
+ */
+uint32_t Infineon::WiFiSPI::receive(uint8_t *buffer, uint32_t length)
+{
+    if (!_initialised || buffer == nullptr || length == 0) {
+        return 0;
+    }
+
+    uint32_t received = 0;
+
+    // bound the number of exchanges so a chatty peer cannot stall the caller
+    for (uint8_t i = 0; i < 4 && received < length; i++) {
+        if (!wait_idle()) {
+            break;
+        }
+        if (!write_command(Command::Data, 0, nullptr, 0)) {
+            break;
+        }
+        if (!wait_idle()) {
+            break;
+        }
+
+        Header reply {};
+        uint8_t payload[max_payload] {};
+        if (!read_reply(reply, payload, sizeof(payload))) {
+            break;
+        }
+
+        if (reply.command != uint8_t(Command::ReplyDataStart) &&
+            reply.command != uint8_t(Command::ReplyDataEnd)) {
+            break;
+        }
+
+        const uint32_t copy = MIN(MIN(uint32_t(reply.length), uint32_t(sizeof(payload))),
+                                  length - received);
+        if (copy > 0) {
+            memcpy(&buffer[received], payload, copy);
+            received += copy;
+        }
+
+        if (reply.command == uint8_t(Command::ReplyDataEnd)) {
+            break;
+        }
+    }
+
+    return received;
+}
+
+/*
+  Flush the datagram that send() batched up.
+
+  In UDP mode the module collects the payload of successive DATA commands and
+  sends it as one datagram after 2 ms of silence. Waiting that long adds a
+  packet worth of latency to every MAVLink message, so the flush is explicit
+  once a complete message has been queued.
+ */
+bool Infineon::WiFiSPI::udp_flush()
+{
+    if (!_initialised || !_udp) {
+        return false;
+    }
+
+    if (!wait_idle()) {
+        return false;
+    }
+    if (!write_command(Command::UDPSend, 0, nullptr, 0)) {
+        return false;
+    }
+    if (!wait_idle()) {
+        return false;
+    }
+
+    Header reply {};
+    if (!read_reply(reply, nullptr, 0)) {
+        return false;
+    }
+
+    return reply.command == uint8_t(Command::ReplyOK);
+}
