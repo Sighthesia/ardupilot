@@ -36,6 +36,18 @@ public:
     bool transfer(uint8_t address, const uint8_t *send, uint8_t *recv, uint32_t len);
 
     /*
+      true full duplex in one chip select assertion: len bytes are clocked
+      out and len bytes are clocked in at the same time, which is what byte
+      oriented peripherals such as the WIFI bridge expect.
+
+      send and recv may point at the same buffer: transfer_raw() always
+      writes recv[] behind the send index it has already clocked, so the
+      in place case is safe.
+     */
+    bool transfer_duplex(uint8_t address, bool gpio_cs, uint16_t cs_pin,
+                         const uint8_t *send, uint8_t *recv, uint32_t len);
+
+    /*
       half duplex transfer of send_len bytes followed by recv_len bytes, used
       for register accesses. A chip select is either one of the SCB hardware
       selects (gpio_cs == false) or a plain GPIO (gpio_cs == true).

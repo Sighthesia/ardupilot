@@ -170,6 +170,43 @@ bool Infineon::SPIBus::transfer_raw(CySCB_Type *scb, const uint8_t *send, uint8_
 }
 
 /*
+  full duplex transfer of len bytes in a single chip select assertion.
+
+  transfer_half_duplex() cannot be used for this: it clocks send_len bytes
+  and then recv_len bytes, so a peripheral that expects one byte back per
+  byte sent (the WIFI module, most sensors with a status byte per sample)
+  ends up with the reply shifted. The Infineon SCB shifts rx and tx at the
+  same time anyway, so a single transfer_raw() call is all that is needed.
+
+  It is still the caller's job to load send[] before the call and to read
+  recv[] afterwards; transfer_raw() writes recv[] behind the index it has
+  already clocked, so send and recv may alias.
+ */
+bool Infineon::SPIBus::transfer_duplex(uint8_t address, bool gpio_cs, uint16_t cs_pin,
+                                       const uint8_t *send, uint8_t *recv, uint32_t len)
+{
+    if (!bus_lock.check_owner() || len == 0) {
+        return false;
+    }
+
+    CySCB_Type *const scb = (CySCB_Type*)_spi_info.scb;
+
+    if (gpio_cs) {
+        Cy_GPIO_Write(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin), 0);
+    } else {
+        Cy_SCB_SPI_SetActiveSlaveSelect(scb, (cy_en_scb_spi_slave_select_t)address);
+    }
+
+    const bool ret = transfer_raw(scb, send, recv, len);
+
+    if (gpio_cs) {
+        Cy_GPIO_Write(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin), 1);
+    }
+
+    return ret;
+}
+
+/*
   half duplex transfer: assert the chip select, clock out send_len bytes then
   clock in recv_len bytes.
 
@@ -403,18 +440,26 @@ bool Infineon::SPIDevice::transfer(const uint8_t *send, uint32_t send_len, uint8
                                      send, send_len, recv, recv_len);
 }
 
+/*
+  Both variants really do run full duplex.
+
+  The previous implementation routed them through transfer_half_duplex(),
+  which clocks send_len bytes out first and the received bytes afterwards.
+  Any peripheral that answers while it is being clocked - a status byte per
+  sample, a bridge that echoes a header and returns data in the same burst -
+  therefore got a shifted reply, and the const/send variant additionally
+  dropped what it received because it passed recv_len = 0.
+ */
 bool Infineon::SPIDevice::transfer_fullduplex(const uint8_t *send, uint8_t *recv, uint32_t len)
 {
-    return _bus.transfer_half_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
-                                     send, len, recv, 0, nullptr);
+    return _bus.transfer_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
+                                send, recv, len);
 }
 
 bool Infineon::SPIDevice::transfer_fullduplex(uint8_t *send_recv, uint32_t len)
 {
-    // both directions share one buffer, so the received bytes have to be
-    // copied back over what was sent
-    return _bus.transfer_half_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
-                                     send_recv, len, nullptr, 0, send_recv);
+    return _bus.transfer_duplex(dev_info.cs, dev_info.cs_gpio, dev_info.cs_pin,
+                                send_recv, send_recv, len);
 }
 
 AP_HAL::Semaphore *Infineon::SPIDevice::get_semaphore()
