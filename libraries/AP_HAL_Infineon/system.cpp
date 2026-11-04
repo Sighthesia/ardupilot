@@ -18,7 +18,7 @@ namespace AP_HAL{
         for(;;){
             va_list ap;
             va_start(ap, errormsg);
-            hal.console->printf(errormsg,ap);
+            hal.console->vprintf(errormsg,ap);
             va_end(ap);
             hal.console->printf("\n");
             hal.scheduler->delay(200);
