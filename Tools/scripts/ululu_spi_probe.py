@@ -23,8 +23,8 @@ TARGET = 'cyt4bb7cee'
 SCB9 = 0x40690000
 TX_FIFO_WR = SCB9 + 0x240
 RX_FIFO_RD = SCB9 + 0x340
-RX_FIFO_STATUS = SCB9 + 0x2C
-TX_FIFO_STATUS = SCB9 + 0x30
+RX_FIFO_STATUS = SCB9 + 0x308   # RX_FIFO_STATUS
+TX_FIFO_STATUS = SCB9 + 0x208   # TX_FIFO_STATUS
 SPI_STATUS = SCB9 + 0x24
 
 PRT20 = 0x40310A00
@@ -51,8 +51,8 @@ def do_transfer(reg, is_accel):
 
     cmds = ['-c', 'core 1', '-c', 'halt']
     # clear both FIFOs first
-    cmds += ['-c', 'write32 0x%08X 0x%08X' % (SCB9 + 0x208, 0x00000002)]  # TX FIFO clear
-    cmds += ['-c', 'write32 0x%08X 0x%08X' % (SCB9 + 0x20C, 0x00000002)]  # RX FIFO clear
+    cmds += ['-c', 'write32 0x%08X 0x%08X' % (SCB9 + 0x204, 0x00000002)]  # TX FIFO clear
+    cmds += ['-c', 'write32 0x%08X 0x%08X' % (SCB9 + 0x304, 0x00000002)]  # RX FIFO clear
     # assert chip select
     cmds += ['-c', 'write32 0x%08X 0x%08X' % (PRT20 + 0x04, 1 << cs)]     # OUT_CLR
     # push command + dummy
