@@ -126,20 +126,15 @@ All were found over SWD and are committed:
 
 ### Current blocker
 
-The firmware reaches the main task (`infineon_boot_marker == 12`, i.e.
-`INFINEON_BOOT_MAIN_TASK_STARTED`) and stalls inside `callbacks->setup()`,
-before `INFINEON_BOOT_VEHICLE_SETUP_DONE` (13).
+`Config Error: INS: unable to initialise driver`, recovered from the main task
+stack (see `ululu_stack_text.py`). `setup()` calls
+`AP_BoardConfig::throw_error()`, which is an **intentional infinite loop**, so
+the boot marker stops at 12 (`MAIN_TASK_STARTED`) and no `SCHED_TASK` ever
+runs. That is why nothing that needs the scheduler - including the WIFI link -
+can be exercised until the IMU probe succeeds.
 
-The FreeRTOS tick does not advance:
-
-- `xTickCount` frozen, `xSchedulerRunning == 1`, `pxCurrentTCB` valid.
-- tick timer counter 512 (TCPWM0 Group 2 Counter 0) reads
-  `CTRL = 0x80000000`, **`PERIOD = 0`**, `COUNTER = 0x100`, `INTR = 7`.
-- `CTRL` matches what `Cy_TCPWM_Counter_Init()` writes for the configured
-  options (CONTINUOUS=0, COMPARE=0, DIVBY_1=0), so the Init ran, but `PERIOD`
-  did not stick. Writing `PERIOD` by hand is cleared again immediately.
-- Suspect the TCPWM0 clock gate for `PCLK_TCPWM0_CLOCKS512` (`0x0C`), or a
-  divider assignment conflict, rather than the init sequence itself.
+The tick does **not** freeze; `xTickCount` advances normally. The earlier
+"frozen tick" report came from halting the core to read it.
 
 ### Debugging cautions
 
@@ -164,13 +159,6 @@ The FreeRTOS tick does not advance:
 `ululu_serial_watch.py` (listen for the boot banner),
 `ululu_imu_mavlink.py` / `ululu_imu_stream.py` (decode MAVLink, the latter's
 frame builder is verified byte-for-byte against pymavlink).
-
-### Update (later in the same session)
-
-The "tick timer PERIOD reads 0" blocker recorded above was a **bad read**, not a
-real fault. `TCPWM_CNT_PERIOD` sits at counter offset **0x20**, not 0x40
-(0x40 is `TR_CMD`). With the right address the tick counter reads
-`CTRL=0x80000000`, `PERIOD=0x1E847F`, and `COUNTER` advancing normally.
 
 The real cause of the "frozen tick" was that `NDEBUG` was never defined for
 this board, so FreeRTOS `configASSERT()` stayed live and expands to
@@ -237,15 +225,29 @@ HSIOM PRT15   = 0x00131313   (P15.0/1/2 all sel 19 = SCB9 SPI MISO/MOSI/CLK)
 GPIO PRT20 OUT= 0x06         (P20.1/P20.2 chip selects both high = deselected)
 ```
 
-### Register offset trap
+### Register offset traps
 
-The SCB register map is NOT a flat 0x100-stride block. Verified offsets used
-above: `SCB_CTRL` 0x00, `STATUS` 0x04, `SPI_CTRL` **0x20**, `SPI_STATUS` 0x24.
-Reading 0x100/0x104 returns zeros and looks like "SPI not configured" when it
-is fine. Likewise `TCPWM_CNT_PERIOD` is at counter+**0x20** (0x40 is `TR_CMD`),
-and `infineon_spi_def_t` is 84 bytes with `scb`@0x30, `prescaler`@0x38,
-`clock_div`@0x40, `irq_num`@0x44, `mode`@0x50. Compute these with the real
-header rather than by hand.
+Almost every register in this bring-up has an offset that does not match the
+obvious guess. Reading the wrong one produces a plausible-looking value and
+sends you chasing a non-existent hardware fault, so decode these with the real
+header rather than by hand:
+
+| what | offset | trap |
+|---|---|---|
+| `SCB_SPI_CTRL` | SCB + **0x20** | not 0x100; 0x100 reads zero and looks like "SPI not configured" |
+| `SCB_SPI_STATUS` | SCB + 0x24 | same block, not 0x104 |
+| `TCPWM_CNT_PERIOD` | counter + **0x20** | 0x40 is `TR_CMD`; reading 0x40 gave "PERIOD = 0" and a false "tick frozen" |
+| `GPIO_PRT.CFG` | PRT + **0x44** | 0x04 is `OUT_CLR`; reading 0x04 made a correctly driven port look ANALOG |
+| `GPIO_PRT.IN` | PRT + 0x10 | |
+| `GPIO_PRT15` base | **0x40310780** | not 0x403100F0; stride is 0x80 and the index is the base |
+| DW1 channel n | **0x40298000 + 0x40*n** | the array sits at 0x8000, so ch16 is 0x40298400, not 0x40290b00 |
+
+`infineon_spi_def_t` is 84 bytes: `scb`@0x30, `prescaler`@0x38, `clock_div`@0x40,
+`irq_num`@0x44, `mode`@0x50.
+
+`BootMarker.cpp` still carries the wrong PRT constants for its SPI snapshot
+(`0x40310044` for CFG, `0x403100F0` for PRT15), so snapshot slots 0..2 are
+meaningless. Either fix them or ignore those columns.
 
 ### Clock enum mismatch (fixed)
 
@@ -274,30 +276,27 @@ The GPIO header has to stay `gpio_xmc7100_144_teqfp.h` because it is the only
 
 After this, `spiDeviceManager.initialize()` really does leave SCB9 in SPI mode.
 
-### Where the SPI configuration is lost
+### SPI bus state (verified healthy)
 
-`infineon_spi_snapshot_take(slot)` (see `BootMarker.h`) records SCB9 and the
-SPI pin mux at three points in the boot. Reading the three slots after a run
-localises a clobber to a phase:
+An earlier version of this file reported a clobber during `setup()` and a
+table of snapshot values. That conclusion came from reads through the wrong
+PRT15 base address (see the offset table above) and is withdrawn. What holds,
+measured at the correct addresses while the firmware runs:
 
-| slot | when | observed |
-|---|---|---|
-| 0 | after `spiDeviceManager.initialize()` | `CTRL=0x81000007`, `HSIOM=0x00131313` — correct |
-| 1 | after `callbacks->setup()` | all zero (never reached) |
-| 2 | after `set_system_initialized()` | all zero (never reached) |
+```
+SCB9_CTRL   = 0x81000007   (EN=1, SPI mode)
+SCB8_CTRL   = 0x81000009
+SCB7_CTRL   = 0x81000003
+HSIOM PRT15 = 0x00131313   (P15.0/1/2 on SCB9 SPI, sel 19)
+PRT15 CFG   = 0x00000668   (P15.0 HIGHZ, P15.1/P15.2 STRONG)
+PRT15 OUT   = 0x00000004   (SCLK idle high)
+spibus0/1/2._initialised = 1
+```
 
-`infineon_boot_marker` stays at 12 (`MAIN_TASK_STARTED`), so the firmware hangs
-inside `callbacks->setup()`. By the time it is sampled, `SCB_CTRL` reads
-`0x80000000` (MODE and OVS cleared) and `HSIOM PRT15` reads `0x00121213`
-(P15.1/P15.2 on the SCB9 **I2C** function, 18, instead of SPI, 19). So the
-clobber happens during setup(), before the IMU probe even finishes.
+So the SPI bus layer is healthy and nothing clobbers it. The IMU failure is
+above it, in the BMI088 probe.
 
-Note `PRT15_CFG` is `0x68` in both the snapshot and at run time, i.e. P15.1
-(MOSI) is a resistive pull-up rather than the strong drive `SPIBus::init()`
-asks for. Decode CFG with a **4-bit** stride from bit 0
-(`CY_GPIO_DRIVE_MODE_OFFSET == 2`), not 3 — a 3-bit decode gives nonsense.
-
-### IMU hardware is suspect
+### IMU probe fails before it reaches the bus
 
 The board may simply not have a working BMI088 on the SPI bus. Confirmed on the
 netlist:
@@ -314,16 +313,26 @@ gate it. `EXT_PS_CTL0` (P22.1, ball 131) and `DRV_VOUT` (P8.3, ball 130) are
 the **core** external regulator control signals from the datasheet, not an IMU
 power enable — that was a wrong lead.
 
-A scope on P15.2 (SCLK) and P20.2 (CS_ACC) while the firmware runs would settle
-whether the MCU emits anything at all.
+What is measured now: `PRT15 CFG = 0x668` and `OUT = 0x04`, so SCK and MOSI
+are driven and idle as expected. `PRT20 CFG = 0x000` and `OUT = 0x06`, i.e.
+**P20.1/P20.2 are still in ANALOG mode**, so the two chip selects are never
+driven at all - the `SPIDevice` constructor that would configure them
+(`cs_gpio == true`, confirmed in `spi_dev_bmi088_a`) evidently never ran, which
+means `get_device("bmi088_a")` returned null and `probe()` bailed out on its
+first line. That is the next thing to chase, not the wiring.
+
+`xFreeBytesRemaining` was 158 KB at the time, so a failed `NEW_NOTHROW` is
+unlikely; check the name/busid match in `SPIDeviceManager::get_device_ptr()`
+instead.
 
 ### SWD drops out
 
 `SWD/JTAG communication failure (Unexpected ACK '5'/'6' or No ACK)` happens
-often, and once the target stops answering even `--connect under-reset` and
-24 kHz fail. `pyocd list` still shows the probe, so it is the target side.
-**Power-cycle the board** (battery and USB) to recover. Flash at `-f 200k`, and
-if it fails, wait ~15 s and retry rather than lowering the clock further.
+often; `pyocd list` still shows the probe, so it is the target side. Use
+`-f 200k` for every pyocd invocation. If the target stops answering even at
+that clock, **power-cycle the board** (battery and USB) - and note that a
+mid-transfer failure shows up as a **truncated flash write**, which looks
+exactly like a firmware that never starts. Verify after flashing.
 
 ### hwdef.dat changes need a re-configure
 
@@ -344,31 +353,20 @@ Both read the FIFO status from the correct offsets: `TX_FIFO_STATUS` 0x208,
 0x30 for FIFO status returns `SPI_RX_CTRL` and reserved space and proves
 nothing.
 
-## WIFI SPI module (SCB7) + what the 2026-11 debugging session settled
+Added later, all read-only so they do not perturb a running firmware:
 
-### The board's real blocker is still the IMU, and it hides everything else
+- `ululu_wifi_regs.py` - SCB7 control/status, HSIOM PRT2, the WIFI_INT/RST
+  GPIO configuration and the PERI clock divider assignment.
+- `ululu_console_dma_probe.py` - SCB0 plus its DW1 RX/TX channels.
+- `ululu_task_probe.py` - the running task's TCB and its saved call stack,
+  decoded to symbols. Use this instead of sampling PC.
+- `ululu_stack_text.py` - printable runs on the main task stack; this is how
+  `Config Error: INS: unable to initialise driver` was recovered without a
+  console.
 
-`setup()` stops in `AP_BoardConfig::throw_error()`, which is an **intentional
-infinite loop**, so:
+## WIFI SPI module (SCB7)
 
-- the boot marker never passes 12 (`INFINEON_BOOT_MAIN_TASK_STARTED`);
-- no scheduler task runs, so nothing registered with `SCHED_TASK` can be
-  tested (this includes the WIFI 50Hz task);
-- the error text is only visible if the console works.
-
-`Tools/scripts/ululu_stack_text.py` recovers the message from the main task
-stack over SWD without a console. Current output:
-
-```
-Config Error: INS: unable to initialise driver
-```
-
-The three SPI buses are *not* the cause: `spibus0/1/2._initialised` all read 1
-and `SCB7/SCB8/SCB9 CTRL` all read with `ENABLED=1`, so the bus layer (after
-the `transfer_fullduplex` fix) is healthy. The failure is inside the BMI088
-driver's probe, see below.
-
-### The console is unusable for a different reason
+### The console is unreliable for its own reason
 
 `DEBUG_RX` (P0.0) floats when nothing is wired to the `烧录接口` header, so
 the DMA RX ring buffer overflows continuously. That used to print
@@ -385,17 +383,6 @@ ring with noise; wire the header or expect junk on the console.
 `..._MODULE_RESET` (17) and `..._LINK` (18) so a wiring fault can be told
 apart from a network fault. It does nothing while `WIFI_ENABLE` is 0, which is
 the default.
-
-### SWD reliability: 200 kHz, not 500 kHz
-
-At the default clock the target stops ACKing after it has been running for a
-while (`SWD/JTAG communication failure (No ACK)`). Use `-f 200k` for every
-pyocd invocation. 500 kHz sometimes works and then fails mid-transfer, which
-shows up as a **truncated flash write**: the tail of the image stays erased
-and the CPU runs off into blank flash at an address past the image end. Always
-verify after flashing with `Tools/scripts/`-style sampling (compare a few
-addresses against the hex) rather than trusting the loader's exit status;
-`pyocd load` can also time out **after** the write succeeded.
 
 ### Reading the boot marker: the address moves
 
@@ -454,15 +441,3 @@ over SWD and then opening the port loses the first packets:
 ```sh
 python3 /tmp/cap5.py 45   # see the capture helper in the session notes
 ```
-
-### Register offsets that cost time in this session
-
-- `GPIO_PRT_Type.CFG` is at **0x44**, not 0x04 (0x04 is `OUT_CLR`) and
-  `IN` is at 0x10. Reading 0x04 and calling it CFG makes a correctly
-  configured port look like it is in ANALOG mode.
-- `GPIO_PRT15` is at `0x40310780`, not `0x403100F0`; the PRT stride is 0x80
-  and the port index is the *base* offset. `BootMarker.cpp` still carries the
-  wrong constants for its SPI snapshot (`0x40310044`, `0x403100F0`), so the
-  snapshot values in slots 0..2 mean nothing - fix or ignore them.
-- `DW_Type` puts the channel array at 0x8000 with a 0x40 stride, so DW1
-  channel 16 is at `0x40298400`, not 0x40290b00.
