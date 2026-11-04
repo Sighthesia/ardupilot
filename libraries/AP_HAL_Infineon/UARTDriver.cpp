@@ -366,7 +366,9 @@ void Infineon::UARTDriver::uart_dma_rx_isr()
             return;
         }
 
-        if(rx_dma_ring_buffer->movetail(def_uart_info.dma[0]->block_size, def_uart_info.dma[0]->block_size)==true){
+        if(rx_dma_ring_buffer->movetail(def_uart_info.dma[0]->block_size, def_uart_info.dma[0]->block_size)) {
+            // reported through the RX statistics rather than printed: a
+            // printf here re-enters the UART driver from its own RX interrupt
             _rx_stats_dropped_bytes += def_uart_info.dma[0]->block_size;
         }
         _rx_stats_bytes += def_uart_info.dma[0]->block_size;

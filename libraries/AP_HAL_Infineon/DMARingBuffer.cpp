@@ -235,24 +235,34 @@ uint32_t Infineon::DMA_RingBuffer::read(uint8_t *data, uint32_t len)
     return l;
 }
 
+/*
+  Advance the tail (the write pointer the DMA engine has reached) and report
+  whether the reader fell behind.
+
+  There is deliberately no DEV_PRINTF on the overflow path. Printing here
+  re-enters the UART driver from inside its own RX interrupt, which appends
+  to the same ring buffer, overruns it again and recurses: the console output
+  turns into interleaved fragments of "UART overflow!" plus whatever the
+  firmware was really trying to say. On the UluluDriveDayun board P0.0
+  (DEBUG_RX) floats when nothing is wired to it, so line noise alone kept the
+  handler spamming fast enough to make every boot log unreadable.
+
+  The drop is counted in the driver's RX statistics instead, which is where
+  the rest of the UART accounting already lives.
+ */
 bool Infineon::DMA_RingBuffer::movetail(uint32_t offset, uint32_t align)
 {
     const uint32_t primask = offirq();
     tail += offset - tail % align;
 
-    if(tail -head > size){
-        // note: DEV_PRINTF goes through the UART driver and back into this
-        // buffer, so re-enable interrupts before it runs
-        onirq(primask);
-        DEV_PRINTF("UART overflow!\n");
-        const uint32_t primask2 = offirq();
+    bool overflowed = false;
+    if(tail - head > size){
         head = tail;
-        onirq(primask2);
-        return true;
+        overflowed = true;
     }
     onirq(primask);
 
-    return false;
+    return overflowed;
 }
 
 void Infineon::DMA_RingBuffer::movehead(uint32_t offset, uint32_t align)
@@ -284,13 +294,12 @@ uint8_t *Infineon::DMA_RingBuffer::getbase()
 }
 
 /*
-  These were a single shared "irq" field per buffer, so they could not nest:
-  if code inside a critical section called back into the buffer (DEV_PRINTF in
-  movetail() goes through UARTDriver::_write), the inner offirq() saw the field
-  already taken and did nothing, but the inner onirq() still restored PRIMASK.
-  The outer onirq() then found the field reset and did nothing as well, which
-  left interrupts either re-enabled too early or disabled for good. A latched
-  PRIMASK hangs every interrupt, including the FreeRTOS tick.
+  These used to be a single shared "irq" field per buffer, so they could not
+  nest: an inner offirq() saw the field already taken and did nothing, while
+  the inner onirq() still restored PRIMASK. The outer onirq() then found the
+  field reset and did nothing either, which left interrupts either re-enabled
+  too early or disabled for good - and a latched PRIMASK hangs every
+  interrupt, including the FreeRTOS tick.
 
   Save and restore the state locally instead, so nesting works.
  */
