@@ -47,6 +47,10 @@ public:
     // the link can be brought up before a GCS attaches.
     void update();
 
+    // one bring-up attempt from the HAL boot path, before setup() can park
+    // the firmware in an error loop. Records its progress in the boot marker.
+    void boot_probe();
+
     // AP_Param table, registered from AP_Vehicle::var_info
     static const struct AP_Param::GroupInfo var_info[];
 

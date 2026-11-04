@@ -24,7 +24,7 @@ bool Infineon::WiFiSPI::wait_idle()
         if (Cy_GPIO_Read(MAKE_PORT(int_pin), MAKE_NUM(int_pin)) != 0) {
             return true;
         }
-        hal.scheduler->delay_microseconds(100);
+        Cy_SysLib_DelayUs(100);
     }
     return false;
 }
@@ -263,9 +263,9 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
 
     // hardware reset, then give the module time to boot its radio
     Cy_GPIO_Write(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin), 0);
-    hal.scheduler->delay(10);
+    Cy_SysLib_Delay(10);
     Cy_GPIO_Write(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin), 1);
-    hal.scheduler->delay(100);
+    Cy_SysLib_Delay(100);
 
     _initialised = false;
     _udp = !use_tcp;
@@ -274,7 +274,7 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
         return false;
     }
     // a reset needs a moment before the next handshake is answered
-    hal.scheduler->delay(20);
+    Cy_SysLib_Delay(20);
 
     if (!connect_wifi(ssid, password)) {
         return false;

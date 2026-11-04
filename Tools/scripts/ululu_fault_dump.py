@@ -20,7 +20,7 @@ SCB = 0xE000ED00
 
 def pyocd(cmds):
     return subprocess.run(
-        ['pyocd', 'commander', '-u', PROBE, '-t', TARGET] + cmds,
+        ['pyocd', 'commander', '-u', PROBE, '-t', TARGET, '-f', '200k'] + cmds,
         capture_output=True, text=True, timeout=280).stdout
 
 

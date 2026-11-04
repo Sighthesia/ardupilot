@@ -37,7 +37,7 @@ def main() -> int:
         cmds += ['-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_WR, ord(ch))]
 
     subprocess.run(
-        ['pyocd', 'commander', '-u', PROBE, '-t', TARGET] + cmds,
+        ['pyocd', 'commander', '-u', PROBE, '-t', TARGET, '-f', '200k'] + cmds,
         capture_output=True, text=True, timeout=180)
 
     time.sleep(0.5)

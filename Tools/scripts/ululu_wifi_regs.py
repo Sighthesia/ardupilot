@@ -56,7 +56,7 @@ def pyocd(cmds, extra=()):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--clock', default='500k', help='SWD clock')
+    ap.add_argument('--clock', default='200k', help='SWD clock')
     args = ap.parse_args()
     extra = ['-f', args.clock]
 

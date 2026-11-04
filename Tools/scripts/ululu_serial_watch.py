@@ -25,8 +25,10 @@ TARGET = 'cyt4bb7cee'
 def reset_target() -> None:
     """Reset the MCU over SWD so the boot banner can be captured."""
     subprocess.run(
+        # 200 kHz: the board stops ACKing SWD at the default clock once it
+        # has been running for a while (see docs/swd-debugging-notes.md)
         ['pyocd', 'commander', '-u', PROBE_UID, '-t', TARGET,
-         '-c', 'reset', '-c', 'go'],
+         '-f', '200k', '-c', 'reset', '-c', 'go'],
         capture_output=True, text=True, timeout=120)
 
 

@@ -341,6 +341,18 @@ void AP_Vehicle::setup()
     AP_Param::check_var_info();
     load_parameters();
 
+#if HAL_WIFI_SPI_ENABLED
+    /*
+      Probe the WIFI module immediately after the parameters are available,
+      before any of the peripheral init below can park the firmware in
+      AP_BoardConfig::throw_error(). That loop is intentional and infinite,
+      so a module fault diagnosed after it would be indistinguishable from
+      the board fault that triggered it; probing now keeps the two apart and
+      puts the result in the boot banner.
+     */
+    wifi.boot_probe();
+#endif
+
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
     if (AP_BoardConfig::get_sdcard_slowdown() != 0) {
         // user wants the SDcard slower, we need to remount

@@ -5,8 +5,9 @@
 
 #include <AP_Math/AP_Math.h>
 
-#include "WiFiDriver.h"
+#include "BootMarker.h"
 #include "Scheduler.h"
+#include "WiFiDriver.h"
 
 using namespace Infineon;
 
@@ -594,5 +595,56 @@ void Infineon::WiFiDriver::update()
             // the buffer, a MAVLink link recovers from a dropped packet
             break;
         }
+    }
+}
+
+/*
+  Bring the link up from the HAL boot path, before callbacks->setup() runs.
+
+  This is not just an optimisation. A Config Error in setup() parks the
+  firmware in AP_BoardConfig::throw_error(), an intentional infinite loop, so
+  the 50Hz update() task never runs and a module fault would be
+  indistinguishable from a board fault. Doing one bring-up attempt here means:
+
+    - the SPI bus, the INT/RST GPIOs and the module handshake are exercised
+      and reported even on a board whose IMU/baro still fails;
+    - the boot marker tells a wiring fault (bus/module reset) apart from a
+      network fault (link), because each step marks its own stage.
+
+  Failure is not fatal: update() keeps retrying from the scheduler once the
+  vehicle is actually running.
+ */
+void Infineon::WiFiDriver::boot_probe()
+{
+    if (params.enabled == 0) {
+        return;
+    }
+
+    // the buffers are normally sized by _begin(); do it here because the HAL
+    // calls this before AP_SerialManager gets a chance to open the port
+    if (_readbuf.get_size() == 0) {
+        _readbuf.set_size_best(wifi_rx_buffer_size);
+        _writebuf.set_size_best(wifi_tx_buffer_size);
+    }
+
+    infineon_boot_mark(INFINEON_BOOT_WIFI_SPI_BUS);
+
+    _enabled = true;
+    if (hal.console != nullptr) {
+        hal.console->printf("WIFI: probing the SPI module\n");
+    }
+
+    infineon_boot_mark(INFINEON_BOOT_WIFI_MODULE_RESET);
+
+    if (!connect()) {
+        // connect() already reported what it could; leave the retry to
+        // update() and do not advance the marker to LINK
+        return;
+    }
+
+    infineon_boot_mark(INFINEON_BOOT_WIFI_LINK);
+
+    if (hal.console != nullptr) {
+        hal.console->printf("WIFI: link up, waiting for a ground station\n");
     }
 }

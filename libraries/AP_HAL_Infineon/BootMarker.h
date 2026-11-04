@@ -27,6 +27,15 @@ enum InfineonBootStage : uint32_t {
     INFINEON_BOOT_VEHICLE_SETUP_DONE = 13,
     INFINEON_BOOT_SYSTEM_INITIALISED = 14,
     INFINEON_BOOT_MAIN_LOOP = 15,
+
+    /*
+      WIFI SPI bring-up, recorded separately from the numeric stages above so
+      it stays readable when setup() parks in throw_error() and the stage
+      count never advances past MAIN_TASK_STARTED.
+     */
+    INFINEON_BOOT_WIFI_SPI_BUS = 16,
+    INFINEON_BOOT_WIFI_MODULE_RESET = 17,
+    INFINEON_BOOT_WIFI_LINK = 18,
 };
 
 /*
