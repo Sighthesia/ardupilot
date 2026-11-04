@@ -29,7 +29,14 @@ enum InfineonBootStage : uint32_t {
     INFINEON_BOOT_MAIN_LOOP = 15,
 };
 
+/*
+  Snapshot of the SCB9 registers taken right after spiDeviceManager.initialize()
+  returns. Comparing it with what the running firmware leaves behind shows
+  whether the configuration was never applied or was undone later.
+ */
 extern "C" {
 extern volatile uint32_t infineon_boot_marker;
+extern volatile uint32_t infineon_spi_snapshot[6];
 void infineon_boot_mark(uint32_t value);
+void infineon_spi_snapshot_take(void);
 }

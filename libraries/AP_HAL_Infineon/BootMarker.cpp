@@ -22,6 +22,7 @@
  */
 extern "C" {
 volatile uint32_t infineon_boot_marker;
+volatile uint32_t infineon_spi_snapshot[6];
 }
 
 namespace {
@@ -36,6 +37,22 @@ void mark(uint32_t value)
 void infineon_boot_mark(uint32_t value)
 {
     mark(value);
+}
+
+/*
+  Capture SCB9 and the SPI pin mux straight after the bus is initialised.
+  SCB9 is at 0x40690000; the register offsets are CTRL 0x00, SPI_CTRL 0x20,
+  HSIOM PRT15 0x403000F0, PRT15 CFG 0x40310044.
+ */
+extern "C" void infineon_spi_snapshot_take(void)
+{
+    const volatile uint32_t *const scb9 = (const volatile uint32_t *)0x40690000UL;
+    infineon_spi_snapshot[0] = scb9[0x00 / 4];      // SCB_CTRL
+    infineon_spi_snapshot[1] = scb9[0x20 / 4];      // SPI_CTRL
+    infineon_spi_snapshot[2] = *(volatile uint32_t *)0x403000F0UL;  // HSIOM PRT15
+    infineon_spi_snapshot[3] = *(volatile uint32_t *)0x40310044UL;  // PRT15 CFG
+    infineon_spi_snapshot[4] = *(volatile uint32_t *)0x40310000UL;  // PRT15 OUT
+    infineon_spi_snapshot[5] = *(volatile uint32_t *)0x40300140UL;  // HSIOM PRT20
 }
 
 #endif  // CONFIG_HAL_BOARD == HAL_BOARD_INFINEON

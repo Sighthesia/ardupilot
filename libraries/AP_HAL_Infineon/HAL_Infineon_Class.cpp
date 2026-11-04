@@ -126,6 +126,9 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     infineon_boot_mark(INFINEON_BOOT_I2C_READY);
     spiDeviceManager.initialize();
     infineon_boot_mark(INFINEON_BOOT_SPI_READY);
+    // capture what the bus init actually left behind, so it can be compared
+    // with the state the running firmware ends up in
+    infineon_spi_snapshot_take();
     flashStorage.init();
     infineon_boot_mark(INFINEON_BOOT_STORAGE_READY);
     analoginput.init();
