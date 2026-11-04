@@ -343,3 +343,93 @@ Both read the FIFO status from the correct offsets: `TX_FIFO_STATUS` 0x208,
 `RX_FIFO_STATUS` 0x308, `TX_FIFO_WR` 0x240, `RX_FIFO_RD` 0x340. Reading 0x2C or
 0x30 for FIFO status returns `SPI_RX_CTRL` and reserved space and proves
 nothing.
+
+## WIFI SPI module (SCB7) + what the 2026-11 debugging session settled
+
+### The board's real blocker is still the IMU, and it hides everything else
+
+`setup()` stops in `AP_BoardConfig::throw_error()`, which is an **intentional
+infinite loop**, so:
+
+- the boot marker never passes 12 (`INFINEON_BOOT_MAIN_TASK_STARTED`);
+- no scheduler task runs, so nothing registered with `SCHED_TASK` can be
+  tested (this includes the WIFI 50Hz task);
+- the error text is only visible if the console works.
+
+`Tools/scripts/ululu_stack_text.py` recovers the message from the main task
+stack over SWD without a console. Current output:
+
+```
+Config Error: INS: unable to initialise driver
+```
+
+The three SPI buses are *not* the cause: `spibus0/1/2._initialised` all read 1
+and `SCB7/SCB8/SCB9 CTRL` all read with `ENABLED=1`, so the bus layer (after
+the `transfer_fullduplex` fix) is healthy. The failure is inside the BMI088
+driver's probe, see below.
+
+### The console is unusable for a different reason
+
+`DEBUG_RX` (P0.0) floats when nothing is wired to the `烧录接口` header, so
+the DMA RX ring buffer overflows continuously. That used to print
+`UART overflow!` **from inside its own RX interrupt**, re-entering the UART
+driver and garbling every log line. The print is gone now (counted in
+`_rx_stats_dropped_bytes` instead), but a floating RX pin will still fill the
+ring with noise; wire the header or expect junk on the console.
+
+### Boot-time probe so a module fault cannot hide behind a board fault
+
+`WiFiDriver::boot_probe()` is called from `AP_Vehicle::setup()` right after
+`load_parameters()`, before the peripheral init that can park in
+`throw_error()`. It marks `INFINEON_BOOT_WIFI_SPI_BUS` (16),
+`..._MODULE_RESET` (17) and `..._LINK` (18) so a wiring fault can be told
+apart from a network fault. It does nothing while `WIFI_ENABLE` is 0, which is
+the default.
+
+### SWD reliability: 200 kHz, not 500 kHz
+
+At the default clock the target stops ACKing after it has been running for a
+while (`SWD/JTAG communication failure (No ACK)`). Use `-f 200k` for every
+pyocd invocation. 500 kHz sometimes works and then fails mid-transfer, which
+shows up as a **truncated flash write**: the tail of the image stays erased
+and the CPU runs off into blank flash at an address past the image end. Always
+verify after flashing with `Tools/scripts/`-style sampling (compare a few
+addresses against the hex) rather than trusting the loader's exit status;
+`pyocd load` can also time out **after** the write succeeded.
+
+### Reading the boot marker: the address moves
+
+`infineon_boot_marker` is in `.bss` and changes address on almost every build.
+Re-read it with
+`arm-none-eabi-nm build/UluluDriveDayun/bin/arducopter | grep infineon_boot_marker`
+before using it. Reading a stale address returns 0 and looks like "firmware
+never started".
+
+### halting perturbs what you are measuring
+
+`pyocd ... halt` plus `reg pc` frequently lands on `Reset_Handler` or inside
+`prvIdleTask` purely because of where the halt landed, and `--connect attach`
+still halts. Read **RAM** (counters, markers, TCBs) instead of PC whenever the
+question is "what is the firmware doing". `Tools/scripts/ululu_task_probe.py`
+decodes the current task and its saved call stack from RAM only.
+
+### AP_Param constraints that bite when adding a driver's parameters
+
+- No string type exists anywhere in the tree, so text is a byte array
+  terminated by 0 (see `WiFiDriver`, `WIFI_SSID0..31`).
+- A nested group has 6 index bits, but **index 0 is reinterpreted as 63**,
+  so a nested table can hold at most 63 entries with indices 1..63. A 64-entry
+  table fails `check_var_info()` with
+  `Duplicate group idx 63 for <last>`.
+- A group's `@Path:` file must be listed, and the parameters are visible as
+  `<PREFIX><GROUP>_<NAME>`; `WIFI_PASS_PW1` comes from
+  `AP_SUBGROUPINFO(params.password, "PASS_", 34, ...)`.
+
+### pyocd build prerequisite
+
+`Tools/AP_Periph/wscript` imports `em`/`pexpect` at *parse* time, so the whole
+build fails with "you need to install empy" even for `--target copter`. Run
+waf through an interpreter that has them
+(`/tmp/apvenv/bin/python modules/waf/waf-light copter`); `PYTHON=... ./waf`
+does not work because `waf` re-execs `modules/waf/waf-light` with its own
+interpreter.
