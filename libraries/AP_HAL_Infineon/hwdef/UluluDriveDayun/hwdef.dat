@@ -3,7 +3,7 @@
     "BOARD" : "UluluDriveDayun",
     "MCU"   : "CYT4BB7CXE",
 
-    "NETLIST_PIN_MAP" : "DEBUG_TX=U1.3=P0.1, DEBUG_RX=U1.2=P0.0 (serial0/SCB0); LED_1=U1.85=P14.5, LED_2=U1.84=P14.4 (1k series to 3.3V, active low); ESC A/B=U1.75=P13.1, U1.74=P13.0 (SCB3); IMU SPI=SCB9 SCLK_IMU=P15.2, MOSI_IMU=P15.1, MISO_IMU=P15.0 with GPIO chip selects CS_BMI_ACC=P20.2, CS_BMI_GYRO=P20.1, CS_ICM=P19.2; IMU heater PWM_HEAT=U1.83=P14.1 (active high)",
+    "NETLIST_PIN_MAP" : "DEBUG_TX=U1.3=P0.1, DEBUG_RX=U1.2=P0.0 (serial0/SCB0); LED_1=U1.85=P14.5, LED_2=U1.84=P14.4 (1k series to 3.3V, active low); ESC A/B=U1.75=P13.1, U1.74=P13.0 (SCB3); IMU SPI=SCB9 SCLK_IMU=P15.2, MOSI_IMU=P15.1, MISO_IMU=P15.0 with GPIO chip selects CS_BMI_ACC=P20.2, CS_BMI_GYRO=P20.1, CS_ICM=P19.2; IMU heater PWM_HEAT=U1.83=P14.1 (active high); WIFI SPI=SCB7 MISO=P2.0, MOSI=P2.1, SCK=P2.2, hardware SELECT0=P2.3 with WIFI_INT=P0.2 and WIF_RST=P0.3 (the netlist names the bus SCB1 but P2.0..P2.3 only carry SCB7 alternate functions)",
 
     "HAL_HAVE_IMU_HEATER" : 1,
     "HAL_HEATER_GPIO_PIN" : "MAKE_PIN(14,1)",
@@ -14,6 +14,17 @@
     "HAL_SERIAL_USB" : "HAL_SERIAL_0",
     "DEFAULT_SERIAL3_PROTOCOL" : "SerialProtocol_AM32Kiss",
     "DEFAULT_SERIAL3_BAUD" : 115200,
+
+    "NETLIST_WIFI" : "SERIAL6 is the SeekFree high speed WIFI SPI module on SCB7, so it behaves like any other telemetry port: SERIAL6_PROTOCOL 2 is MAVLink2 and the ground station connects over UDP to WIFI_IP0..3:WIFI_PORT",
+    "DEFAULT_SERIAL6_PROTOCOL" : "SerialProtocol_MAVLink2",
+    "DEFAULT_SERIAL6_BAUD" : 115200,
+
+    "HAL_WIFI_SPI_ENABLED" : 1,
+    "HAL_WIFI_SPI_SPIDEV" : "\"wifi\"",
+    "HAL_WIFI_SPI_INT_PIN" : "MAKE_PIN(0,2)",
+    "HAL_WIFI_SPI_RST_PIN" : "MAKE_PIN(0,3)",
+    "HAL_WIFI_SPI_SERIAL" : "HAL_SERIAL_6",
+
     "AP_NOTIFY_GPIO_LED_2_ENABLED" : 1,
     "HAL_GPIO_A_LED_PIN" : "MAKE_PIN(14,5)",
     "HAL_GPIO_B_LED_PIN" : "MAKE_PIN(14,4)",
@@ -145,6 +156,20 @@
                 "prediv": 10,
                 "mode" : 3
             }
+        ],
+        [
+            {
+                "id"  : 2,
+                "SCB" : 7,
+                "CLK" : [2,2],
+                "MOSI": [2,1],
+                "MISO": [2,0],
+                "select" : [[2,3]],
+                "DIVIDER" : 5,
+                "prediv": 4,
+                "clock_div" : 14,
+                "mode" : 3
+            }
         ]
     ],
     "SPIDEV" : [
@@ -165,6 +190,12 @@
             "name": "icm42688p",
             "busid" : 0,
             "gpio" : [19,2]
+        },
+        {
+            "Bus" : "SPI",
+            "name": "wifi",
+            "busid" : 2,
+            "address" : 0
         }
     ],
     "IMU"  : [

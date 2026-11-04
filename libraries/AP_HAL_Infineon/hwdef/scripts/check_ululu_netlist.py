@@ -25,7 +25,7 @@ HWDEF = os.path.join(ROOT, 'libraries', 'AP_HAL_Infineon', 'hwdef',
 # CYT4BB7 144-TEQFP package pin -> port pin, taken from the datasheet
 # "Package pin list and alternate functions" table (002-26591).
 PACKAGE_TO_PORT = {
-    2: 'P0.0', 3: 'P0.1',
+    2: 'P0.0', 3: 'P0.1', 4: 'P0.2', 5: 'P0.3', 6: 'P1.0',
     7: 'P1.1',
     8: 'P2.0', 9: 'P2.1', 10: 'P2.2', 11: 'P2.3',
     13: 'P3.0', 14: 'P3.1', 15: 'P3.2', 16: 'P3.3', 17: 'P3.4',
@@ -104,6 +104,15 @@ def main():
     # the IMU heater
     errors += check('PWM_HEAT', nets, 'PWM_HEAT', 'P14.1')
 
+    # the WIFI SPI module is on SCB7, even though the netlist calls the
+    # nets SCB1: P2.0..P2.3 carry no SCB1 alternate function at all
+    errors += check('SCB7_MISO', nets, 'SCB1_MISO (0)', 'P2.0')
+    errors += check('SCB7_MOSI', nets, 'SCB1_MOSI (0)', 'P2.1')
+    errors += check('SCB7_SCLK', nets, 'SCB1_SCLK (0)', 'P2.2')
+    errors += check('SCB7_SEL0', nets, 'SCB1_SEL0 (0)', 'P2.3')
+    errors += check('WIFI_INT', nets, 'WIFI_INT', 'P0.2')
+    errors += check('WIF_RST', nets, 'WIF_RST', 'P0.3')
+
     # I2C moved to SCB5
     errors += check('P7.1', nets, 'P7.1', 'P7.1')
     errors += check('P7.2', nets, 'P7.2', 'P7.2')
@@ -133,6 +142,32 @@ def main():
     i2c = hwdef['I2C'][0][0]
     if (i2c['SCL'], i2c['SDA'], i2c['SCB']) != ([7, 2], [7, 1], 5):
         errors.append('hwdef I2C0 is not SCB5 P7.2/P7.1')
+
+    # the WIFI bus is SCB7, driven through its hardware SELECT0
+    wifi_bus = [b for b in hwdef['SPI'] if b[0].get('SCB') == 7]
+    if len(wifi_bus) != 1:
+        errors.append('hwdef has no SPI bus on SCB7')
+    else:
+        wifi = wifi_bus[0][0]
+        if (wifi['CLK'], wifi['MOSI'], wifi['MISO']) != ([2, 2], [2, 1], [2, 0]):
+            errors.append('hwdef SCB7 is not on P2.2/P2.1/P2.0')
+        if wifi['select'] != [[2, 3]]:
+            errors.append('hwdef SCB7 does not use P2.3 as its hardware select')
+
+    wifi_dev = {d['name']: d for d in hwdef['SPIDEV']}.get('wifi')
+    if wifi_dev is None:
+        errors.append('hwdef has no wifi spidev')
+    elif wifi_dev.get('busid') != 2 or wifi_dev.get('address') != 0:
+        errors.append('hwdef wifi spidev is not on bus 2 with SELECT0')
+
+    for key, pin in (('HAL_WIFI_SPI_INT_PIN', 'MAKE_PIN(0,2)'),
+                     ('HAL_WIFI_SPI_RST_PIN', 'MAKE_PIN(0,3)')):
+        if hwdef.get(key) != pin:
+            errors.append(f'hwdef {key} is not {pin}')
+    if hwdef.get('HAL_WIFI_SPI_SPIDEV') != '"wifi"':
+        errors.append('hwdef HAL_WIFI_SPI_SPIDEV does not name the wifi spidev')
+    if hwdef.get('HAL_WIFI_SPI_ENABLED') != 1:
+        errors.append('hwdef does not enable HAL_WIFI_SPI_ENABLED')
 
     # no peripheral may claim the same pin twice
     seen = {}
