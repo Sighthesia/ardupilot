@@ -38,6 +38,10 @@ RX_FIFO_RD = SCB9 + 0x340
 HSIOM_PRT15 = 0x403000F0
 HSIOM_SPI_ALL = 0x00131313
 
+# P15.0 HIGHZ(0x8) | P15.1 STRONG_IN_OFF(0x6)<<2 | P15.2 STRONG_IN_OFF(0x6)<<4
+PRT15_CFG_REG = 0x40310044
+PRT15_CFG_SPI = 0x00000078
+
 PRT15 = 0x40310000
 PRT15_CFG = PRT15 + 0x44
 PRT15_IN = PRT15 + 0x10
@@ -72,6 +76,7 @@ def one_shot(cs, reg=0x00, nbytes=1):
 
     cmds = ['--connect', 'attach', '-c', 'core 1', '-c', 'halt',
             '-c', 'write32 0x%08X 0x%08X' % (HSIOM_PRT15, HSIOM_SPI_ALL),
+            '-c', 'write32 0x%08X 0x%08X' % (PRT15_CFG_REG, PRT15_CFG_SPI),
             '-c', 'write32 0x%08X 0x%08X' % (SCB_CTRL, CTRL_SPI_OVS8),
             '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, 0x2),
             '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, 0x2),
