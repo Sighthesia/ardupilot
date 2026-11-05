@@ -9,6 +9,7 @@ namespace Infineon {
     class I2CDevice;
     class I2CDeviceManager;
     class I2CBus;
+    class MT9V034Capture;
     class OpticalFlow;
     class RCInput;
     class RCOutput;
