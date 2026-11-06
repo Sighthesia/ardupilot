@@ -28,6 +28,8 @@ SCB9 = 0x40690000
 SCB_CTRL = SCB9 + 0x000
 SPI_CTRL = SCB9 + 0x020
 TX_FIFO_CTRL = SCB9 + 0x204
+# the FIFO clear bit is bit16; writing 0x2 only sets the trigger level
+FIFO_CLEAR = 0x00010000
 TX_FIFO_STATUS = SCB9 + 0x208
 RX_FIFO_CTRL = SCB9 + 0x304
 RX_FIFO_STATUS = SCB9 + 0x308
@@ -81,8 +83,8 @@ def read_reg(cs, reg=0x00, nbytes=1, warmup=False):
             '-c', 'write32 0x%08X 0x%08X' % (SCB_CTRL, CTRL_SPI_OVS8)]
 
     for _ in range(2 if warmup else 1):
-        cmds += ['-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, 0x2),
-                 '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, 0x2)]
+        cmds += ['-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, FIFO_CLEAR),
+                 '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, FIFO_CLEAR)]
         # drive the chip select, both pins explicitly configured first
         cmds += ['-c', 'read32 0x%08X' % PRT20_CFG,
                  '-c', 'write32 0x%08X 0x%08X' % (PRT20_OUT_CLR, 1 << cs)]

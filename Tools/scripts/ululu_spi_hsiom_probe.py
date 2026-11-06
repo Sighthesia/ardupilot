@@ -26,6 +26,8 @@ TARGET = 'cyt4bb7cee'
 SCB9 = 0x40690000
 SCB_CTRL = SCB9 + 0x000
 TX_FIFO_CTRL = SCB9 + 0x204
+# the FIFO clear bit is bit16; writing 0x2 only sets the trigger level
+FIFO_CLEAR = 0x00010000
 RX_FIFO_CTRL = SCB9 + 0x304
 RX_FIFO_STATUS = SCB9 + 0x308
 TX_FIFO_WR = SCB9 + 0x240
@@ -65,8 +67,8 @@ def read_chipid(cs):
            '-c', 'write32 0x%08X 0x%08X' % (SCB_CTRL, CTRL_SPI_OVS8)])
     # clear both FIFOs and assert the chip select
     pyocd(['-c', 'core 1', '-c', 'halt',
-           '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, 0x2),
-           '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, 0x2),
+           '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, FIFO_CLEAR),
+           '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, FIFO_CLEAR),
            '-c', 'write32 0x%08X 0x%08X' % (PRT20_OUT_CLR, 1 << cs)])
     # register 0x00 read is 0x80, followed by one dummy byte
     pyocd(['-c', 'core 1', '-c', 'halt',

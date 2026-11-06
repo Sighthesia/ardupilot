@@ -249,32 +249,23 @@ header rather than by hand:
 (`0x40310044` for CFG, `0x403100F0` for PRT15), so snapshot slots 0..2 are
 meaningless. Either fix them or ignore those columns.
 
-### Clock enum mismatch (fixed)
+### Clock enum "mismatch" was a false lead (withdrawn)
 
-`cyt4bb7cee.h` includes `xmc7100_config.h`, so every `PCLK_SCB<n>_CLOCK` enum
-comes from the XMC7100 family. The CYT4BB7 is a TVII-BH part whose matching
-table is `tviibh16m_config.h`, and the SCB targets there sit six entries
-higher:
+An earlier version of this file claimed `PCLK_SCB<n>_CLOCK` had to come from
+`tviibh16m_config.h` (SCB9 = 0x0127) rather than `xmc7100_config.h` (0x0121),
+and added `cyt4bb7_clk_fix.h` to override them.
 
-```
-SCB0   0x0118 (xmc7100)  vs  0x011E (tviibh16m)
-SCB3   0x011B            vs  0x0121
-SCB5   0x011D            vs  0x0123
-SCB8   0x0120            vs  0x0126
-SCB9   0x0121            vs  0x0127
-```
+That was wrong. With the override applied SERIAL0 stopped working entirely:
+`SCB0_CTRL` still showed UART mode, but the TX FIFO never drained and the
+board went silent on the console. Both config headers document the same enum
+as `scb[n].clock`, so the XMC7100 table is the correct one for this part. The
+override has been removed; do not reintroduce it.
 
-Passing the XMC7100 value to `Cy_SysClk_PeriPclk*()` targets the wrong
-peripheral: for SCB9, `0x0121` is the SCB3 clock slot, so SCB9 never received a
-divider. The calls still reported success because the `CY_ASSERT`s inside
-`infineon_init_clock()` compile to nothing under `NDEBUG`.
-
-Fixed by `libraries/AP_HAL_Infineon/cyt4bb7_clk_fix.h`, which overrides only
-the clock enums and is included from `src/infineon.h` after the PDL headers.
-The GPIO header has to stay `gpio_xmc7100_144_teqfp.h` because it is the only
-144-TEQFP pin map in the PDL and the pin names match between the families.
-
-After this, `spiDeviceManager.initialize()` really does leave SCB9 in SPI mode.
+What the episode did establish: `CY_ASSERT_L2/L3` compile to nothing under
+`NDEBUG`, so `infineon_init_clock()` reports success even when every one of its
+four steps fails. If a peripheral turns out to have no clock, that function is
+where to look - but confirm it by reading the divider assignment back, not by
+swapping enum tables.
 
 ### SPI bus state (verified healthy)
 
@@ -324,6 +315,48 @@ first line. That is the next thing to chase, not the wiring.
 `xFreeBytesRemaining` was 158 KB at the time, so a failed `NEW_NOTHROW` is
 unlikely; check the name/busid match in `SPIDeviceManager::get_device_ptr()`
 instead.
+
+### FIFO clear is bit16, not a value of 2
+
+`TX_FIFO_CTRL` and `RX_FIFO_CTRL` clear their FIFO with **bit 16**
+(`0x00010000`). Writing `0x2` sets only the trigger level and clears nothing,
+so a probe that "clears" with 0x2 keeps reading stale bytes from earlier
+transfers. This produced a long false trail: the RX FIFO appeared to hold
+`0x00` for every byte, which looked like MISO stuck low, when in fact nothing
+had been read at all. With `0x10000` the FIFO really empties and an idle bus
+reads back `0xFF`, which is what a deasserted chip select should look like.
+
+### Only the accelerometer's chip select gets configured
+
+`AP_InertialSensor_BMI088::probe()` evaluates its arguments left to right:
+
+```cpp
+AP_InertialSensor_BMI088::probe(*this,
+    hal.spi->get_device("bmi088_a"),
+    hal.spi->get_device("bmi088_g"), ...)
+```
+
+`SPIDevice`'s constructor is what drives a GPIO chip select high. So if the
+accel probe bails out early, `get_device("bmi088_g")` is never evaluated, its
+constructor never runs, and P20.1 is left at whatever reset state it had. Seen
+directly: `PRT20_CFG = 0x660`, i.e. P20.2 is `STRONG_IN_OFF` but P20.1 is
+`HIGHZ`. A `HIGHZ` pin cannot pull the gyro chip select low, so the gyro can
+never answer. Treat `P20.1 == HIGHZ` as proof that the accel probe failed
+before it got as far as the gyro.
+
+Note this also means `PRT20_CFG == 0` (nothing configured at all) tells you the
+IMU probe never ran — which is what happens when `hwdef.dat` has no `"IMU"`
+section and the backend is not even linked in.
+
+### hwdef.dat edits are not picked up by a plain rebuild
+
+Beyond needing `waf configure`, note that an in-progress edit to `hwdef.dat`
+can leave the tree in a confusing state: if another session removed the `"IMU"`
+section and you restore it with `git checkout`, the generated `hwdef.h` still
+reflects the removed version until you re-run `configure`. Symptom:
+`arm-none-eabi-nm ... | grep AP_InertialSensor_BMI088` returns nothing, and
+`PRT20_CFG` reads 0 at run time. Always re-run `configure` after touching
+`hwdef.dat`, then confirm the backend symbols are present in the binary.
 
 ### SWD drops out
 

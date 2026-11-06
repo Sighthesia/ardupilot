@@ -36,6 +36,12 @@ enum InfineonBootStage : uint32_t {
     INFINEON_BOOT_WIFI_SPI_BUS = 16,
     INFINEON_BOOT_WIFI_MODULE_RESET = 17,
     INFINEON_BOOT_WIFI_LINK = 18,
+
+    /*
+      Camera bring-up probe, run from the HAL boot path before the scheduler
+      exists because setup() can park in the INS path on this board.
+     */
+    INFINEON_BOOT_CAMERA_PROBED = 19,
 };
 
 /*

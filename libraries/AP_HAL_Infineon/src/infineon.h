@@ -9,8 +9,6 @@
 #include "cy_pdl.h"
 #include "system_cat1c.h"
 
-// must come after the PDL headers so the enums are already defined
-#include "cyt4bb7_clk_fix.h"
 
 #include "FreeRTOS.h"
 #include "task.h"

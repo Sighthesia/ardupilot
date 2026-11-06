@@ -9,6 +9,7 @@
 #include "HAL_Infineon_Class.h"
 #include "AP_HAL_Infineon_Private.h"
 #include "BootMarker.h"
+#include "MT9V034Capture.h"
 
 using namespace Infineon;
 
@@ -149,6 +150,16 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     infineon_boot_mark(INFINEON_BOOT_RCIN_READY);
     rcoutput_.init();
     infineon_boot_mark(INFINEON_BOOT_RCOUT_READY);
+
+    /*
+      Camera bring-up probe. Runs here, before the scheduler exists, because
+      on this board setup() can park in the INS path and no SCHED_TASK ever
+      runs. The probe is bounded (a couple of milliseconds of cycle delay)
+      and records its result in RAM for read-back over SWD; it never blocks
+      and never claims a frame.
+     */
+    Infineon::MT9V034Capture::run_probe();
+    infineon_boot_mark(INFINEON_BOOT_CAMERA_PROBED);
 
     scheduler->init();
     infineon_boot_mark(INFINEON_BOOT_SCHEDULER_READY);

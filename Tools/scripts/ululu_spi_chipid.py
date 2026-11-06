@@ -29,6 +29,8 @@ SCB_CTRL = SCB9 + 0x000
 SPI_CTRL = SCB9 + 0x020
 SPI_STATUS = SCB9 + 0x024
 TX_FIFO_CTRL = SCB9 + 0x204
+# the FIFO clear bit is bit16; writing 0x2 only sets the trigger level
+FIFO_CLEAR = 0x00010000
 TX_FIFO_STATUS = SCB9 + 0x208
 RX_FIFO_CTRL = SCB9 + 0x304
 RX_FIFO_STATUS = SCB9 + 0x308
@@ -78,8 +80,8 @@ def one_shot(cs, reg=0x00, nbytes=1):
             '-c', 'write32 0x%08X 0x%08X' % (HSIOM_PRT15, HSIOM_SPI_ALL),
             '-c', 'write32 0x%08X 0x%08X' % (PRT15_CFG_REG, PRT15_CFG_SPI),
             '-c', 'write32 0x%08X 0x%08X' % (SCB_CTRL, CTRL_SPI_OVS8),
-            '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, 0x2),
-            '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, 0x2),
+            '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, FIFO_CLEAR),
+            '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, FIFO_CLEAR),
             '-c', 'write32 0x%08X 0x%08X' % (PRT20_OUT_CLR, 1 << cs)]
 
     for b in tx:

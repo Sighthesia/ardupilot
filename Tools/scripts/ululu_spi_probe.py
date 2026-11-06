@@ -33,6 +33,8 @@ SPI_CTRL = SCB9 + 0x020
 SPI_STATUS = SCB9 + 0x024
 TX_CTRL = SCB9 + 0x200
 TX_FIFO_CTRL = SCB9 + 0x204
+# the FIFO clear bit is bit16; writing 0x2 only sets the trigger level
+FIFO_CLEAR = 0x00010000
 TX_FIFO_STATUS = SCB9 + 0x208
 TX_FIFO_WR = SCB9 + 0x240
 RX_CTRL = SCB9 + 0x300
@@ -95,8 +97,8 @@ def probe(reg, cs, label):
 
     # clear both FIFOs, then assert the chip select
     pyocd(['-c', 'core 1', '-c', 'halt',
-           '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, 0x00000002),
-           '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, 0x00000002),
+           '-c', 'write32 0x%08X 0x%08X' % (TX_FIFO_CTRL, FIFO_CLEAR),
+           '-c', 'write32 0x%08X 0x%08X' % (RX_FIFO_CTRL, FIFO_CLEAR),
            '-c', 'write32 0x%08X 0x%08X' % (PRT20_OUT_CLR, 1 << cs)])
 
     # BMI088 needs a dummy byte after the address, then the payload follows
