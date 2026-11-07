@@ -485,6 +485,32 @@ waf through an interpreter that has them
 does not work because `waf` re-execs `modules/waf/waf-light` with its own
 interpreter.
 
+### pyocd soft reset does not restart this board
+
+`pyocd cmd ... -c reset -c go` reports success but the core does not come back:
+RAM and every peripheral register read back as 0 and the boot marker never
+moves. A power cycle (battery and USB) is the only reliable restart. Treat a
+"firmware does not start" report right after a soft reset as this, not as a
+new bug, and verify the flash image separately before chasing it.
+
+### The WIFI parameter group needs AP_SUBGROUPPTR, not AP_SUBGROUPINFO
+
+The driver object lives in the HAL, because the SERIAL6 slot has to be filled
+during global construction, long before any vehicle exists. AP_Vehicle
+therefore holds a pointer, registered with AP_SUBGROUPPTR and bound at the top
+of setup() before load_parameters().
+
+AP_SUBGROUPINFO cannot be used for this: it takes __builtin_offsetof of the
+member, so a reference or a separate object puts every WIFI_* parameter
+somewhere other than the live driver. The symptom is a parameter that reads
+back as set over MAVLink while the driver behaves as if it were zero, because
+there really are two objects.
+
+The scheduler table has the same trap: SCHED_TASK_CLASS captures its argument
+during static initialisation, so binding `vehicle.wifi` there captures a null
+pointer and update() is silently never called. Bind the static member instance
+directly instead.
+
 ### WIFI module: joins the AP but the SPI reply is all zero (2026-11)
 
 An earlier version of this file claimed the WIFI link was verified end to end.
