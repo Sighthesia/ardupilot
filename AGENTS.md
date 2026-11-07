@@ -375,6 +375,37 @@ build then fails with `fatal error: hwdef.h: No such file or directory`. Run
 `./waf configure --board UluluDriveDayun --disable-Werror` after editing
 `hwdef.dat`.
 
+### MISO needs the internal pull-up (root cause of the IMU failure)
+
+The IMU daughter board has **no external pull-up on MISO_IMU**. With the pin
+configured as `CY_GPIO_DM_HIGHZ` the line floats: it drifts on leakage, picks
+up a ~10 ns glitch from every SCLK edge through crosstalk, and the SPI block
+samples that drift instead of a defined level. Every CHIPID read returned
+garbage.
+
+`Cy_GPIO_Pin_FastInit(..., CY_GPIO_DM_PULLUP, 0, hsiom)` on MISO fixes it:
+drive mode 2 (resistive pull-up) with the input buffer enabled. The sensor's
+push-pull output overrides the pull-up while it drives; the pull-up holds the
+line high whenever the sensor releases it. The scope decoder then shows the
+full probe sequence - MOSI 0x80 answered by MISO 0x1E (accel CHIPID) on both
+the dummy and the real read - and the firmware reaches the main loop
+(`infineon_boot_marker` = 15) for the first time.
+
+After the sensor releases MISO the line charges back up through the internal
+pull-up with an RC time constant of a few microseconds. That slow exponential
+ramp on the scope between transfers is normal and harmless; sampling only
+happens while the sensor drives the line.
+
+### CAT1C GPIO CFG register: four bits per pin
+
+`GPIO_PRT_CFG` packs each pin as **four bits on a stride of four**:
+bits 4n+0..2 are the drive mode, bit 4n+3 is `IN_EN` (input buffer enable).
+So `CY_GPIO_DM_PULLUP` (0xA = 0b1010) means drive mode 2 with the input buffer
+on. Decode with the `GPIO_PRT_CFG_DRIVE_MODE<n>_Pos` values from
+`cyip_gpio_v3.h` (0, 4, 8, ...) and read bit 4n+3 separately; a naive
+three-bit mental model makes the fields look overlapping and the decoded
+values make no sense.
+
 ### Debugging probes
 
 `Tools/scripts/ululu_spi_chipid.py` performs a whole CHIPID read inside a
