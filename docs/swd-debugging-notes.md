@@ -149,3 +149,53 @@ configure，`hwdef.h` 还是旧版，`arm-none-eabi-nm | grep BMI088` 返回空�
 教训：**验证范围要覆盖"我改的东西有没有弄坏别的东西"**。
 只看到 SCB9 变成 `0x81000007` 就当成功，没去测串口，于是把一个更严重的
 回归藏了一整轮。
+
+## 示波器自带的解码优先于自己写脚本反推
+
+同一个 SPI 传输，示波器的 `:DECode:LIST1:RESult?` 给出 `MOSI=0x80 / MISO=0x1E`
+（BMI088 的 CHIPID），而我手写的"按 SCLK 上升沿采样"脚本给出
+`MOSI=0xA4 / MISO=0xFF`。
+
+差别在帧边界和采样点：脚本不知道示波器用的是什么 SS 判定、什么 CPHA、从哪个
+边沿开始算第 1 位，累积几个字节就完全错位。更糟的是错位后的结果**看起来仍然
+有意义**，于是把排查引向"这是串扰"的错误结论，白白多花了好几轮。
+
+**规则：只要示波器上配了解码器，先读它的结果。** 只有在解码器没配、或者要验证
+解码器本身是否正确时才自己反推。
+
+skill 里 `scripts/read_decode_list.py` 一直存在，`references/protocol-decode.md`
+也明确写了 `:DECode:LIST1:RESult?` 是 "Preferred for event analysis"，
+但我一次都没调用过就直接写了脚本。
+
+## 不要用边沿采样点的瞬时值当信号电平
+
+写脚本时报过 "SCLK 幅度只有 1.3 V" 的错误结论。原因是取了 `sclk[edge_index]`
+—— 边沿那一采样点电压正处在过渡中途。全记录 min/max 才是幅度，边沿之后的中段
+才是电平。
+
+## GPIO 驱动模式解码：CAT1C 是每引脚 4 位
+
+`GPIO_PRT_CFG` 里每个引脚占 4 位：bit `4n+0..2` 是驱动模式，bit `4n+3` 是
+`IN_EN`。按 3 位步长解码会把 `CY_GPIO_DM_PULLUP`(0xA) 读成
+"PULLUP_IN_OFF(0x2)"，得出"输入缓冲被关了、SPI 读不到 MISO"的错误结论。
+
+用 `cyip_gpio_v3.h` 里的 `GPIO_PRT_CFG_DRIVE_MODE<n>_Pos`（0, 4, 8, ...）
+逐位核对，不要凭 `CY_GPIO_DRIVE_MODE_OFFSET`（=2）推。
+
+## 参数名：子组没有分隔符
+
+`AP_SUBGROUPINFO(wifi, "WIFI", 34, ...)` + `AP_GROUPINFO("ENABLE", ...)`
+= **`WIFIENABLE`**，不是 `WIFI_ENABLE`。猜错名字时 `param_request_read`
+不会报错，只是永远等不到回复，很容易误判成"参数不存在/驱动没编进去"。
+
+嵌套表的索引 0 会被重解释为 63，所以第一个条目是 1：密码组是 `PW1..PW63`，
+没有 `PW0`。
+
+带 `AP_PARAM_FLAG_ENABLE` 的组在父参数为 0 时**隐藏所有子参数**，子参数写入
+会被拒绝，而且没有明显提示——必须先写父参数。
+
+## MAVLink2 下 REQUEST_DATA_STREAM 已废弃
+
+手写 MAVLink 帧请求数据流全部无响应。MAVLink2 里 `REQUEST_DATA_STREAM`(66)
+被忽略，要用 `MAV_CMD_SET_MESSAGE_INTERVAL`(511)。用 pymavlink 而不是手写
+组帧，手写很容易在 sysid/compid/CRC extra 上出错且失败无声。
