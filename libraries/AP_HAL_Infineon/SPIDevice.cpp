@@ -149,6 +149,16 @@ bool Infineon::SPIBus::transfer_raw(CySCB_Type *scb, const uint8_t *send, uint8_
     const uint32_t timeout_us = len * 8 + 200U;
     const uint32_t start_us = AP_HAL::micros();
 
+    /*
+      Drop anything already sitting in the FIFOs before clocking. Without this
+      the loop below happily consumes stale bytes as if they were this
+      transfer's reply: a leftover byte makes the transfer "succeed" with the
+      wrong data, and if the stale value happens to be zero the caller cannot
+      tell that from a slave that drove zeros. Bytes left over from an earlier
+      aborted transfer are the normal way this FIFO gets dirty.
+     */
+    Cy_SCB_SPI_ClearRxFifo(scb);
+    Cy_SCB_SPI_ClearTxFifo(scb);
 
     for(rx_len = 0;rx_len<len;){
         if(tx_len < len){
@@ -157,6 +167,11 @@ bool Infineon::SPIBus::transfer_raw(CySCB_Type *scb, const uint8_t *send, uint8_
 
         uint32_t ready = Cy_SCB_SPI_GetNumInRxFifo(scb);
 
+        // never read past the end of the caller's buffer: the FIFO can hold
+        // more than this transfer asked for
+        if (ready > (len - rx_len)) {
+            ready = len - rx_len;
+        }
         for(uint32_t a = 0;a < ready;a++){
             recv[rx_len++] = Cy_SCB_ReadRxFifo(scb);
         }

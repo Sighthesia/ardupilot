@@ -23,7 +23,7 @@
 extern "C" {
 volatile uint32_t infineon_boot_marker;
 volatile uint32_t infineon_spi_snapshot[3][6];
-volatile uint32_t infineon_wifi_diag[8];
+volatile uint32_t infineon_wifi_diag[24];
 }
 
 namespace {

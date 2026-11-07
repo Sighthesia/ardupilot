@@ -71,7 +71,14 @@ extern volatile uint32_t infineon_spi_snapshot[3][6];
   A header of 0 means the module returned an all-zero reply: the command went
   out but nothing came back on MISO.
  */
-extern volatile uint32_t infineon_wifi_diag[8];
+/*
+  [0] bring-up stage, [1..3] GetVersion/GetMac/GetIP answered, [4] init done,
+  [5] raw reply header of the last rejected command,
+  [6..7] spare,
+  [8..15] the first 8 raw bytes the module clocked back on that command,
+  [16..23] the same 8 bytes from the query phase, for comparison.
+ */
+extern volatile uint32_t infineon_wifi_diag[24];
 void infineon_boot_mark(uint32_t value);
 void infineon_spi_snapshot_take(uint32_t slot);
 }

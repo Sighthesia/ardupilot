@@ -88,9 +88,23 @@ bool Infineon::WiFiSPI::write_command(Command command, uint16_t length,
         memcpy(&tx[sizeof(Header)], payload, payload_len);
     }
 
-    if (!burst(tx, rx, sizeof(Header) + payload_len)) {
+    const uint32_t cmd_len = sizeof(Header) + payload_len;
+    if (!burst(tx, rx, cmd_len)) {
         return false;
     }
+
+    /*
+      The command phase also clocks bytes back: the module starts driving
+      MISO as soon as it has decoded the header. Recording them shows whether
+      the module saw the command at all, separately from whether the reply
+      phase could read the answer.
+     */
+    for (uint32_t i = 0; i < 8 && i < cmd_len; i++) {
+        infineon_wifi_diag[16 + i] = rx[i];
+    }
+    // what the SCB reports right after the command burst
+    infineon_wifi_diag[6] = ((CySCB_Type*)0x40670000)->RX_FIFO_STATUS;
+    infineon_wifi_diag[7] = ((CySCB_Type*)0x40670000)->SPI_STATUS;
 
     // the reply header is only valid once the module is idle again, so do
     // not interpret these bytes here
@@ -139,6 +153,17 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
     // the reference driver sleeps 20us after the DATA frame before it reads
     // the reply byte, so the module can fill the rest of the frame
     Cy_SysLib_DelayUs(20);
+
+    /*
+      Record the bytes the module actually clocked back, not just the header.
+      A header of 0x00000000 is ambiguous on its own: it can mean the module
+      replied with zeros, or that the burst returned stale FIFO contents. The
+      raw bytes tell those apart, and they are captured under the firmware's
+      real timing, which an SWD probe cannot reproduce.
+     */
+    for (uint32_t i = 0; i < 8 && i < frame; i++) {
+        infineon_wifi_diag[8 + i] = rx[i];
+    }
 
     memcpy(&reply, rx, sizeof(Header));
 
