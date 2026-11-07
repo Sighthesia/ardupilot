@@ -485,23 +485,56 @@ waf through an interpreter that has them
 does not work because `waf` re-execs `modules/waf/waf-light` with its own
 interpreter.
 
-### WIFI link verified (2026-11)
+### WIFI module: joins the AP but the SPI reply is all zero (2026-11)
 
-The module works. With `WIFI_ENABLE=1` the driver brings the link up and
-SERIAL6 emits a valid MAVLink2 HEARTBEAT stream, confirmed by decoding what
-comes out of the debug UART:
+An earlier version of this file claimed the WIFI link was verified end to end.
+That is withdrawn: the observation was of a HEARTBEAT stream on SERIAL6, which
+does not prove the module accepted the configuration.
+
+What is measured now, with the laptop hotspot as the access point:
+
+- the module **does join**: the hotspot hands it `10.42.0.234` over DHCP and
+  the ARP entry is REACHABLE
+- `WiFiSPI::init()` still reports failure, because `set_parameter()` requires
+  the reply command to be `ReplyOK` and the reply header comes back as **0**
+  (command 0, length 0)
+
+So the command reaches the module and the module acts on it, but nothing
+appears on MISO. This is the same signature the BMI088 showed before its
+pull-up was added, so the next step is a scope on the WIFI bus rather than
+more register reading.
+
+`infineon_wifi_diag` (see `BootMarker.h`) records how far the bring-up got and
+the raw reply header of the rejected command, so one RAM read after boot tells
+the two failure modes apart:
 
 ```
-HEARTBEAT type=2 (QUADROTOR) autopilot=3 (ArduPilotMega) status=5 (ACTIVE)
+[0] 1 reset failed  2 reset ok  3 SetWiFiInfo rejected
+    4 joined  5 SetSocketInfo rejected  6 socket configured
+[1..3] GetVersion / GetMacAddr / GetIPAddr answered (1) or not (0)
+[4] init() completed
+[5] raw reply header, command<<16 | length, 0xDEAD if read_reply() failed
 ```
 
-What is still unverified is only the receive direction from a real ground
-station, because the board needs `WIFI_SSID0..31` pointed at an access point
-it can actually see (the shipped default is the placeholder `WIFI`).
+SCB7 itself is configured correctly, so do not go looking there first:
 
-To watch it, capture the debug UART **while the firmware runs** - resetting
-over SWD and then opening the port loses the first packets:
-
-```sh
-python3 /tmp/cap5.py 45   # see the capture helper in the session notes
 ```
+SCB7_CTRL     = 0x81000003   (EN=1, MODE=SPI, OVS=3 for prescaler 4)
+SCB7 SPI_CTRL = 0x8000001D   (master, Motorola, SCLK mode 3, SSEL continuous)
+HSIOM PRT2    = 0x13131313   (P2.0/1/2/3 all sel 19 = SCB7 SPI)
+PRT2_CFG      = 0x0000666A   (MISO PULLUP+IN_EN, MOSI/SCK/SS strong)
+```
+
+### Parameter names for a subgroup have no separator
+
+`AP_SUBGROUPINFO(wifi, "WIFI", 34, ...)` plus `AP_GROUPINFO("ENABLE", ...)`
+produces **`WIFIENABLE`**, not `WIFI_ENABLE`. Same for `WIFISSID0..31`,
+`WIFIIP0..3`, `WIFIPORT`, `WIFILOCAL_PORT`.
+
+The nested password table is indexed **`PW1..PW63`, there is no `PW0`**: a
+nested group has six index bits and index 0 is reinterpreted as 63, so the
+first entry is 1.
+
+A group carrying `AP_PARAM_FLAG_ENABLE` (here `WIFIENABLE`) hides all of its
+children until it is set to 1, so enable it first or every child write is
+rejected with no obvious reason.
