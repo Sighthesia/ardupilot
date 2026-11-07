@@ -143,7 +143,11 @@ def main():
     if (i2c['SCL'], i2c['SDA'], i2c['SCB']) != ([7, 2], [7, 1], 5):
         errors.append('hwdef I2C0 is not SCB5 P7.2/P7.1')
 
-    # the WIFI bus is SCB7, driven through its hardware SELECT0
+    # The WIFI bus is SCB7. Its chip select is a plain GPIO (P2.3) rather than
+    # the SCB7 hardware SELECT0: the module needs CS raised between frames, and
+    # a hardware select with SSEL_CONTINUOUS stays asserted across transfers,
+    # so the module never sees a frame boundary. This matches the reference
+    # driver, which drives CS from software.
     wifi_bus = [b for b in hwdef['SPI'] if b[0].get('SCB') == 7]
     if len(wifi_bus) != 1:
         errors.append('hwdef has no SPI bus on SCB7')
@@ -151,14 +155,15 @@ def main():
         wifi = wifi_bus[0][0]
         if (wifi['CLK'], wifi['MOSI'], wifi['MISO']) != ([2, 2], [2, 1], [2, 0]):
             errors.append('hwdef SCB7 is not on P2.2/P2.1/P2.0')
-        if wifi['select'] != [[2, 3]]:
-            errors.append('hwdef SCB7 does not use P2.3 as its hardware select')
+        if wifi['select'] != []:
+            errors.append('hwdef SCB7 must not claim a hardware select, the '
+                          'chip select is a GPIO so CS rises between frames')
 
     wifi_dev = {d['name']: d for d in hwdef['SPIDEV']}.get('wifi')
     if wifi_dev is None:
         errors.append('hwdef has no wifi spidev')
-    elif wifi_dev.get('busid') != 2 or wifi_dev.get('address') != 0:
-        errors.append('hwdef wifi spidev is not on bus 2 with SELECT0')
+    elif wifi_dev.get('busid') != 2 or wifi_dev.get('gpio') != [2, 3]:
+        errors.append('hwdef wifi spidev is not on bus 2 with GPIO CS P2.3')
 
     for key, pin in (('HAL_WIFI_SPI_INT_PIN', 'MAKE_PIN(0,2)'),
                      ('HAL_WIFI_SPI_RST_PIN', 'MAKE_PIN(0,3)')):

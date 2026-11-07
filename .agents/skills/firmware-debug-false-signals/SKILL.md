@@ -1,0 +1,128 @@
+---
+name: firmware-debug-false-signals
+description: Use when embedded debugging points at a hardware fault that keeps moving, or when a board "doesn't start" / "hangs in setup" / "loses its peripheral config" despite correct-looking code. Covers the measurement traps that manufacture those symptoms (halting the core, stale symbol addresses, wrong register offsets, truncated flash writes, printf from an ISR) and how to rule each one out before touching the driver.
+---
+
+# Firmware: debugging traps that manufacture hardware faults
+
+## Context & Symptoms
+
+- **Failure cue**: a peripheral reads as misconfigured (EN=0, PERIOD=0,
+  drive-mode ANALOG) even though the init code plainly ran, or the "cause"
+  moves every time you look, or the board appears to sit in `setup()` forever.
+- **Trigger scenario**: any bring-up where you inspect a running target
+  through a debugger, and where the observed state is what you are trying to
+  explain. The tool is inside the measurement loop.
+
+Rule these out **before** writing a driver fix. Each of them produces a
+plausible-looking hardware fault from correct firmware.
+
+## The Gotchas (Root Cause)
+
+### 1. Halting the core changes what you are measuring
+
+Reading registers "while halted" is not a snapshot of the running system: the
+scheduler is frozen, so counters look stuck, ISRs never run, and PC lands
+wherever the halt happened (`Reset_Handler`, `prvIdleTask`, `Default_Handler`
+are all common and all meaningless).
+
+- **Do**: read **RAM** (counters, boot markers, TCBs) with a non-intrusive
+  attach, and let the target keep running.
+- **Don't**: conclude "the tick is frozen" or "it crashed in Reset_Handler"
+  from a halted PC. Confirm a stall with a counter that should have advanced.
+
+### 2. Register offsets guessed by hand are usually wrong
+
+SoC register blocks are rarely flat or evenly strided. Reading the wrong
+offset returns a plausible value and invents a fault.
+
+- **Do**: compute every offset from the vendor header (`offsetof`, the struct
+  definition) or grep the reference manual, and write the offset into your
+  probe output so the next reader can check it.
+- **Don't**: assume `base + 0x100` for the next block, or that `CFG` is at
+  `+0x04`. Two real examples: a PRT `CFG` at **0x44** (0x04 is `OUT_CLR`, so
+  a correctly driven port reads as ANALOG), and a channel array at a **0x8000**
+  block offset with a 0x40 stride (so channel 16 is at `+0x8400`, not `+0xB00`).
+
+### 3. A truncated flash write looks exactly like "the firmware never starts"
+
+If the debugger link drops mid-program, the tail of the image stays erased and
+the CPU runs off into blank flash past the image end. PC then sits on
+`Reset_Handler` or in unmapped flash, and the boot marker never moves.
+
+- **Do**: after every flash, sample a handful of addresses across the whole
+  image range and compare against the source file. Treat a loader timeout as
+  unknown, not as success or failure - it can also time out *after* writing.
+- **Don't**: trust the loader's exit status, and don't lower the debug clock
+  further hoping it helps. Drop to a reliable clock (e.g. 200 kHz) and
+  power-cycle the target when it stops ACKing.
+
+### 4. printf from inside an ISR that feeds the same buffer
+
+Printing an overflow *from the RX ring buffer's own interrupt* re-enters the
+driver, appends to the buffer, overruns again, and recurses. The console then
+shows interleaved fragments of the warning plus a garbled version of the real
+message - and the real message is the one you needed.
+
+- **Do**: count the drop in a statistics field and print it from thread
+  context.
+- **Don't**: log from the error path of a buffer whose writer is the caller.
+
+### 5. A floating RX pin can drown the console
+
+An unconnected UART RX picks up noise, overflows the ring continuously, and
+garbles every log line. Before blaming the logging code, check that RX is
+actually driven or pulled.
+
+### 6. An intentional fatal loop hides everything downstream
+
+Many firmwares park in an infinite error loop on a config failure. Every
+symptom then looks like "task X never runs" or "my new feature does nothing",
+because nothing scheduled runs at all.
+
+- **Do**: find the first milestone marker that never advances, then recover
+  the error text (it is usually still on the faulting task's stack) before
+  debugging the feature.
+- **Don't**: add more logging inside a feature that cannot be reached.
+
+### 7. Stale symbol addresses
+
+`nm` addresses move on almost every build. Reading a stale `.bss` address
+returns 0 and reads as "never initialised".
+
+- **Do**: re-run `nm`/`addr2line` against the binary you actually flashed,
+  immediately before probing.
+
+## Prescribed Pattern (Solution)
+
+Order of operations for any "peripheral looks broken" report:
+
+```text
+1. Re-read the symbol/register addresses from the current build.
+2. Verify the flash image is complete (sample + compare, whole range).
+3. Read RAM state with the core RUNNING; never trust a halted PC.
+4. Find the first boot milestone that does not advance.
+5. Recover the real error text (task stack / stats counter), do not guess.
+6. Only now read the peripheral registers - and compute offsets from headers.
+```
+
+Prefer read-only probes. If a probe must write, put the whole
+write-then-observe sequence into **one** debugger command list: issuing each
+step as a separate invocation resumes the target in between, and the firmware
+undoes your write before the transfer happens.
+
+## Verification
+
+- The counter that "was frozen" advances across two reads.
+- A flash-image sample across the full range matches the source file.
+- The boot marker reaches the stage you expect, and the error text you
+  recovered names a real cause rather than "unknown".
+- The probe prints the offsets it used, so a reader can check them against the
+  vendor header.
+
+## Anti-pattern checklist
+
+- "It must be the hardware" - have you verified the offsets and the image?
+- "It crashed at address X" - from a halted PC, or from a captured frame?
+- "The register reads 0" - is 0 the reset value, or the wrong address?
+- "My feature never runs" - does the scheduler run at all?

@@ -877,6 +877,17 @@ void AP_InertialSensor::_start_backends()
     }
 #endif
 
+#if AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU
+    /*
+      Bring-up only. No backend registered anything, so there is nothing to
+      start and no attitude estimate to publish. Return quietly instead of
+      panicking so the rest of setup() can run.
+     */
+    if (_gyro_count == 0 && _accel_count == 0) {
+        return;
+    }
+#endif
+
     // clear IDs for unused sensor instances
     for (uint8_t i=get_accel_count(); i<INS_MAX_INSTANCES; i++) {
         _accel_id(i).set(0);
@@ -1313,7 +1324,7 @@ AP_InertialSensor::detect_backends(void)
         #else
         DEV_PRINTF("INS: unable to initialise driver\n");
         GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "INS: unable to initialise driver");
-        #if !AP_INERTIALSENSOR_ALLOW_NO_SENSORS
+        #if !AP_INERTIALSENSOR_ALLOW_NO_SENSORS && !AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU
         AP_BoardConfig::config_error("INS: unable to initialise driver");
         #endif
         #endif

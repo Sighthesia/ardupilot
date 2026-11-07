@@ -301,7 +301,7 @@ const AP_Param::GroupInfo AP_Vehicle::var_info[] = {
 #if HAL_WIFI_SPI_ENABLED
     // @Group: WIFI
     // @Path: ../AP_HAL_Infineon/WiFiDriver.cpp
-    AP_SUBGROUPINFO(wifi, "WIFI", 34, AP_Vehicle, Infineon::WiFiDriver),
+    AP_SUBGROUPPTR(wifi, "WIFI", 34, AP_Vehicle, Infineon::WiFiDriver),
 #endif
 
     AP_GROUPEND
@@ -319,6 +319,18 @@ extern AP_Vehicle& vehicle;
  */
 void AP_Vehicle::setup()
 {
+#if HAL_WIFI_SPI_ENABLED
+    /*
+      Bind the WIFI parameter group to the driver the HAL owns, before
+      load_parameters() runs. The HAL has to fill the SERIAL6 slot at its own
+      construction time, long before any vehicle exists, so the driver cannot
+      live here; AP_SUBGROUPPTR turns this pointer into a parameter offset
+      that is resolved on every access, which is why the binding has to be in
+      place first.
+     */
+    wifi = &Infineon::WiFiDriver::get_singleton();
+#endif
+
     // load the default values of variables listed in var_info[]
     AP_Param::setup_sketch_defaults();
 
@@ -350,7 +362,7 @@ void AP_Vehicle::setup()
       the board fault that triggered it; probing now keeps the two apart and
       puts the result in the boot banner.
      */
-    wifi.boot_probe();
+    wifi->boot_probe();
 #endif
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
@@ -700,7 +712,10 @@ const AP_Scheduler::Task AP_Vehicle::scheduler_tasks[] = {
 #if HAL_WIFI_SPI_ENABLED
     // 50Hz keeps a 10Hz MAVLink stream plus parameter reads moving without
     // letting the module handshake occupy the main loop
-    SCHED_TASK_CLASS(Infineon::WiFiDriver, &vehicle.wifi, update,                     50,  50, 239),
+    // the driver object is owned by the HAL (the SERIAL6 slot has to be
+    // filled during global construction), so bind the task to that instance
+    // rather than to vehicle.wifi, which is only set later in setup()
+    SCHED_TASK_CLASS(Infineon::WiFiDriver, &Infineon::WiFiDriver::instance, update, 50, 50, 239),
 #endif
 #if OSD_ENABLED
     SCHED_TASK(publish_osd_info, 1, 10, 240),

@@ -25,6 +25,7 @@
     "HAL_WIFI_SPI_SPIDEV" : "\"wifi\"",
     "HAL_WIFI_SPI_INT_PIN" : "MAKE_PIN(0,2)",
     "HAL_WIFI_SPI_RST_PIN" : "MAKE_PIN(0,3)",
+    "HAL_WIFI_SPI_CS_PIN" : "MAKE_PIN(2,3)",
     "HAL_WIFI_SPI_SERIAL" : "HAL_SERIAL_6",
 
     "AP_NOTIFY_GPIO_LED_2_ENABLED" : 1,
@@ -166,7 +167,7 @@
                 "CLK" : [2,2],
                 "MOSI": [2,1],
                 "MISO": [2,0],
-                "select" : [[2,3]],
+                "select" : [],
                 "DIVIDER" : 5,
                 "prediv": 4,
                 "clock_div" : 14,
@@ -197,7 +198,7 @@
             "Bus" : "SPI",
             "name": "wifi",
             "busid" : 2,
-            "address" : 0
+            "gpio" : [2,3]
         }
     ],
     "AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU" : 1,

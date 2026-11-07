@@ -57,6 +57,16 @@ public:
     // payload of one SPI burst, both the request we clock out and the
     // reply the module clocks back
     static constexpr uint32_t max_payload = 64;
+
+    /*
+      A reply is always clocked as a fixed size frame, not just the header.
+      The reference driver (zf_device_wifi_spi.c) transfers
+      WIFI_SPI_RECVIVE_SIZE = 32 bytes for every reply and marks the value
+      "do not modify"; reading only the 4 byte header leaves the module
+      mid-frame, so the header that comes back is zero and every command
+      looks rejected.
+     */
+    static constexpr uint32_t reply_frame = 32;
     static constexpr uint32_t max_ssid = 32;
     static constexpr uint32_t max_password = 64;
     static constexpr uint32_t timeouts_100us = 10000;    // one second
@@ -101,6 +111,7 @@ private:
     // INT is low while the module needs time; RST is active low
     static constexpr uint8_t int_pin = HAL_WIFI_SPI_INT_PIN;
     static constexpr uint8_t rst_pin = HAL_WIFI_SPI_RST_PIN;
+    static constexpr uint8_t cs_pin = HAL_WIFI_SPI_CS_PIN;
 
     AP_HAL::OwnPtr<AP_HAL::Device> _dev{nullptr};
     bool _initialised = false;

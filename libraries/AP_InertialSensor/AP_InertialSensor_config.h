@@ -55,6 +55,23 @@
 #define AP_INERTIALSENSOR_ALLOW_NO_SENSORS 0
 #endif
 
+/*
+  Bring-up escape hatch: let the firmware boot with no IMU backend at all.
+
+  This is deliberately separate from AP_INERTIALSENSOR_ALLOW_NO_SENSORS,
+  which has the opposite meaning: it skips the config_error() below but then
+  _start_backends() panics with "INS needs at least 1 gyro and 1 accel", so
+  it cannot be used to boot a board whose IMU is not answering.
+
+  With this set, detect_backends() reports the failure and returns instead of
+  parking setup() in an infinite loop, so the scheduler, the WIFI link and
+  peripheral bring-up can still be exercised. The vehicle is NOT flyable:
+  there is no attitude estimate. Boards must leave this at 0.
+ */
+#ifndef AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU
+#define AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU 0
+#endif
+
 // support for boards forcing on a third IMU instance in case the
 // first two fail:
 #ifndef AP_INERTIALSENSOR_FORCE_ENABLE_NONISOLATED_INSTANCE

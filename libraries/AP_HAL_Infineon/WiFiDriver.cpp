@@ -378,6 +378,22 @@ Infineon::WiFiDriver::WiFiDriver() :
 {
 }
 
+/*
+  The single driver instance.
+
+  This is a namespace scope object, not a function local static: the HAL fills
+  its SERIAL6 slot during its own construction, which happens in the global
+  constructor phase. A function local static would need __cxa_guard_acquire()
+  there, and guarding construction of the object that the console might be
+  printing through is not worth the risk.
+ */
+Infineon::WiFiDriver Infineon::WiFiDriver::instance;
+
+Infineon::WiFiDriver &Infineon::WiFiDriver::get_singleton()
+{
+    return instance;
+}
+
 bool Infineon::WiFiDriver::is_initialized()
 {
     return _enabled;

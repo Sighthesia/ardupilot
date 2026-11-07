@@ -24,10 +24,9 @@ static AnalogIn analoginput;
 static RCInput rcinput_;
 static RCOutput rcoutput_;
 
-#if HAL_WIFI_SPI_ENABLED
-// the SPI WIFI module, exposed as an ordinary serial port
-static Infineon::WiFiDriver wifiDriver;
-#endif
+// the SPI WIFI module, exposed as an ordinary serial port. The instance
+// itself lives in WiFiDriver.cpp so AP_Vehicle can reference the same object
+// for its parameter group and its update() task.
 
 namespace {
 
@@ -86,7 +85,7 @@ HAL_Infineon::HAL_Infineon() :
         HAL_SERIAL_4,            /* no SERIAL4 */
         HAL_SERIAL_5,            /* no SERIAL5 */
 #if HAL_WIFI_SPI_ENABLED
-        &wifiDriver,             //SERIAL6 - SPI WIFI module
+        &Infineon::WiFiDriver::get_singleton(), //SERIAL6 - SPI WIFI module
 #else
         HAL_SERIAL_6,            /* no SERIAL6 */
 #endif

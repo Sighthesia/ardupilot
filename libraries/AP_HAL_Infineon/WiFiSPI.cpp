@@ -112,14 +112,24 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
     header.command = uint8_t(Command::Data);
     header.length = 0;
 
+    // always clock a full fixed size frame back, as the reference driver does
+    const uint32_t frame = MAX(reply_frame, sizeof(Header) + payload_len);
+    if (frame > sizeof(_tx_buf)) {
+        return false;
+    }
+
     uint8_t tx[sizeof(Header) + max_payload] {};
     uint8_t rx[sizeof(Header) + max_payload] {};
 
     memcpy(tx, &header, sizeof(Header));
 
-    if (!burst(tx, rx, sizeof(Header) + payload_len)) {
+    if (!burst(tx, rx, frame)) {
         return false;
     }
+
+    // the reference driver sleeps 20us after the DATA frame before it reads
+    // the reply byte, so the module can fill the rest of the frame
+    Cy_SysLib_DelayUs(20);
 
     memcpy(&reply, rx, sizeof(Header));
 
@@ -262,6 +272,17 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
     Cy_GPIO_Pin_FastInit(MAKE_PORT(int_pin), MAKE_NUM(int_pin),
                          CY_GPIO_DM_HIGHZ, 1, HSIOM_SEL_GPIO);
     Cy_GPIO_Pin_FastInit(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin),
+                         CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
+
+    /*
+      The chip select is a plain GPIO, not the SCB7 hardware select: the
+      module needs CS raised between frames and a hardware select with
+      SSEL_CONTINUOUS stays asserted across transfers. After reset P2.3 still
+      carries the SCB7 SELECT0 alternate function, so unless the pin is
+      switched to GPIO here the SCB drives it as well and the module sees a
+      chip select that never deasserts.
+     */
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin),
                          CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
 
     // hardware reset, then give the module time to boot its radio

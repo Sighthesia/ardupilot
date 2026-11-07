@@ -35,6 +35,24 @@ class Infineon::WiFiDriver : public AP_HAL::UARTDriver {
 public:
     WiFiDriver();
 
+    //
+    //  The WIFI module is one physical thing, so there must be exactly one
+    //  driver instance for it. It is created by the HAL (which has to hand a
+    //  UARTDriver to the SERIAL6 slot) and AP_Vehicle only holds a reference
+    //  to it, so the parameter group, boot_probe(), the 50Hz update() task
+    //  and the serial port all act on the same object. Two instances would
+    //  put the parameters on one of them and the data path on the other,
+    //  which reads as "the parameter is set but the driver still does
+    //  nothing".
+    //
+    static WiFiDriver &get_singleton();
+
+    // The one instance, with static storage duration. Declared here so the
+    // scheduler table can bind to it at compile time; a call to
+    // get_singleton() would run during static initialisation, before the
+    // object is guaranteed to be constructed.
+    static WiFiDriver instance;
+
     // AP_HAL::UARTDriver
     bool is_initialized() override;
     bool tx_pending() override;

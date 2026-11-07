@@ -468,9 +468,14 @@ protected:
 
 #if HAL_WIFI_SPI_ENABLED
     // SPI WIFI module presented as a serial port (SERIAL6 on this board).
-    // The driver lives in the HAL but its parameters belong in the vehicle
-    // tree, next to NET_ and SERIAL.
-    Infineon::WiFiDriver wifi;
+    //
+    // A pointer, registered with AP_SUBGROUPPTR: the driver object itself is
+    // owned by the HAL, because the HAL has to hand a UARTDriver to the
+    // SERIAL6 slot before any vehicle exists. AP_SUBGROUPINFO cannot be used
+    // here - it takes __builtin_offsetof of the member, so a reference or a
+    // plain object would put the parameters somewhere other than the live
+    // driver instance, and every WIFI_* write would be silently ignored.
+    Infineon::WiFiDriver *wifi;
 #endif
 
 #if AP_NETWORKING_ENABLED
