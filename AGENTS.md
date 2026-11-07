@@ -485,13 +485,45 @@ waf through an interpreter that has them
 does not work because `waf` re-execs `modules/waf/waf-light` with its own
 interpreter.
 
-### pyocd soft reset does not restart this board
+### pyocd reset needs `-c "core 1"`: it is a core-selection bug, not a hardware fault
 
-`pyocd cmd ... -c reset -c go` reports success but the core does not come back:
-RAM and every peripheral register read back as 0 and the boot marker never
-moves. A power cycle (battery and USB) is the only reliable restart. Treat a
-"firmware does not start" report right after a soft reset as this, not as a
-new bug, and verify the flash image separately before chasing it.
+Earlier notes here said a soft reset never restarts this board and that only a
+power cycle works. **That was wrong.** The reset works; the core selection did
+not.
+
+CYT4BB7 has three cores and the probe exposes them as separate AHB-APs:
+
+| core | AHB-AP | default reset sequence |
+|---|---|---|
+| CM0+ | 1 | `ResetSystem` (AIRCR SYSRESETREQ, whole device) |
+| CM7-0 | 2 | `ResetProcessor` (AIRCR VECTRESET) |
+| CM7-1 | 3 | `ResetProcessor` |
+
+pyOCD defaults to `primary_core=0`, and in AHB-AP order that is **CM0+**, not
+CM7. Its default connect mode is `halt`, which halts *every* discovered core,
+while `go` resumes *only the selected one*. So `-c reset -c go` reset the
+device, halted CM7-0, and resumed CM0+ - leaving the application core parked.
+
+The symptom is convincing enough to be mistaken for dead hardware: the boot
+marker stays 0, `.ramVectors` (0x28004000) stays 0 because the copy never ran,
+and peripheral reads look empty. `DHCSR` (0xE000EDF0) shows the truth:
+`S_SLEEP=1`, `S_HALT=0`, `S_LOCKUP=0` - the core is sleeping in the idle loop,
+not faulted. `SRSS.RES_CAUSE` (0x40261800) does gain `RESET_SOFT` (bit4) after
+the reset, so the reset really was delivered.
+
+Use this and it works, no power cycle needed:
+
+```sh
+pyocd cmd -u <probe> -t cyt4bb7cee -f 8m --connect attach -c "core 1" -c "reset" -c "go"
+```
+
+Then `.ramVectors` reads 0x28090000 and the boot marker advances to 12 and on
+to 15. Any script that resets this board must select core 1 first;
+`ululu_boot_diag.py` and `ululu_imu_mavlink.py` already do.
+
+What remains true: a **truncated flash write** still looks exactly like a
+firmware that never starts, so verify the image after flashing. And SWD still
+drops out at high clock rates - use `-f 8m`, falling back to `-f 200k`.
 
 ### The WIFI parameter group needs AP_SUBGROUPPTR, not AP_SUBGROUPINFO
 

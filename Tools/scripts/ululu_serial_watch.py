@@ -23,12 +23,19 @@ TARGET = 'cyt4bb7cee'
 
 
 def reset_target() -> None:
-    """Reset the MCU over SWD so the boot banner can be captured."""
+    """
+    Reset the MCU over SWD so the boot banner can be captured.
+
+    "core 1" is mandatory, not cosmetic. CYT4BB7 exposes CM0+ as AHB-AP#1 and
+    CM7-0 as AHB-AP#2, and pyocd's default primary_core=0 lands on CM0+. Its
+    default connect mode halts every core while "go" resumes only the selected
+    one, so a bare "reset; go" leaves CM7-0 halted and the firmware never runs.
+    """
     subprocess.run(
         # 200 kHz: the board stops ACKing SWD at the default clock once it
         # has been running for a while (see docs/swd-debugging-notes.md)
         ['pyocd', 'commander', '-u', PROBE_UID, '-t', TARGET,
-         '-f', '200k', '-c', 'reset', '-c', 'go'],
+         '-f', '200k', '-c', 'core 1', '-c', 'reset', '-c', 'go'],
         capture_output=True, text=True, timeout=120)
 
 

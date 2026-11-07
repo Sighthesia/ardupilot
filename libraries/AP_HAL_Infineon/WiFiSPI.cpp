@@ -112,8 +112,17 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
     header.command = uint8_t(Command::Data);
     header.length = 0;
 
-    // always clock a full fixed size frame back, as the reference driver does
-    const uint32_t frame = MAX(reply_frame, sizeof(Header) + payload_len);
+    /*
+      The reference driver clocks two different reply sizes:
+
+        set_parameter()  -> wifi_spi_transfer_command(head, 0),  i.e. 4 bytes
+        get_parameter()  -> wifi_spi_transfer_command(head, 32), i.e. 32 bytes
+
+      so the frame size belongs to the caller, not to this function. Forcing a
+      fixed 32 bytes on the acknowledged commands leaves the module shifting
+      extra bytes after the reply and the header comes back zero.
+     */
+    const uint32_t frame = MAX(sizeof(Header), sizeof(Header) + payload_len);
     if (frame > sizeof(_tx_buf)) {
         return false;
     }
@@ -184,9 +193,14 @@ bool Infineon::WiFiSPI::get_parameter(Command command, Command expect,
         return false;
     }
 
+    /*
+      get_parameter() in the reference driver clocks WIFI_SPI_RECVIVE_SIZE
+      (32) bytes, not the size of the caller's buffer, and marks that value
+      "do not modify". Ask for exactly that.
+     */
     Header reply {};
     uint8_t payload[max_payload] {};
-    if (!read_reply(reply, payload, sizeof(payload))) {
+    if (!read_reply(reply, payload, reply_frame - sizeof(Header))) {
         return false;
     }
 
