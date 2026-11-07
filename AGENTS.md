@@ -543,16 +543,35 @@ during static initialisation, so binding `vehicle.wifi` there captures a null
 pointer and update() is silently never called. Bind the static member instance
 directly instead.
 
-### WIFI module: joins the AP but the SPI reply is all zero (2026-11)
+### WIFI module: init() fails at SetWiFiInfo, the reply header reads back as zero
 
 An earlier version of this file claimed the WIFI link was verified end to end.
-That is withdrawn: the observation was of a HEARTBEAT stream on SERIAL6, which
-does not prove the module accepted the configuration.
+That is withdrawn, and the way it was wrong is worth recording because the
+evidence looked convincing.
+
+The claim was "SERIAL6 emits a valid MAVLink2 HEARTBEAT stream, confirmed by
+decoding what comes out of the debug UART". Those two halves contradict each
+other: the debug UART is SERIAL0, and hwdef sets
+`DEFAULT_SERIAL0_PROTOCOL = SerialProtocol_MAVLink2`. So SERIAL0 produces that
+HEARTBEAT on its own, with no WIFI module fitted at all. Nothing in that
+capture can distinguish SERIAL0 from SERIAL6, so it proved nothing.
+
+The check that would have settled it was already in the tree: `boot_probe()`
+only sets `INFINEON_BOOT_WIFI_LINK` (18) if `connect()` returns true, and
+`connect()` requires `init()` to succeed, which requires `SetWiFiInfo` to be
+answered with `ReplyOK`. Reading the boot marker after a boot with
+`WIFIENABLE=1` shows 15 (main loop) and never 18 - the link was never up. A
+marker that is asserted only on real success is worth more than a byte stream
+that can come from another port.
 
 What is measured now, with the laptop hotspot as the access point:
 
-- the module **does join**: the hotspot hands it `10.42.0.234` over DHCP and
-  the ARP entry is REACHABLE
+- the module was once seen to **join**: the hotspot handed it `10.42.0.234`
+  over DHCP and the ARP entry was REACHABLE. This is a single observation that
+  has **not** been reproduced, and it cannot currently be re-checked because
+  the hotspot is off. Treat it as a lead, not as established fact - in
+  particular it does not show the module acted on the *SSID we sent*, only
+  that something associated at some point.
 - `WiFiSPI::init()` still reports failure, because `set_parameter()` requires
   the reply command to be `ReplyOK` and the reply header comes back as **0**
   (command 0, length 0)
@@ -579,7 +598,7 @@ SCB7 itself is configured correctly, so do not go looking there first:
 ```
 SCB7_CTRL     = 0x81000003   (EN=1, MODE=SPI, OVS=3 for prescaler 4)
 SCB7 SPI_CTRL = 0x8000001D   (master, Motorola, SCLK mode 3, SSEL continuous)
-HSIOM PRT2    = 0x13131313   (P2.0/1/2/3 all sel 19 = SCB7 SPI)
+HSIOM PRT2    = 0x00131313   (P2.0/1/2 sel 19 = SCB7 SPI, P2.3 sel 0 = GPIO)
 PRT2_CFG      = 0x0000666A   (MISO PULLUP+IN_EN, MOSI/SCK/SS strong)
 ```
 
