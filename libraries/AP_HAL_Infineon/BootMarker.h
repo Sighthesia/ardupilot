@@ -58,6 +58,20 @@ enum InfineonBootStage : uint32_t {
 extern "C" {
 extern volatile uint32_t infineon_boot_marker;
 extern volatile uint32_t infineon_spi_snapshot[3][6];
+/*
+  Where the WIFI module bring-up stopped, and what the module answered.
+
+  [0] last step reached: 1 reset failed, 2 reset ok, 3 SetWiFiInfo rejected,
+      4 joined, 5 SetSocketInfo rejected, 6 socket configured
+  [1..3] GetVersion / GetMacAddr / GetIPAddr answered (1) or not (0)
+  [4] init() completed
+  [5] raw reply header of the last rejected command, command<<16 | length,
+      0xDEAD when read_reply() itself failed
+
+  A header of 0 means the module returned an all-zero reply: the command went
+  out but nothing came back on MISO.
+ */
+extern volatile uint32_t infineon_wifi_diag[8];
 void infineon_boot_mark(uint32_t value);
 void infineon_spi_snapshot_take(uint32_t slot);
 }

@@ -23,21 +23,8 @@ Infineon::SPIBus::SPIBus(infineon_spi_def_t &spi_info) :
 
 bool Infineon::SPIBus::init()
 {
-    // TEMP: record the mosi pin decode per bus
-    if (_spi_info.id < 4) {
-        infineon_dbg[_spi_info.id * 4 + 0] = _spi_info.mosi;
-        infineon_dbg[_spi_info.id * 4 + 1] = MAKE_NUM(_spi_info.mosi);
-        infineon_dbg[_spi_info.id * 4 + 2] = (uint32_t)(uintptr_t)MAKE_PORT(_spi_info.mosi);
-        infineon_dbg[_spi_info.id * 4 + 3] = _spi_info.miso;
-    }
-    if (_spi_info.id == 0) {
-        infineon_dbg[14] = *(volatile uint32_t *)0x403107C4UL;  // CFG before anything
-    }
     Cy_GPIO_Pin_FastInit(MAKE_PORT(_spi_info.mosi), MAKE_NUM(_spi_info.mosi),
                          CY_GPIO_DM_STRONG_IN_OFF, 0, (en_hsiom_sel_t)_spi_info.mosi_hsiom);
-    if (_spi_info.id == 0) {
-        infineon_dbg[15] = *(volatile uint32_t *)0x403107C4UL;  // CFG after mosi only
-    }
     /*
       MISO is an input, but it must not be left as a bare high-Z: this board
       has no external pull-up on MISO_IMU, so a high-Z pin floats at whatever
@@ -51,14 +38,8 @@ bool Infineon::SPIBus::init()
      */
     Cy_GPIO_Pin_FastInit(MAKE_PORT(_spi_info.miso), MAKE_NUM(_spi_info.miso),
                          CY_GPIO_DM_PULLUP, 0, (en_hsiom_sel_t)_spi_info.miso_hsiom);
-    if (_spi_info.id == 0) {
-        infineon_dbg[12] = *(volatile uint32_t *)0x403107C4UL;  // CFG after mosi+miso
-    }
     Cy_GPIO_Pin_FastInit(MAKE_PORT(_spi_info.sck), MAKE_NUM(_spi_info.sck),
                          CY_GPIO_DM_STRONG_IN_OFF, 1, (en_hsiom_sel_t)_spi_info.sck_hsiom);
-    if (_spi_info.id == 0) {
-        infineon_dbg[13] = *(volatile uint32_t *)0x403107C4UL;  // CFG after sck
-    }
     for (int i=0; i<_spi_info.ss_num; i++) {
         Cy_GPIO_Pin_FastInit(MAKE_PORT(_spi_info.ss[i]), MAKE_NUM(_spi_info.ss[i]),
                              CY_GPIO_DM_STRONG_IN_OFF, 1, (en_hsiom_sel_t)_spi_info.ss_hsiom[i]);

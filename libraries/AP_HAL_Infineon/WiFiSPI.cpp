@@ -6,6 +6,7 @@
 #include <AP_Math/AP_Math.h>
 
 #include "WiFiSPI.h"
+#include "BootMarker.h"
 
 using namespace Infineon;
 
@@ -151,8 +152,10 @@ bool Infineon::WiFiSPI::set_parameter(Command command, const char *payload)
 
     Header reply {};
     if (!read_reply(reply, nullptr, 0)) {
+        infineon_wifi_diag[5] = 0xDEAD;      // read_reply failed
         return false;
     }
+    infineon_wifi_diag[5] = (uint32_t(reply.command) << 16) | uint32_t(reply.length);
 
     return reply.command == uint8_t(Command::ReplyOK);
 }
@@ -271,26 +274,33 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
     _udp = !use_tcp;
 
     if (!reset_module()) {
+        infineon_wifi_diag[0] = 1;   // reset failed
         return false;
     }
     // a reset needs a moment before the next handshake is answered
     Cy_SysLib_Delay(20);
+    infineon_wifi_diag[0] = 2;       // reset ok
 
     if (!connect_wifi(ssid, password)) {
+        infineon_wifi_diag[0] = 3;   // SetWiFiInfo rejected
         return false;
     }
+    infineon_wifi_diag[0] = 4;       // joined
     if (!connect_socket(remote_ip, remote_port, local_port, use_tcp)) {
+        infineon_wifi_diag[0] = 5;   // SetSocketInfo rejected
         return false;
     }
+    infineon_wifi_diag[0] = 6;       // socket configured
 
     /*
       Record what the module reports about itself. These are best effort: a
       timeout here means the module did not answer a diagnostic query, not
       that the link is down, so it must never fail the bring-up.
      */
-    get_parameter(Command::GetVersion, Command::ReplyVersion, _version, sizeof(_version));
-    get_parameter(Command::GetMacAddr, Command::ReplyMacAddr, _mac_addr, sizeof(_mac_addr));
-    get_parameter(Command::GetIPAddr, Command::ReplyIPAddr, _ip_addr, sizeof(_ip_addr));
+    infineon_wifi_diag[1] = get_parameter(Command::GetVersion, Command::ReplyVersion, _version, sizeof(_version)) ? 1 : 0;
+    infineon_wifi_diag[2] = get_parameter(Command::GetMacAddr, Command::ReplyMacAddr, _mac_addr, sizeof(_mac_addr)) ? 1 : 0;
+    infineon_wifi_diag[3] = get_parameter(Command::GetIPAddr, Command::ReplyIPAddr, _ip_addr, sizeof(_ip_addr)) ? 1 : 0;
+    infineon_wifi_diag[4] = 1;       // init completed
 
     _initialised = true;
     return true;
