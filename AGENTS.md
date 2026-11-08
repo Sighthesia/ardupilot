@@ -534,6 +534,38 @@ What remains true: a **truncated flash write** still looks exactly like a
 firmware that never starts, so verify the image after flashing. And SWD still
 drops out at high clock rates - use `-f 8m`, falling back to `-f 200k`.
 
+### Every SCB needs its own clock divider, and the 8-bit ones run out
+
+`PERI_PCLK` gives each peripheral instance a `CLOCK_CTL[inst]` field that
+selects a divider *number*, not a divider of its own. The divider hardware is
+shared, so two peripherals pointing at the same number get the same rate and
+whichever one configures it last wins.
+
+This bit the WIFI bus: hwdef gave SCB2 (UART1) and SCB7 (WIFI SPI) the same
+`DIVIDER: 5`. `UARTDriver::begin()` writes `PERIPHERAL_CLOCK/baud/8`, which at
+115200 baud from the 100 MHz HF2 clock is 108, so every boot overwrote the SPI
+divider:
+
+```
+PERI_PCLK DIV_8_CTL[5] expected 0x9F01 (hwdef clock_div 159)
+                       actual   0x6C01 (108, the UART rate)
+```
+
+SERIAL1 has no protocol assigned on this board and should never have been
+configured, but the divider is written anyway. Measured consequence: the WIFI
+bus ran at 0.37 MHz instead of the intended rate, and the module answered with
+zeros where a hand-set 1.6 MHz produced a valid 0x81.
+
+There are only eight 8-bit dividers per group, and this board already spends
+them on SCB0, SCB2, SCB3, SCB4, SCB5, SCB8, SCB9 plus divider 0 for the TCPWM
+tick, so they cannot all be exclusive. Use the 16-bit dividers
+(`CY_SYSCLK_DIV_16_BIT`, `DIV_16_CTL`, 256 of them, 16-bit resolution) for any
+peripheral added from now on rather than reshuffling the 8-bit pool.
+
+Also note `CY_ASSERT` compiles to nothing under `NDEBUG=1`, so
+`infineon_init_clock()` reports success even when every one of its four steps
+fails and the divider silently keeps whatever value it had.
+
 ### The WIFI parameter group needs AP_SUBGROUPPTR, not AP_SUBGROUPINFO
 
 The driver object lives in the HAL, because the SERIAL6 slot has to be filled
