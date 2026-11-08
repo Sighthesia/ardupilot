@@ -692,7 +692,7 @@ update_telem_data(esc_index, data, mask);
   见 `firmware/DirectApp/README.md` §4.1.1）。TEL 帧用**阻塞发送**，
   在主环空闲槽位发出。
 
-### 9.2 发送预算
+### 9.2 发送预算与分段发送
 
 TEL 是 22 字节 = 440 µs（8N1）或 484 µs（8-O-1）。**阻塞发送会吃掉
 8.8 个主环周期（50 µs 每个）**，不能接受。
@@ -701,26 +701,68 @@ TEL 是 22 字节 = 440 µs（8N1）或 484 µs（8-O-1）。**阻塞发送会�
 
 - 手册 17.2（p.499）与 11.4（p.327）的 XFR 列表里，串口 1 只有
   `USARTCR1..5`、`USARTGTR`、`USARTBRH/BRL`，**没有任何 FIFO 寄存器**。
-- `USARTCR4` 只有 `SCCKS[1:0]`（SmartCard 时钟）与 `SPICKS[1:0]`（SPI 时钟），
-  与 FIFO 无关。
+- `USARTCR4` 只有 `SCCKS[1:0]`（SmartCard 时钟）与 `SPICKS[1:0]`（SPI 时钟）。
 - 数据寄存器只有 `SBUF`（99H）一个字节（手册 17.3.2）。
 
-所以只能：
+#### 选定的方案：主环 tick 推进、每 tick 一个字节
 
-| 方案 | 说明 | 评估 |
-|---|---|---|
-| A. 主环分片 | 每 50 µs 主环周期写 1 字节到 `SBUF` | 22 字节 = 1.1 ms，**超一个超帧**，不可行 |
-| B. 环形缓冲 + TX 中断 | 中断每字节进一次，主环只填缓冲 | ✅ 唯一可行 |
+**不依赖 TX 中断推进**，而是每个主环 tick 写一个字节：
 
-**选 B**。ISR 只做 `TI = 0; if (有字节) SBUF = buf[head++];`，不做任何判断。
+```
+escbusAppTick()       每 50 µs 一次
+  └─ escbus_tx_tick()
+       ├─ TI == 0 ?  -> 本 tick 不写，直接返回（上一个字节还在移位）
+       ├─ TI != 0 ?  -> TI = 0（确认发完），写 SBUF，pos++
+       └─ pos == len -> 收尾：active=0, seq++, 计入统计
+```
 
-中断频率：8N1 下 20 µs 一次，8-O-1 下 22 µs 一次。40 MHz 下每次约 20 条
-指令（≈0.5 µs），占 CPU 约 2.5%。相对 20 kHz 主环（50 µs 周期）这是可接受的，
-但**必须用 `interrupt` 号最小的向量优先级**，不能挤掉换相比较器中断。
+关键数值：
 
-> 手册 18.5（p.571）：9 位模式（模式 3）下 `TI` 在**第 9 位发完**后置位，
-> 8 位模式（模式 1）下在**整个停止位发完**后置位。两种都能用作“可以写下一个字节”的
-> 时机，但模式 3 会早一个位时间（22 µs 中早 2 µs），不需要特别处理。
+| 项 | 值 |
+|---|---|
+| 字节时间 | 22 µs（8-O-1）/ 20 µs（8N1） |
+| 主环周期 | 50 µs |
+| 每 tick 写几个字节 | 1（22 < 50，正常情况每 tick 都能写） |
+| 一帧 22 字节耗时 | 22 个 tick = **1.1 ms** |
+| 每 tick 发送开销 | 1 次 `TI` 测试 + 1 次 `SBUF` 写 ≈ 20 条指令 ≈ **0.5 µs** |
+| 一帧的总 CPU 占用 | 22 × 0.5 µs = 11 µs，占 1.1 ms 的 **1%** |
+
+**为什么不用 TX 中断推进**：
+
+中断每 22 µs 进一次，40 MHz 下每次进出约 0.5 µs，本身占 2.3% CPU，
+并不贵。但它会**随机插在换相比较器中断之间**，给换相时刻引入抖动。
+主环推进没有这个问题：发送点固定在每个 tick 的同一个位置。
+
+**为什么不担心“22 字节 = 1.1 ms 超过一个超帧”**：
+
+回传延迟不重要。飞控 1 kHz 发 CTRL、每 6 ms 轮询一次；一个节点发一帧
+TEL 只需 1.1 ms（**22 个 tick**），远短于 6 ms 的轮询周期，所以
+下一个超帧到来时发射器早就空了。最坏情况（发射器还在忙下一轮就被
+poll）的处理是：**跳过一次轮询**，下一个超帧再发。
+
+#### 为什么需要 can_write
+
+`TI == 0` 表示上一个字节仍在移位寄存器里。此时写 `SBUF` 会**丢字节**，
+不是覆盖——整帧会错位一字节，接收端 CRC 全错。所以
+`escbus_tx_next()` 必须等 `can_write`：
+
+```c
+if (tx->pos > 0u && can_write == 0u) {
+    return 0u;              /* 本 tick 不写 */
+}
+```
+
+首个字节例外（`pos == 0`），因为此时还没有正在传输的字节。
+
+> 若将来把波特率降到 115200（1 字节 87 µs > 50 µs），这套代码自动退化为
+> “每两个 tick 写一个字节”，一帧跨 44 个 tick = 2.2 ms。仍然正确，只是更慢。
+> 这个退化路径有单元测试（`test_tx_slow_uart`）。
+
+#### 手册依据
+
+手册 18.5（p.571）：9 位模式（模式 3）下 `TI` 在**第 9 位发完**后置位，
+8 位模式（模式 1）下在**整个停止位发完**后置位。两种都能用作“可以写下一个字节”的
+时机，模式 3 早一个位时间（22 µs 中早 2 µs），不需要特别处理。
 
 ### 9.3 关键约束
 
@@ -793,36 +835,49 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 |---|---|---|
 | 帧编解码 + CRC16 | `firmware/Src/escbus.c` + `firmware/Inc/escbus.h` | ✅ 已实现 |
 | RX 轮询状态机 | `escbus_poll()`，主环每 50 µs 调用 | ✅ 已实现 |
+| TEL 帧组装 | `firmware/Src/escbus_tx.c` 的 `escbus_build_tel()` | ✅ 已实现 |
+| TEL 分段发送 | `escbus_tx_next()` / `escbus_tx_tick()` | ✅ 已实现 |
+| `status` 位图组装 | `escbus_app.c` 的 `escbusAppBuildTel()` | ✅ 已实现 |
 | `newinput` 接管 | `firmware/Src/escbus_app.c` | ✅ 已实现 |
 | `signaltimeout` 接管 | `escbus_app.c` 的 `escbusAppEnterTimeout()` | ✅ 已实现 |
 | `ESC_BUS_ENABLED` 开关 | `firmware/Inc/targets.h` | ✅ 已实现（默认 0）|
-| 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 87 checks |
-| 静态校验 | `verify_direct_app.py` 的 `E-01..E-06` | ✅ 25 checks |
-| TX 环形缓冲 + UART1 中断 | `escbus.c` + `Mcu/8051u/Src/uart.c` | ⬜ 待实现（TEL 发送）|
+| 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 130 checks |
+| 静态校验 | `verify_direct_app.py` 的 `E-01..E-07` | ✅ 35 checks |
 | 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | ⬜ 待实现 |
-| `status` 位图组装 | `escbus_app.c` 读既有全局量 | ⬜ 待实现 |
+| NODE_CMD / NODE_INFO | 地址分配、识别、清故障 | ⬜ 待实现 |
 
-接收层已完整可用。**发送层（TEL）和参数通道还没写**——文档 §9.2 的
-环形缓冲 + TX 中断方案已定，但实现时要先确认 §12.2 第 4 条（TX 中断对
-20 kHz 主环的实际影响）。
+收发两层都已完整可用，**参数通道和节点管理还没写**。
 
 #### 已实现部分的文件分工
 
 ```
-firmware/Inc/escbus.h      协议常量、状态机结构、解码接口（纯 C90，可宿主测试）
-firmware/Src/escbus.c      状态机 + CRC16 + CTRL 解码（无硬件依赖）
+firmware/Inc/escbus.h      协议常量、接收状态机结构、解码接口
+firmware/Src/escbus.c      接收状态机 + CRC16 + CTRL 解码（无硬件依赖）
+firmware/Inc/escbus_tx.h   TEL 结构、status/state 常量、发送接口
+firmware/Src/escbus_tx.c   TEL 编码 + 分段发送时序（无硬件依赖）
 firmware/Inc/escbus_app.h  硬件侧接口
-firmware/Src/escbus_app.c  UART 取字节、驱动 newinput/armed/超时
+firmware/Src/escbus_app.c  UART 取字节、填遥测快照、驱动 newinput/armed/超时
 ```
 
-分两层的理由：协议层在宿主机上跑测试（`tools/escbus/run_host_tests.py`
-编译的就是 `firmware/Src/escbus.c` 本身，不是副本），硬件层只有约 100 行。
+分成三层的理由：`escbus.c` 和 `escbus_tx.c` 都不引用 AM32 的任何全局变量，
+所以能在宿主机上跑测试（`run_host_tests.py` 编译的就是这两个文件本身，
+不是副本）。硬件相关的部分集中在 `escbus_app.c`。
+
+`escbus_tx.c` 把时序逻辑（`escbus_tx_next()`，纯函数）与硬件写
+（`escbus_tx_tick()`，五行：查 TI、清 TI、写 SBUF）分开，这样分段发送的
+状态迁移能被测试覆盖，不需要在 gcc 里伪造 `SBUF`/`TI`。
 
 #### 关闭时零占用
 
-`ESC_BUS_ENABLED = 0`（默认）时，`escbus.c` 整体在
+`ESC_BUS_ENABLED = 0`（默认）时，`escbus.c` 和 `escbus_tx.c` 整体在
 `#if ESC_BUS_ENABLED || defined(ESCBUS_HOST_TEST)` 里，不进入固件。
-实测干净构建下 code 不变（14402），打开后 code 14402 -> 16923。
+实测干净构建：
+
+| 配置 | code | edata |
+|---|---|---|
+| 关闭（默认）| **14402**（与改动前完全相同）| 1041 |
+| 开关打开（仅接收）| 16923 | 1123 |
+| 开关打开（收发齐）| **18040** | 1156 |
 
 ### 11.3 共同验收
 
@@ -857,6 +912,7 @@ firmware/Src/escbus_app.c  UART 取字节、驱动 newinput/armed/超时
 | GPIO 驱动能力 | 推挽 20 mA（拉/灌均 20 mA），整芯片推荐 ≤ 90 mA | 12.2 p.344 |
 | 校验错是否丢数据 | **不丢**，只置 `PE`（需软件清零）。完整性靠帧内 CRC-16 | 17.3.12 p.511 |
 | 9 位模式下 `TI` 何时置位 | 第 9 位发完即置位（比 8 位模式早一个位时间） | 18.5 p.571 |
+| TX 是否要用中断推进 | **不用**。对回传延迟不敏感，主环 tick 每 tick 写 1 字节即可，一帧跨 1.1 ms，每 tick 开销约 0.5 µs | §9.2；用户 2026-11-08 确认延迟不重要 |
 
 ### 12.2 手册无法回答、必须上机实测
 
@@ -872,13 +928,10 @@ firmware/Src/escbus_app.c  UART 取字节、驱动 newinput/armed/超时
 3. **83.6% 总线占用的实际表现**（8-O-1）。8N1 下是 76%。两者都需用
    示波器抓 6 路轮询时的完整超帧，确认没有累积偏移、`A`/`B` 没有
    同时被驱动的窗口。
-4. **TX 中断对 20 kHz 主环的实际影响**。理论占 CPU 约 2.5%（§9.2），
-   但 AI8051U 是 C251 内核，中断进出开销需实测。若挤压换相比较器中断，
-   优先降到 1 Mbps（8N1 下字节时间 10 µs，中断频率不变但帧变短，
-   超帧占用降到 38%，可以改成每超帧轮询 2 路）。
 5. **`NVIC_SystemReset()` 在 AI8051U 上是 `while(1)`**（`targets.h:264`）：
    既有代码里信号超时会调用它（`main.c:2109`/`2123`），接本协议时必须
-   改成写 `IAP_CONTR.SWRST` 或状态机复位。
+   改成写 `IAP_CONTR.SWRST` 或状态机复位。**ESC Bus 自己的超时路径
+   已经不用它**（有静态检查 `E-03` 守着），但其它既有路径仍有。
 6. **电流/电压未标定**：`MILLIVOLT_PER_AMP = 50`、`CURRENT_OFFSET = 0`
    都未实测（`firmware/DirectApp/README.md` §6 B4）。TEL 里的电流值
    在标定前不能用于任何保护判断。
