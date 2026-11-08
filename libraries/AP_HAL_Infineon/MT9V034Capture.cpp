@@ -104,6 +104,31 @@ constexpr uint8_t REG_SOFT_RESET = 0x0C;
 constexpr uint8_t REG_CHIP_CONTROL = 0x07;
 constexpr uint8_t REG_SENSOR_MODE = 0x1B;
 constexpr uint8_t REG_READ_MODE = 0x0D;
+constexpr uint8_t REG_HORIZ_BLANK = 0x05;
+constexpr uint8_t REG_VERT_BLANK = 0x06;
+constexpr uint8_t REG_COARSE_SHUTTER_1 = 0x08;
+constexpr uint8_t REG_COARSE_SHUTTER_2 = 0x09;
+constexpr uint8_t REG_COARSE_SHUTTER_CTRL = 0x0A;
+constexpr uint8_t REG_COARSE_SHUTTER_TOTAL = 0x0B;
+constexpr uint8_t REG_AEC_AGC_ENABLE = 0xAF;
+
+/*
+  Blanking and exposure, derived from the datasheet rather than copied.
+
+  Row time is R0x04 + R0x05 with a minimum of 704 in binning mode, and the
+  minimum horizontal blanking is 91 for column bin 4 (p.10). With a 188-pixel
+  window that means R0x05 must be at least 704 - 188 = 516; the reference
+  driver's 443 is below that and is only valid for a wider window, so it is
+  not reused here.
+
+  Integration rows R0x0B must also stay under the active row count plus
+  vertical blanking minus overhead (eq.1), otherwise the sensor falls into
+  long-integration timing. R0x0B defaults to 0, i.e. zero exposure, which
+  cannot produce an image.
+ */
+constexpr uint16_t HORIZ_BLANK_MIN = 91;      /* column bin 4 */
+constexpr uint16_t MIN_ROW_TIME = 704;        /* R0x04 + R0x05 in binning mode */
+constexpr uint16_t VERT_BLANK_ROWS = 32;
 
 /*
   R0x0D value that yields the lowest PIXCLK. Datasheet p.27-28:
@@ -686,6 +711,35 @@ void Infineon::MT9V034Capture::run_probe()
                 sccb_write_reg16(REG_READ_MODE, REG_READ_MODE_SLOWEST_PCLK) ? 1UL : 0UL;
             r.sccb_write_read_mode = read_mode_ok ? 1UL : 0UL;
 
+            /*
+              Blanking and exposure.
+
+              Row time is R0x04 + R0x05 and must reach 704 in binning mode,
+              so with a 188-pixel window the horizontal blanking has to be at
+              least 516. It is computed here rather than copied, because a
+              value tuned for a wider window would leave the row time short
+              and the sensor would not start a frame.
+
+              Vertical blanking adds rows between frames. Integration rows
+              (R0x0B) are set to the active row count, which is a mid-scale
+              exposure: not 0 (no light collected) and not so long that the
+              sensor falls into long-integration timing.
+
+              AEC and AGC are disabled so the manual exposure above is what
+              the sensor actually uses; left enabled, both loops overwrite
+              these registers on every frame.
+             */
+            uint16_t horiz_blank = MIN_ROW_TIME - frame_width;
+            if (horiz_blank < HORIZ_BLANK_MIN) {
+                horiz_blank = HORIZ_BLANK_MIN;
+            }
+            r.sccb_write_hblank = sccb_write_reg16(REG_HORIZ_BLANK, horiz_blank) ? 1UL : 0UL;
+            r.sccb_write_vblank = sccb_write_reg16(REG_VERT_BLANK, VERT_BLANK_ROWS) ? 1UL : 0UL;
+            r.sccb_write_shutter = sccb_write_reg16(REG_COARSE_SHUTTER_TOTAL, frame_height) ? 1UL : 0UL;
+            (void)sccb_write_reg16(REG_COARSE_SHUTTER_CTRL, 0x0000);
+            (void)sccb_write_reg16(REG_AEC_AGC_ENABLE, 0x0000);
+            r.sccb_write_exposure = 1;
+
             /* Lock only the read-mode registers, as the datasheet describes. */
             (void)sccb_write_reg16(REG_UNLOCK, 0xDEAF);
             r.sccb_write_chip_ctrl = 1;
@@ -704,10 +758,16 @@ void Infineon::MT9V034Capture::run_probe()
         r.sccb_readback_row_size = rb_row;
         r.sccb_readback_col_size = rb_col;
 
-        /* Read the read-mode register back to prove the binning took. */
+        /* Read the timing registers back to prove the writes took. */
         uint16_t rb_mode = 0;
+        uint16_t rb_hb = 0;
+        uint16_t rb_sht = 0;
         (void)sccb_read_reg16(REG_READ_MODE, rb_mode);
+        (void)sccb_read_reg16(REG_HORIZ_BLANK, rb_hb);
+        (void)sccb_read_reg16(REG_COARSE_SHUTTER_TOTAL, rb_sht);
         r.sccb_readback_read_mode = rb_mode;
+        r.sccb_readback_hblank = rb_hb;
+        r.sccb_readback_shutter = rb_sht;
 
         /*
           Bus idle self-check. With both lines released and nothing driving

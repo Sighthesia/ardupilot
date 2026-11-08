@@ -171,6 +171,12 @@ public:
         uint32_t sccb_readback_col_size;
         uint32_t sccb_write_read_mode;
         uint32_t sccb_readback_read_mode;
+        uint32_t sccb_write_hblank;
+        uint32_t sccb_write_vblank;
+        uint32_t sccb_write_shutter;
+        uint32_t sccb_write_exposure;
+        uint32_t sccb_readback_hblank;
+        uint32_t sccb_readback_shutter;
         uint32_t sccb_id_ok_after_reset;
         uint32_t sccb_id_after_reset;
 

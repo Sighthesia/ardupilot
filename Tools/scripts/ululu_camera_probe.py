@@ -38,6 +38,8 @@ FIELDS = [
     'sccb_write_col_size', 'sccb_write_chip_ctrl',
     'sccb_readback_row_size', 'sccb_readback_col_size',
     'sccb_write_read_mode', 'sccb_readback_read_mode',
+    'sccb_write_hblank', 'sccb_write_vblank', 'sccb_write_shutter',
+    'sccb_write_exposure', 'sccb_readback_hblank', 'sccb_readback_shutter',
     'sccb_id_ok_after_reset', 'sccb_id_after_reset',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
@@ -127,10 +129,16 @@ def main() -> int:
     rb_csz = words[52]
     wr_rm = words[53]
     rb_rm = words[54]
-    id_ok = words[55]
-    id_after = words[56]
+    wr_hb = words[55]
+    wr_vb = words[56]
+    wr_sht = words[57]
+    wr_exp = words[58]
+    rb_hb = words[59]
+    rb_sht = words[60]
+    id_ok = words[61]
+    id_after = words[62]
     pclk = words[2]
-    distinct = words[57]
+    distinct = words[63]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -189,6 +197,9 @@ def main() -> int:
               % (wr_unlock, wr_rs, wr_cs, wr_rsz, wr_csz, wr_ctrl))
         print('  read mode R0x0D: written=%u readback=0x%04x (want 0x000b)'
               % (wr_rm, rb_rm))
+        print('  blanking/shutter: hblank=%u vblank=%u shutter=%u exposure=%u'
+              % (wr_hb, wr_vb, wr_sht, wr_exp))
+        print('  readback: hblank=%u shutter=%u' % (rb_hb, rb_sht))
         print('  ID after reset: ok=%u id=0x%04x' % (id_ok, id_after))
         print('  readback: row_size=0x%02x col_size=0x%02x' % (rb_rsz, rb_csz))
         if not id_ok:
