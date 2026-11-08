@@ -40,6 +40,8 @@ FIELDS = [
     'sccb_write_read_mode', 'sccb_readback_read_mode',
     'sccb_write_hblank', 'sccb_write_vblank', 'sccb_write_shutter',
     'sccb_write_exposure', 'sccb_readback_hblank', 'sccb_readback_shutter',
+    'poll_samples', 'poll_distinct', 'poll_min', 'poll_max', 'poll_transitions',
+    'poll_khz',
     'sccb_id_ok_after_reset', 'sccb_id_after_reset',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
@@ -135,10 +137,16 @@ def main() -> int:
     wr_exp = words[58]
     rb_hb = words[59]
     rb_sht = words[60]
-    id_ok = words[61]
-    id_after = words[62]
+    poll_n = words[61]
+    poll_dist = words[62]
+    poll_min = words[63]
+    poll_max = words[64]
+    poll_trans = words[65]
+    poll_khz = words[66]
+    id_ok = words[67]
+    id_after = words[68]
     pclk = words[2]
-    distinct = words[63]
+    distinct = words[70]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -220,6 +228,20 @@ def main() -> int:
     elif pclk == 0:
         print('  No COUNT_SEL encoding counts: either PCLK is absent at the')
         print('  pin, or counter 6 has no route from tr_one_cnt_in[6].')
+    print('CPU polled P18: %u samples, %u kHz, distinct=%u min=0x%02x max=0x%02x transitions=%u'
+          % (poll_n, poll_khz, poll_dist, poll_min, poll_max, poll_trans))
+    if poll_khz and poll_khz < 6670:
+        print('  The loop ran at %u kHz, slower than the 6670 kHz pixel clock,' % poll_khz)
+        print('  so it aliased: the bytes are NOT consecutive pixels.')
+    if poll_n == 0:
+        print('  No samples were taken.')
+    elif poll_trans < poll_n // 100:
+        print('  Almost no transitions: the bus looks static or floating.')
+    else:
+        print('  The bus is changing on %u of %u sample pairs, so real data is'
+              % (poll_trans, poll_n))
+        print('  present. Without PCLK alignment the byte order is not known,')
+        print('  so this proves activity, not a valid image.')
     print('PCLK edges counted over the 20 ms window: %u' % pclk)
     print('distinct byte values seen on P18: %u' % distinct)
     if pclk:

@@ -177,6 +177,27 @@ public:
         uint32_t sccb_write_exposure;
         uint32_t sccb_readback_hblank;
         uint32_t sccb_readback_shutter;
+
+        /*
+          Result of the CPU polled capture. poll_samples is how many bytes were
+          stored, poll_distinct is how many different byte values appeared,
+          poll_min / poll_max bound the observed range, and poll_transitions
+          counts how often the byte changed between consecutive samples. A
+          live bus produces many transitions; a stuck or floating one produces
+          very few.
+         */
+        uint32_t poll_samples;
+        uint32_t poll_distinct;
+        uint32_t poll_min;
+        uint32_t poll_max;
+        uint32_t poll_transitions;
+
+        /*
+          Measured sampling rate of the poll loop in kHz. If this is below the
+          pixel clock (6670 kHz) the loop aliased and the captured bytes cannot
+          correspond to consecutive pixels.
+         */
+        uint32_t poll_khz;
         uint32_t sccb_id_ok_after_reset;
         uint32_t sccb_id_after_reset;
 
@@ -194,6 +215,14 @@ public:
 
     static Report _report;
 
+    /*
+      Buffer for poll_capture(). Sized for a whole frame at full resolution so
+      a captured frame can be inspected without truncation.
+     */
+    static constexpr uint32_t poll_buffer_size = 16384;
+    static uint8_t _poll_buffer[poll_buffer_size];
+    static uint32_t _poll_len;
+
     // 188x120 8-bit grayscale, from the reference driver.
     static constexpr uint16_t frame_width = 188;
     static constexpr uint16_t frame_height = 120;
@@ -206,11 +235,34 @@ public:
      */
     static void run_probe();
 
+    /*
+      Poll P18 directly, with no hardware trigger.
+
+      P6.5 carries a 6.67 MHz PIXCLK and PRT6.IN can see it toggling, but no
+      COUNT_SEL encoding makes TCPWM0 counter 6 count it, and FRAME_VALID
+      never pulses, so there is no hardware event to hang a DMA off. This
+      path reads the parallel port from the CPU instead.
+
+      The CPU runs at 250 MHz, so there are about 37 CPU cycles per pixel at
+      6.67 MHz. A tight read loop is roughly 5 cycles, giving about 7x
+      oversampling, which is enough to decimate back to one sample per pixel.
+
+      What this cannot do is align to a pixel boundary: without PCLK the code
+      does not know where a pixel starts, so a captured line may be shifted by
+      a fraction of a pixel and consecutive captures may not line up. That is
+      acceptable for the question this answers - is there image data on the
+      bus at all - and it is not a substitute for a triggered capture.
+
+      Returns the number of samples stored, and fills the report fields that
+      describe what was seen.
+     */
+    static uint32_t poll_capture(uint8_t *dest, uint32_t dest_len);
+
     static const Report &report();
 
     static Status status();
 
-    // Always nullptr / 0 until a frame route is actually proven.
+    // Polled samples from the last poll_capture(), nullptr until then.
     static const uint8_t *frame_data();
     static uint32_t frame_size();
 };

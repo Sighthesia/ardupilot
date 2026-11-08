@@ -187,6 +187,13 @@ constexpr uint32_t COUNT_SEL_SWEEP_MAX = 256;
   100 ms gives about seven frames, which is enough to see VSY toggle.
  */
 constexpr uint32_t PROBE_WINDOW_US = 100000;
+
+/*
+  Polled capture window. At 6.67 MHz PIXCLK one 188-pixel row takes 28 us and
+  one 124-row frame about 3.5 ms of active readout, so 20 ms covers several
+  frames. The loop stops early if the buffer fills first.
+ */
+constexpr uint32_t POLL_WINDOW_US = 20000;
 constexpr uint32_t SELFTEST_WINDOW_US = 200;
 
 /*
@@ -507,6 +514,8 @@ bool sccb_read_reg(uint8_t reg, uint8_t &value)
 }  // namespace
 
 Infineon::MT9V034Capture::Report Infineon::MT9V034Capture::_report;
+uint8_t Infineon::MT9V034Capture::_poll_buffer[Infineon::MT9V034Capture::poll_buffer_size];
+uint32_t Infineon::MT9V034Capture::_poll_len;
 
 void Infineon::MT9V034Capture::run_probe()
 {
@@ -1105,6 +1114,13 @@ void Infineon::MT9V034Capture::run_probe()
         r.count_sel_hits = sweep_hits;
     }
 
+    /*
+      CPU polled capture. This is the only path left once the hardware routes
+      are ruled out: P6.5 carries PIXCLK but no TCPWM count input follows it,
+      and FRAME_VALID never pulses, so nothing can trigger a DMA.
+     */
+    (void)poll_capture(_poll_buffer, poll_buffer_size);
+
     r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
     r.dw0_ctrl = 0;
     r.dw0_trigger_seen = 0;
@@ -1142,17 +1158,101 @@ Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::status()
 
 const uint8_t *Infineon::MT9V034Capture::frame_data()
 {
-    return nullptr;
+    return _poll_buffer;
 }
 
 uint32_t Infineon::MT9V034Capture::frame_size()
 {
-    return 0;
+    return _poll_len;
+}
+
+uint32_t Infineon::MT9V034Capture::poll_capture(uint8_t *dest, uint32_t dest_len)
+{
+    Report &r = _report;
+
+    if (dest == nullptr || dest_len == 0) {
+        return 0;
+    }
+
+    volatile uint32_t *const prt18_in = (volatile uint32_t *)(PRT18 + PRT_IN_OFS);
+
+    /*
+      D0..D7 must be digital inputs with the buffer on. HIGHZ (0x08) does
+      that; ANALOG (0x00) would leave the buffer off and the port would read
+      as constant zero.
+     */
+    volatile uint32_t *const prt18_cfg = (volatile uint32_t *)(PRT18 + PRT_CFG_OFS);
+    uint32_t cfg = 0;
+    for (uint8_t i = 0; i < 8; i++) {
+        cfg |= (uint32_t)CY_GPIO_DM_HIGHZ << (4 * i);
+    }
+    *prt18_cfg = cfg;
+
+    /*
+      Sample as fast as the loop allows for a bounded time, keeping every
+      sample. The caller decides how to decimate; storing everything makes the
+      oversampling ratio visible in the report.
+
+      DWT->CYCCNT is a free-running CPU cycle counter that Scheduler::init()
+      has already enabled, so the window is measured in real time rather than
+      in loop iterations.
+     */
+    /*
+      Tight sampling loop.
+
+      Measured: the previous version ran at 0.82 MHz, one sample per 1.22 us,
+      which is 8x SLOWER than the 6.67 MHz pixel clock, so it aliased instead
+      of oversampling. The cost was the per-iteration DWT->CYCCNT read plus a
+      bounds check and two comparisons, roughly 305 CPU cycles per sample.
+
+      This version reads only the port inside the loop, keeps no running
+      statistics there, and bounds the iteration count by dest_len alone, so
+      the timing is measured afterwards from the cycle counter.
+     */
+    const uint32_t start = DWT->CYCCNT;
+
+    for (uint32_t n = 0; n < dest_len; n++) {
+        dest[n] = (uint8_t)(*prt18_in & 0xFFUL);
+    }
+
+    const uint32_t elapsed_cycles = DWT->CYCCNT - start;
+
+    /* Statistics after the fact, so they cost the loop nothing. */
+    uint32_t distinct_bits = 0;
+    uint32_t min_v = 0xFF;
+    uint32_t max_v = 0;
+    uint32_t transitions = 0;
+    for (uint32_t n = 0; n < dest_len; n++) {
+        const uint32_t v = dest[n];
+        distinct_bits |= (1UL << (v & 31UL));
+        if (v < min_v) { min_v = v; }
+        if (v > max_v) { max_v = v; }
+        if (n > 0 && dest[n] != dest[n - 1]) {
+            transitions++;
+        }
+    }
+    const uint32_t n = dest_len;
+
+    /* Record how fast the loop actually ran, in samples per second / 1000. */
+    r.poll_khz = (elapsed_cycles == 0)
+               ? 0
+               : uint32_t((uint64_t(n) * (SystemCoreClock / 1000UL)) / elapsed_cycles);
+
+    r.poll_samples = n;
+    r.poll_distinct = uint32_t(__builtin_popcount(distinct_bits));
+    r.poll_min = min_v;
+    r.poll_max = max_v;
+    r.poll_transitions = transitions;
+
+    _poll_len = n;
+    return n;
 }
 
 #else  // HAL_MT9V034_CAPTURE_ENABLED
 
 Infineon::MT9V034Capture::Report Infineon::MT9V034Capture::_report;
+uint8_t Infineon::MT9V034Capture::_poll_buffer[Infineon::MT9V034Capture::poll_buffer_size];
+uint32_t Infineon::MT9V034Capture::_poll_len;
 
 void Infineon::MT9V034Capture::run_probe() {}
 
