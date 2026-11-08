@@ -791,15 +791,38 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 | 项 | 文件 | 状态 |
 |---|---|---|
-| 帧编解码 + CRC16 | 新增 `Src/escbus.c` + `Inc/escbus.h` | 待实现 |
-| RX 轮询状态机 | `escbus_poll()`，主环每 50 µs 调用 | 待实现 |
-| TX 环形缓冲 + UART1 中断 | `escbus.c` + `Mcu/8051u/Src/uart.c` | 待实现 |
-| 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | 待实现 |
-| `status` 位图组装 | `escbus.c` 读既有全局量 | 待实现 |
-| `newinput` 接管 | `main.c` 的 `setInput()` 增加 `SERIAL_IN` 分支 | 待实现 |
-| `signaltimeout` 接管 | `main.c` 的 `tenKhzRoutine()` | 待实现 |
-| `ESC_BUS_ENABLED` 开关 | `Inc/targets.h` | 待实现 |
-| 单元测试（宿主机） | `tools/escbus/test_vectors.py` | 待实现 |
+| 帧编解码 + CRC16 | `firmware/Src/escbus.c` + `firmware/Inc/escbus.h` | ✅ 已实现 |
+| RX 轮询状态机 | `escbus_poll()`，主环每 50 µs 调用 | ✅ 已实现 |
+| `newinput` 接管 | `firmware/Src/escbus_app.c` | ✅ 已实现 |
+| `signaltimeout` 接管 | `escbus_app.c` 的 `escbusAppEnterTimeout()` | ✅ 已实现 |
+| `ESC_BUS_ENABLED` 开关 | `firmware/Inc/targets.h` | ✅ 已实现（默认 0）|
+| 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 87 checks |
+| 静态校验 | `verify_direct_app.py` 的 `E-01..E-06` | ✅ 25 checks |
+| TX 环形缓冲 + UART1 中断 | `escbus.c` + `Mcu/8051u/Src/uart.c` | ⬜ 待实现（TEL 发送）|
+| 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | ⬜ 待实现 |
+| `status` 位图组装 | `escbus_app.c` 读既有全局量 | ⬜ 待实现 |
+
+接收层已完整可用。**发送层（TEL）和参数通道还没写**——文档 §9.2 的
+环形缓冲 + TX 中断方案已定，但实现时要先确认 §12.2 第 4 条（TX 中断对
+20 kHz 主环的实际影响）。
+
+#### 已实现部分的文件分工
+
+```
+firmware/Inc/escbus.h      协议常量、状态机结构、解码接口（纯 C90，可宿主测试）
+firmware/Src/escbus.c      状态机 + CRC16 + CTRL 解码（无硬件依赖）
+firmware/Inc/escbus_app.h  硬件侧接口
+firmware/Src/escbus_app.c  UART 取字节、驱动 newinput/armed/超时
+```
+
+分两层的理由：协议层在宿主机上跑测试（`tools/escbus/run_host_tests.py`
+编译的就是 `firmware/Src/escbus.c` 本身，不是副本），硬件层只有约 100 行。
+
+#### 关闭时零占用
+
+`ESC_BUS_ENABLED = 0`（默认）时，`escbus.c` 整体在
+`#if ESC_BUS_ENABLED || defined(ESCBUS_HOST_TEST)` 里，不进入固件。
+实测干净构建下 code 不变（14402），打开后 code 14402 -> 16923。
 
 ### 11.3 共同验收
 
