@@ -107,6 +107,21 @@ public:
         uint32_t vsy_levels_seen;
 
         /*
+          SCCB result. sccb_addr_acked is the ninth-clock SDA sample on the
+          address byte; it is the only immediate sign that anything is on the
+          bus, because SCCB does not report address misses reliably.
+          sccb_chip_version is register 0x00 of the sensor.
+         */
+        uint32_t sccb_addr_acked;
+        uint32_t sccb_chip_version;
+        uint32_t sccb_row_start;
+        uint32_t sccb_version_reread;
+        uint32_t sccb_col_start;
+        uint32_t sccb_row_size;
+        uint32_t sccb_idle_scl;
+        uint32_t sccb_idle_sda;
+
+        /*
           Number of distinct values seen on P18 while VSY was low, and the
           PCLK-derived counter sampled on each VSY edge. These are the only
           fields that can show real camera activity.

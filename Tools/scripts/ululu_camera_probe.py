@@ -25,6 +25,9 @@ FIELDS = [
     'selftest_sw_count', 'selftest_init_status', 'selftest_ctrl',
     'selftest_count_long', 'control_count', 'control_ctrl',
     'control_init_status', 'control_count_late', 'vsy_levels_seen',
+    'sccb_addr_acked', 'sccb_chip_version', 'sccb_row_start',
+    'sccb_version_reread', 'sccb_col_start', 'sccb_row_size',
+    'sccb_idle_scl', 'sccb_idle_sda',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
@@ -86,8 +89,16 @@ def main() -> int:
     control_init = words[18]
     control_late = words[19]
     vsy_levels = words[20]
+    sccb_ack = words[21]
+    sccb_ver = words[22]
+    sccb_row = words[23]
+    sccb_ver2 = words[24]
+    sccb_col = words[25]
+    sccb_rowsz = words[26]
+    sccb_scl = words[27]
+    sccb_sda = words[28]
     pclk = words[2]
-    distinct = words[21]
+    distinct = words[29]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -112,6 +123,21 @@ def main() -> int:
         return 1
     print('counter self-check OK: %u counts in a 200 us window' % selftest)
 
+    print('SCCB: ack=%u ver=0x%02x ver2=0x%02x row=0x%02x col=0x%02x rowsz=0x%02x'
+          % (sccb_ack, sccb_ver, sccb_ver2, sccb_row, sccb_col, sccb_rowsz))
+    print('  idle bus: SCL=%u SDA=%u (both must be 1)' % (sccb_scl, sccb_sda))
+    if not sccb_sda:
+        print('  SDA idles LOW, so every read bit is 0 by construction and the')
+        print('  all-zero registers prove nothing about the sensor.')
+    if sccb_ver == sccb_ver2 == 0 and sccb_col == 0 and sccb_rowsz == 0:
+        print('  Every register reads 0x00, including defaults that should be')
+        print('  non-zero -> the read path returns nothing, not real data.')
+    if sccb_ack:
+        print('  The sensor pulled SDA low on the address byte: something is')
+        print('  answering at 0x5C.')
+    else:
+        print('  No ACK at 0x5C. Check P17.1/P17.2 wiring, sensor power and')
+        print('  that both lines idle high through their pull-ups.')
     print('VSY levels seen (bit0=low, bit1=high): %u' % vsy_levels)
     if vsy_levels == 2:
         print('  VSY toggles, so the sensor is producing frames.')

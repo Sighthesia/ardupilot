@@ -59,6 +59,32 @@ constexpr uint32_t PCLK_PIN = 5;             // P6.5
 constexpr uint32_t VSY_PIN = 6;              // P6.6
 
 /*
+  SCCB (the camera's I2C-like control bus) runs on P17.1 = SCL and P17.2 = SDA,
+  per the netlist and the reference driver. The netlist names them RXD/TXD
+  because they share a connector with a UART, but the camera drives them as
+  SCCB and the project requires that they are not reassigned.
+
+  MT9V034 slave address is 0x5C (7-bit 0x2E shifted left), which is what the
+  reference driver writes into its soft-I2C object.
+ */
+constexpr uint32_t SCCB_PRT = CAM_GPIO_BASE + 17 * PORT_STRIDE;
+constexpr uint32_t SCCB_SCL_PIN = 1;         // P17.1
+constexpr uint32_t SCCB_SDA_PIN = 2;         // P17.2
+constexpr uint8_t SCCB_ADDR = 0x5C;
+
+/* MT9V034 register addresses used by the bring-up. */
+constexpr uint8_t REG_CHIP_VERSION = 0x00;
+constexpr uint8_t REG_ROW_START = 0x01;
+constexpr uint8_t REG_COL_START = 0x02;
+constexpr uint8_t REG_ROW_SIZE = 0x03;
+constexpr uint8_t REG_COL_SIZE = 0x04;
+constexpr uint8_t REG_SOFT_RESET = 0x0C;
+constexpr uint8_t REG_CHIP_CONTROL = 0x07;
+
+/* Half-period of one SCCB bit. The reference driver uses 400 loop counts. */
+constexpr uint32_t SCCB_HALF_PERIOD_US = 5;
+
+/*
   P6.5 -> TCPWM0_TR_ONE_CNT_IN6 is HSIOM function 10 on port 6. This value is
   what the SDK's own pin map uses (cyhal_xmc7100_144_teqfp.c:
   {0u, 6u, P6_5, P6_5_TCPWM0_TR_ONE_CNT_IN6}, where the hsiom enum resolves
@@ -119,6 +145,177 @@ void enable_divider(uint8_t divider, uint8_t div_value)
     *ctl = (uint32_t(div_value) << 8) | 1UL;
 }
 
+/*
+  Bit-banged SCCB. It is deliberately plain open-drain emulation: the pins are
+  driven low for a 0 and released (input with pull-up) for a 1, so the camera
+  can never be driven against.
+
+  SCCB differs from I2C in that the acknowledge bit is a "don't care" ninth
+  clock, so no ACK is read back. That is why a wrong slave address still looks
+  like a successful transfer here; only the chip-ID read can prove the link.
+ */
+void sccb_sda_low()
+{
+    /*
+      Drive low with the strong driver (input buffer off) so the sensor sees a
+      hard 0, then clear OUT so the pin actually pulls down.
+     */
+    volatile uint32_t *const cfg = (volatile uint32_t *)(SCCB_PRT + PRT_CFG_OFS);
+    volatile uint32_t *const clr = (volatile uint32_t *)(SCCB_PRT + 0x04UL);
+    *cfg = (*cfg & ~(0xFUL << (4 * SCCB_SDA_PIN)))
+         | ((uint32_t)CY_GPIO_DM_STRONG_IN_OFF << (4 * SCCB_SDA_PIN));
+    *clr = 1UL << SCCB_SDA_PIN;
+}
+
+void sccb_sda_release()
+{
+    /*
+      Releasing the line is not just a CFG change on this part: in
+      CY_GPIO_DM_PULLUP the internal pull-up only takes effect while the OUT
+      bit for that pin is 1. Measured: CFG = PULLUP with OUT = 0 reads back 0,
+      CFG = PULLUP with OUT = 1 reads back 1, and a strong output driver with
+      OUT = 1 also reads 0 because that mode disables the input buffer.
+
+      Leaving OUT at 0 here made the bus look permanently low, so every SCCB
+      read returned 0x00 and the address "acknowledge" was a false positive.
+     */
+    volatile uint32_t *const cfg = (volatile uint32_t *)(SCCB_PRT + PRT_CFG_OFS);
+    volatile uint32_t *const set = (volatile uint32_t *)(SCCB_PRT + 0x08UL);
+    *cfg = (*cfg & ~(0xFUL << (4 * SCCB_SDA_PIN)))
+         | ((uint32_t)CY_GPIO_DM_PULLUP << (4 * SCCB_SDA_PIN));
+    *set = 1UL << SCCB_SDA_PIN;
+}
+
+void sccb_scl_low()
+{
+    volatile uint32_t *const cfg = (volatile uint32_t *)(SCCB_PRT + PRT_CFG_OFS);
+    volatile uint32_t *const clr = (volatile uint32_t *)(SCCB_PRT + 0x04UL);
+    *cfg = (*cfg & ~(0xFUL << (4 * SCCB_SCL_PIN)))
+         | ((uint32_t)CY_GPIO_DM_STRONG_IN_OFF << (4 * SCCB_SCL_PIN));
+    *clr = 1UL << SCCB_SCL_PIN;
+}
+
+void sccb_scl_release()
+{
+    /* Same pull-up rule as sccb_sda_release(): OUT must be 1. */
+    volatile uint32_t *const cfg = (volatile uint32_t *)(SCCB_PRT + PRT_CFG_OFS);
+    volatile uint32_t *const set = (volatile uint32_t *)(SCCB_PRT + 0x08UL);
+    *cfg = (*cfg & ~(0xFUL << (4 * SCCB_SCL_PIN)))
+         | ((uint32_t)CY_GPIO_DM_PULLUP << (4 * SCCB_SCL_PIN));
+    *set = 1UL << SCCB_SCL_PIN;
+}
+
+bool sccb_sda_level()
+{
+    return ((*(volatile uint32_t *)(SCCB_PRT + PRT_IN_OFS) >> SCCB_SDA_PIN) & 1U) != 0;
+}
+
+void sccb_delay()
+{
+    Cy_SysLib_DelayUs(SCCB_HALF_PERIOD_US);
+}
+
+void sccb_start()
+{
+    sccb_sda_release();
+    sccb_scl_release();
+    sccb_delay();
+    sccb_sda_low();
+    sccb_delay();
+    sccb_scl_low();
+    sccb_delay();
+}
+
+void sccb_stop()
+{
+    sccb_scl_low();
+    sccb_delay();
+    sccb_sda_low();
+    sccb_delay();
+    sccb_scl_release();
+    sccb_delay();
+    sccb_sda_release();
+    sccb_delay();
+}
+
+/* Returns true if every bit was acknowledged by SDA being pulled low. */
+bool sccb_write_byte(uint8_t value)
+{
+    bool acked = true;
+    for (uint8_t bit = 0; bit < 8; bit++) {
+        if (value & 0x80U) {
+            sccb_sda_release();
+        } else {
+            sccb_sda_low();
+        }
+        value <<= 1;
+        sccb_delay();
+        sccb_scl_release();
+        sccb_delay();
+        sccb_scl_low();
+        sccb_delay();
+    }
+
+    /* Ninth clock: release SDA and sample it. */
+    sccb_sda_release();
+    sccb_delay();
+    sccb_scl_release();
+    sccb_delay();
+    acked = !sccb_sda_level();
+    sccb_scl_low();
+    sccb_delay();
+    return acked;
+}
+
+uint8_t sccb_read_byte()
+{
+    uint8_t value = 0;
+    sccb_sda_release();
+    for (uint8_t bit = 0; bit < 8; bit++) {
+        value <<= 1;
+        sccb_delay();
+        sccb_scl_release();
+        sccb_delay();
+        if (sccb_sda_level()) {
+            value |= 1U;
+        }
+        sccb_scl_low();
+        sccb_delay();
+    }
+    /* Ninth clock: send NACK (leave SDA released). */
+    sccb_sda_release();
+    sccb_delay();
+    sccb_scl_release();
+    sccb_delay();
+    sccb_scl_low();
+    sccb_delay();
+    return value;
+}
+
+bool sccb_write_reg(uint8_t reg, uint8_t value)
+{
+    sccb_start();
+    const bool acked = sccb_write_byte(SCCB_ADDR);
+    sccb_write_byte(reg);
+    sccb_write_byte(value);
+    sccb_stop();
+    return acked;
+}
+
+bool sccb_read_reg(uint8_t reg, uint8_t &value)
+{
+    sccb_start();
+    const bool acked = sccb_write_byte(SCCB_ADDR);
+    sccb_write_byte(reg);
+    sccb_stop();
+
+    sccb_start();
+    sccb_write_byte(SCCB_ADDR | 1U);
+    value = sccb_read_byte();
+    sccb_stop();
+    return acked;
+}
+
 }  // namespace
 
 Infineon::MT9V034Capture::Report Infineon::MT9V034Capture::_report;
@@ -174,6 +371,51 @@ void Infineon::MT9V034Capture::run_probe()
 
     r.hsiom_prt6 = *prt6_hsiom;
     r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
+
+    /*
+      SCCB probe. Read-only: no register is written, so a wrong slave address
+      or a miswired bus cannot leave the sensor in a modified state. The chip
+      version register is the only thing that proves the control link, because
+      SCCB's ninth clock is a don't-care and never reports an address miss.
+     */
+    {
+        uint8_t version = 0;
+        uint8_t row_start = 0;
+        r.sccb_addr_acked = sccb_read_reg(REG_CHIP_VERSION, version) ? 1UL : 0UL;
+        r.sccb_chip_version = version;
+        (void)sccb_read_reg(REG_ROW_START, row_start);
+        r.sccb_row_start = row_start;
+        /*
+          Read the same register twice in a row and also read a register that
+          the sensor resets to a non-zero default, so "all zeros" can be told
+          apart from "the read path never returns anything".
+         */
+        uint8_t again = 0;
+        (void)sccb_read_reg(REG_CHIP_VERSION, again);
+        r.sccb_version_reread = again;
+        uint8_t col_start = 0;
+        (void)sccb_read_reg(REG_COL_START, col_start);
+        r.sccb_col_start = col_start;
+        uint8_t row_size = 0;
+        (void)sccb_read_reg(REG_ROW_SIZE, row_size);
+        r.sccb_row_size = row_size;
+
+        /*
+          Bus idle self-check. With both lines released and nothing driving
+          them, SDA and SCL must both read high through the pull-ups. If SDA
+          reads low here, sccb_read_byte() can never see a 1 bit and every
+          register reads 0x00 no matter what the sensor sends.
+         */
+        sccb_sda_release();
+        sccb_scl_release();
+        Cy_SysLib_DelayUs(50);
+        const uint32_t idle = *(volatile uint32_t *)(SCCB_PRT + PRT_IN_OFS);
+        r.sccb_idle_scl = (idle >> SCCB_SCL_PIN) & 1U;
+        r.sccb_idle_sda = (idle >> SCCB_SDA_PIN) & 1U;
+        /* Release both lines so the sensor owns the bus afterwards. */
+        sccb_sda_release();
+        sccb_scl_release();
+    }
 
     /*
       Counter self-test, in PWM mode.
