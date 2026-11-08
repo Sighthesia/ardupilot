@@ -54,6 +54,15 @@
 #include <AP_GyroFFT/AP_GyroFFT.h>
 #include <AP_Networking/AP_Networking.h>
 
+/*
+  HAL_WIFI_SPI_ENABLED comes from the board's hwdef.h, which only reaches this
+  header through AP_HAL.h. Without this include the macro is undefined here,
+  evaluates to 0 in #if, and everything below - the parameter group, the
+  boot_probe() call and the 50Hz scheduler task - is silently compiled out.
+  The symptom is a driver that never runs while the build reports success.
+ */
+#include <AP_HAL/AP_HAL.h>
+
 #if HAL_WIFI_SPI_ENABLED
 #include <AP_HAL_Infineon/WiFiDriver.h>
 #endif
