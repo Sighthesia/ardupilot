@@ -32,7 +32,10 @@ FIELDS = [
     'sccb_scan_count', 'sccb_scan_addrs0', 'sccb_scan_addrs1',
     'sccb_scan_addrs2', 'sccb_scan_addrs3', 'sccb_scan_addrs4',
     'sccb_scan_addrs5', 'sccb_scan_addrs6', 'sccb_scan_addrs7',
-    'sccb_scan_stuck_low',
+    'sccb_scan_stuck_low', 'sccb_chip_id',
+    'sccb_write_attempted', 'sccb_write_soft_reset', 'sccb_write_row_start',
+    'sccb_write_col_start', 'sccb_write_row_size', 'sccb_write_col_size',
+    'sccb_write_chip_ctrl', 'sccb_readback_row_size', 'sccb_readback_col_size',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
@@ -108,8 +111,18 @@ def main() -> int:
     scan_count = words[32]
     scan_addrs = words[33:41]
     scan_stuck = words[41]
+    chip_id = words[42]
+    wr_att = words[43]
+    wr_reset = words[44]
+    wr_rs = words[45]
+    wr_cs = words[46]
+    wr_rsz = words[47]
+    wr_csz = words[48]
+    wr_ctrl = words[49]
+    rb_rsz = words[50]
+    rb_csz = words[51]
     pclk = words[2]
-    distinct = words[42]
+    distinct = words[52]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -160,6 +173,16 @@ def main() -> int:
         print('  VSY sat LOW the whole window: no frame boundary was seen.')
     else:
         print('  VSY was never sampled.')
+    print('SCCB chip ID (16-bit): 0x%04x %s'
+          % (chip_id,
+             'VALID MT9V034' if chip_id in (0x1324, 0x1311, 0x1313) else '(unexpected)'))
+    if wr_att:
+        print('SCCB writes: reset=%u rowstart=%u colstart=%u rowsize=%u colsize=%u ctrl=%u'
+              % (wr_reset, wr_rs, wr_cs, wr_rsz, wr_csz, wr_ctrl))
+        print('  readback: row_size=0x%02x col_size=0x%02x' % (rb_rsz, rb_csz))
+        if not (wr_reset and wr_rsz and wr_csz):
+            print('  Some writes were not acknowledged: the sensor is not')
+            print('  accepting register writes even though reads work.')
     print('SCCB address scan: %u device(s) acknowledged, stuck_low=%u'
           % (scan_count, scan_stuck))
     if scan_count:

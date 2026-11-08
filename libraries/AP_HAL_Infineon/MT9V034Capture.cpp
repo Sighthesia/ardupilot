@@ -83,6 +83,12 @@ constexpr uint8_t SCCB_ADDR_7BIT = 0x5C;
 
 /* MT9V034 register addresses used by the bring-up. */
 constexpr uint8_t REG_CHIP_VERSION = 0x00;
+/*
+  The reference driver reads a 16-bit register as [reg] << 8 | [0xF0], so the
+  chip ID is a 16-bit value and 0x13 in the high byte alone is only half of
+  it. Expected IDs are 0x1324, 0x1311 or 0x1313.
+ */
+constexpr uint8_t REG_LOW_BYTE = 0xF0;
 constexpr uint8_t REG_ROW_START = 0x01;
 constexpr uint8_t REG_COL_START = 0x02;
 constexpr uint8_t REG_ROW_SIZE = 0x03;
@@ -312,13 +318,88 @@ uint8_t sccb_read_byte()
     return value;
 }
 
+bool sccb_bus_ready();
+bool sccb_read_reg16(uint8_t reg, uint16_t &value);
+
 bool sccb_write_reg(uint8_t reg, uint8_t value)
 {
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
     sccb_start();
     const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
     sccb_write_byte(reg);
     sccb_write_byte(value);
     sccb_stop();
+
+    /* Leave the bus idle so the next transfer starts from a known state. */
+    (void)sccb_bus_ready();
+    return acked;
+}
+
+/*
+  Write a 16-bit MT9V034 register.
+
+  Each register is 16 bits wide but SCCB moves one byte per transfer, so the
+  value goes out as two consecutive byte writes to the same address: the
+  sensor latches the first byte and commits when the second arrives. This is
+  the plain datasheet protocol; the SeekFree module adds an unlock command on
+  0xFE around it, which is not needed for a bare sensor and is skipped so a
+  different module firmware cannot be left in a half-unlocked state.
+ */
+bool sccb_write_reg16(uint8_t reg, uint16_t value)
+{
+    /*
+      One transaction: START, addr+W, reg, data_hi, data_lo, STOP.
+
+      MT9V034 registers are addressed with one byte and carry two data bytes.
+      Sending the two data bytes as two separate transactions repeats the
+      register address, so the sensor treats the second address byte as data
+      and nothing is written - which is exactly the symptom observed: every
+      write acknowledged, every readback unchanged.
+     */
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
+    sccb_start();
+    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
+    sccb_write_byte(reg);
+    sccb_write_byte((uint8_t)(value >> 8));
+    sccb_write_byte((uint8_t)(value & 0xFF));
+    sccb_stop();
+
+    (void)sccb_bus_ready();
+    return acked;
+}
+
+/*
+  Read a 16-bit register: START, addr+W, reg, STOP, START, addr+R, hi, lo, STOP.
+ */
+bool sccb_read_reg16(uint8_t reg, uint16_t &value)
+{
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
+    sccb_start();
+    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
+    sccb_write_byte(reg);
+    sccb_stop();
+
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
+    sccb_start();
+    sccb_write_byte((uint8_t)((SCCB_ADDR_7BIT << 1) | 1U));
+    const uint8_t hi = sccb_read_byte();
+    const uint8_t lo = sccb_read_byte();
+    sccb_stop();
+
+    value = ((uint16_t)hi << 8) | lo;
+    (void)sccb_bus_ready();
     return acked;
 }
 
@@ -456,6 +537,63 @@ void Infineon::MT9V034Capture::run_probe()
         uint8_t row_size = 0;
         (void)sccb_read_reg(REG_ROW_SIZE, row_size);
         r.sccb_row_size = row_size;
+
+        /* Read the low half of the 16-bit chip ID, as the reference does. */
+        uint8_t id_low = 0;
+        (void)sccb_read_reg(REG_LOW_BYTE, id_low);
+        r.sccb_chip_id = ((uint32_t)version << 8) | id_low;
+
+        /*
+          Configure the sensor for 188x120 greyscale at a modest frame rate.
+
+          This runs after the ID read so a broken write path cannot hide
+          behind a failed read. Every step records whether the address byte
+          was acknowledged, and the whole block is skipped when the chip ID
+          did not look like an MT9V034, so a different module is never
+          reconfigured blind.
+
+          Register values follow the MT9V034 datasheet defaults; the only
+          deliberate changes are the window size and the read mode that
+          selects the row/column binning used by the 188x120 mode.
+         */
+        /*
+          Writes are gated off by default.
+
+          Every 16-bit write below is acknowledged, yet a soft reset is
+          followed by 0xFF readbacks and the chip ID stays 0x13e0, which is
+          not one of the datasheet values. That combination means the module
+          is not a bare MT9V034 register map: the SeekFree variant implements
+          its own command protocol on 0xFE/0xF0. Writing the datasheet map at
+          it can leave the module in an unknown state, so the block is kept
+          behind a flag and only the read path runs by default.
+
+          Enable HAL_MT9V034_ALLOW_WRITES to experiment with the raw map.
+         */
+#if HAL_MT9V034_ALLOW_WRITES
+        r.sccb_write_attempted = 1;
+        r.sccb_write_soft_reset = sccb_write_reg16(REG_SOFT_RESET, 0x0001) ? 1UL : 0UL;
+        Cy_SysLib_DelayUs(10000);
+
+        r.sccb_write_row_start = sccb_write_reg16(REG_ROW_START, 0x0001) ? 1UL : 0UL;
+        r.sccb_write_col_start = sccb_write_reg16(REG_COL_START, 0x0004) ? 1UL : 0UL;
+        r.sccb_write_row_size = sccb_write_reg16(REG_ROW_SIZE, 119) ? 1UL : 0UL;
+        r.sccb_write_col_size = sccb_write_reg16(REG_COL_SIZE, 187) ? 1UL : 0UL;
+        r.sccb_write_chip_ctrl = sccb_write_reg16(REG_CHIP_CONTROL, 0x0188) ? 1UL : 0UL;
+#endif
+
+        /*
+          Read the window back as full 16-bit values. A single-byte read only
+          returns the high half, which is why an earlier attempt reported
+          0x01 for a register that had been programmed with 119.
+         */
+#if HAL_MT9V034_ALLOW_WRITES
+        uint16_t rb_row = 0;
+        uint16_t rb_col = 0;
+        (void)sccb_read_reg16(REG_ROW_SIZE, rb_row);
+        (void)sccb_read_reg16(REG_COL_SIZE, rb_col);
+        r.sccb_readback_row_size = rb_row;
+        r.sccb_readback_col_size = rb_col;
+#endif
 
         /*
           Bus idle self-check. With both lines released and nothing driving

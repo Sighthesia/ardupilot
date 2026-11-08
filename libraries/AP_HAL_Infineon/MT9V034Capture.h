@@ -40,6 +40,17 @@
 #define HAL_MT9V034_CAPTURE_ENABLED 0
 #endif
 
+/*
+  Register writes are off by default. The module answers SCCB reads but does
+  not behave like a bare MT9V034 register map: every 16-bit write is
+  acknowledged, a soft reset then reads back 0xFF, and the chip ID is 0x13e0
+  rather than a datasheet value. Enable this only when deliberately
+  experimenting with the raw register map.
+ */
+#ifndef HAL_MT9V034_ALLOW_WRITES
+#define HAL_MT9V034_ALLOW_WRITES 0
+#endif
+
 class Infineon::MT9V034Capture {
 public:
     enum class Status : uint8_t {
@@ -142,6 +153,30 @@ public:
         uint32_t sccb_scan_count;
         uint32_t sccb_scan_addrs[8];
         uint32_t sccb_scan_stuck_low;
+
+        /*
+          16-bit chip ID, assembled as [0x00] << 8 | [0xF0] the way the
+          reference driver does. Valid MT9V034 values are 0x1324, 0x1311 and
+          0x1313.
+         */
+        uint32_t sccb_chip_id;
+
+        /*
+          Result of the write path, one flag per register. A zero means the
+          address byte was not acknowledged, so the value never reached the
+          sensor. readback_row_size / readback_col_size are what the sensor
+          reports after the window was programmed, which catches a write that
+          was acknowledged but ignored.
+         */
+        uint32_t sccb_write_attempted;
+        uint32_t sccb_write_soft_reset;
+        uint32_t sccb_write_row_start;
+        uint32_t sccb_write_col_start;
+        uint32_t sccb_write_row_size;
+        uint32_t sccb_write_col_size;
+        uint32_t sccb_write_chip_ctrl;
+        uint32_t sccb_readback_row_size;
+        uint32_t sccb_readback_col_size;
 
         /*
           Number of distinct values seen on P18 while VSY was low, and the
