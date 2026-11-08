@@ -42,7 +42,11 @@ DOC_NAME = "docs/ESC_BUS_PROTOCOL.md"
 GEN_NAME = "tools/escbus/gen_vectors.py"
 
 # `| label | `B5 EB ...` | len | time |`
-FRAME_ROW = re.compile(r"\|\s*(.+?)\s*\|\s*`(B5(?: [0-9A-F]{2})+)`\s*\|")
+FRAME_ROW = re.compile(r"\|\s*(.+?)\s*\|\s*`(B5(?: [0-9A-F]{2})+)`\s*\|\s*(\d+)\s*\|\s*([0-9.]+)\s*(?:us|µs)\s*\|")
+
+
+def _norm(text: str) -> str:
+    return text.replace("\u00b5", "u").replace(" us", "us").strip()
 
 
 def sha256(path: str) -> str:
@@ -51,11 +55,13 @@ def sha256(path: str) -> str:
 
 
 def frames_from(text: str) -> dict[str, str]:
+    """Map label -> "bytes | len | time" so a stale timing column also fails."""
     found = {}
     for line in text.splitlines():
         match = FRAME_ROW.match(line)
         if match:
-            found[match.group(1)] = match.group(2)
+            found[match.group(1)] = "%s | %s | %s" % (
+                match.group(2), match.group(3), _norm(match.group(4)))
     return found
 
 

@@ -147,7 +147,18 @@ CORPUS = [
 ]
 
 BAUD = 500_000
-BYTE_US = 10_000_000 // BAUD  # 10 bits per byte
+
+# Wire bits per byte depends on the frame format, which is NOT 8N1 on this part
+# (see docs/ESC_BUS_PROTOCOL.md §2.1):
+#   mode 1 (SM0:SM1 = 01), USARTCR2 = 0x00 -> 1 start + 8 data + 1 stop = 10
+#   mode 3 (SM0:SM1 = 11), USARTCR2 = 0x06 -> 1 start + 8 data + 1 parity + 1 stop = 11
+BITS_8N1 = 10
+BITS_8O1 = 11
+BITS_PER_BYTE = BITS_8O1  # what firmware/Mcu/8051u/Src/uart.c currently configures
+
+
+def byte_us(bits_per_byte: int = BITS_PER_BYTE) -> float:
+    return bits_per_byte * 1_000_000.0 / BAUD
 
 
 def hex_bytes(data: bytes) -> str:
@@ -162,13 +173,15 @@ def emit_markdown() -> None:
     print("| `00 01 02 03 04 05 06 07` | `%04X` |" % crc16_ccitt_false(bytes(range(8))))
     print()
 
-    print("### Frame corpus (baud %d, %d us per byte)\n" % (BAUD, BYTE_US))
+    us = byte_us()
+    print("### Frame corpus (baud %d, %d wire bits/byte = %.1f us per byte)\n"
+          % (BAUD, BITS_PER_BYTE, us))
     print("| frame | bytes | len | wire time |")
     print("|---|---|---|---|")
     for label, msg_type, src, dst, seq, payload in CORPUS:
         frame = build_frame(msg_type, src, dst, seq, payload)
-        print("| %s | `%s` | %d | %d us |"
-              % (label, hex_bytes(frame), len(frame), len(frame) * BYTE_US))
+        print("| %s | `%s` | %d | %.0f us |"
+              % (label, hex_bytes(frame), len(frame), len(frame) * us))
     print()
 
     print("### Round-trip decode\n")
@@ -181,6 +194,16 @@ def emit_markdown() -> None:
         assert p == bytes(payload)
         print("| %s | `0x%02X` | %d | `0x%X` | `0x%02X` | %d |"
               % (label, t, s, d, q, len(p)))
+    print()
+
+    print("### Timing budget\n")
+    print("| format | bits/byte | us/byte | CTRL (16 B) | TEL (22 B) | total | of 1000 us |")
+    print("|---|---|---|---|---|---|---|")
+    for bits, label in ((BITS_8N1, "8N1 (mode 1)"), (BITS_8O1, "8-O-1 (mode 3)")):
+        u = byte_us(bits)
+        ctrl, tel = 16 * u, 22 * u
+        print("| %s | %d | %.1f | %.0f us | %.0f us | %.0f us | %.1f%% |"
+              % (label, bits, u, ctrl, tel, ctrl + tel, (ctrl + tel) / 10))
     print()
 
     print("### Throttle quantisation\n")
@@ -209,11 +232,18 @@ def emit_text() -> None:
     print("crc16_ccitt_false(00..07)                 = %04X"
           % crc16_ccitt_false(bytes(range(8))))
     print()
+    us = byte_us()
+    print("wire: %d bits/byte at %d baud = %.1f us/byte" % (BITS_PER_BYTE, BAUD, us))
+    for bits, label in ((BITS_8N1, "8N1"), (BITS_8O1, "8-O-1")):
+        u = byte_us(bits)
+        print("  %-6s CTRL %.0f us + TEL %.0f us = %.0f us (%.1f%% of 1 ms)"
+              % (label, 16 * u, 22 * u, 38 * u, 38 * u / 10))
+    print()
     for label, msg_type, src, dst, seq, payload in CORPUS:
         frame = build_frame(msg_type, src, dst, seq, payload)
         parse_frame(frame)
-        print("%-30s %2d B %4d us  %s"
-              % (label, len(frame), len(frame) * BYTE_US, hex_bytes(frame)))
+        print("%-30s %2d B %5.0f us  %s"
+              % (label, len(frame), len(frame) * us, hex_bytes(frame)))
     print()
     print("throttle quantisation (PWM -> byte -> PWM):")
     for pwm in (1000, 1100, 1250, 1500, 1750, 2000, 2100):
