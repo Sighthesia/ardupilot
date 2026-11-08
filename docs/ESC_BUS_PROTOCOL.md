@@ -683,14 +683,39 @@ update_telem_data(esc_index, data, mask);
 
 ### 9.1 编译开关
 
-新增 `ESC_BUS_ENABLED`（`targets.h`），默认 0。为 1 时：
+`ESC_BUS_ENABLED`（`firmware/Inc/targets.h`），**默认 0**。
 
-- `input_type = SERIAL_IN`（3）时，`newinput` 由 ESC Bus CTRL 帧驱动，
-  不走 PWM 捕获。
-- `signaltimeout` 由 ESC Bus 的 `last_rx_ms` 驱动，不再由 PWM 捕获驱动。
-- `kiss_telemetry.c` 的 TX DMA 路径**不启用**（DMA 地址超出 16 位限制，
-  见 `firmware/DirectApp/README.md` §4.1.1）。TEL 帧用**阻塞发送**，
-  在主环空闲槽位发出。
+#### 如何启用（两个条件都要满足）
+
+1. **编译期**：在 Keil 的 Define 里加 `ESC_BUS_ENABLED=1`（或改
+   `targets.h` 的默认值）。本项目两个 target 的 Define 都在
+   `firmware/DirectApp/AI8051U_DirectApp.uvproj` 里，**默认 target 的
+   Define 必须保持为空**（见 AGENTS.md 的安全闸门），所以只能改
+   `targets.h`，或在 BenchRun target 的 Define 末尾追加。
+
+2. **运行期**：EEPROM 的 `input_type` 必须是 `SERIAL_IN`（3）。
+   当前没有实现参数写入通道（§5 的 PARAM_REQ），所以只能用
+   `firmware/Src/bench_run.c` 的设置页或 STC-ISP 以外的工具写 EEPROM。
+   详见 `docs/FLASHING.md` §5（EEPROM 区必须为 0）。
+
+#### 为 1 时改变的行为
+
+- `newinput` 由 ESC Bus CTRL 帧驱动，不走 PWM 捕获。
+- `signaltimeout` 由 `escbusAppTick()` 维护的 `escbusIdleTicks` 驱动，
+  不再由 PWM 捕获驱动（超时值 `ESC_BUS_TIMEOUT_TICKS`，默认 100 ms）。
+- `kiss_telemetry.c` 的 TX DMA 路径仍然**不启用**（DMA 地址超出 16 位
+   ​限制，见 `firmware/DirectApp/README.md` §4.1.1）。TEL 走
+  `escbus_tx.c` 的分段发送（§9.2），不用 DMA。
+
+#### 实测体积（干净构建）
+
+| 配置 | code | edata |
+|---|---|---|
+| 关闭（默认）| 14402 | 1041 |
+| 打开（收发齐）| 18040 | 1156 |
+
+关闭时 `escbus.c` / `escbus_tx.c` 整体不编译进来，所以 code 与改动前
+完全相同。
 
 ### 9.2 发送预算与分段发送
 
@@ -829,6 +854,16 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 **要改的既有代码只有一处**：`SRV_Channels::push()` 加 3 行（与现有
 `am32kiss.update()` 并列）。
 
+飞控侧**一行代码都还没写**：`libraries/AP_ESCBase/` 不存在，
+`SerialProtocol_ESCBase = 52` 未定义，`SERIAL3_PROTOCOL` 仍是
+`AM32Kiss` / 115200。当前能编译的固件是原有的 AM32 KISS 单向广播。
+
+> **飞控侧的构建前提**：`./waf copter` 缺 `empy`/`pexpect` 会直接退出
+> （`Tools/AP_Periph/wscript` 在加载时硬性 import，即使只编 copter）。
+> 本机用仓库内 `.venv` 解决，入口是
+> `ardupilot/build-copter.sh`。详见该仓库 `AGENTS.md` 的
+> "pyocd build prerequisite" 一节。
+
 ### 11.2 电调侧（AI8051U）
 
 | 项 | 文件 | 状态 |
@@ -842,7 +877,7 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | `signaltimeout` 接管 | `escbus_app.c` 的 `escbusAppEnterTimeout()` | ✅ 已实现 |
 | `ESC_BUS_ENABLED` 开关 | `firmware/Inc/targets.h` | ✅ 已实现（默认 0）|
 | 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 130 checks |
-| 静态校验 | `verify_direct_app.py` 的 `E-01..E-07` | ✅ 35 checks |
+| 静态校验 | `verify_direct_app.py` 的 `E-01..E-07` | ✅ 33 checks |
 | 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | ⬜ 待实现 |
 | NODE_CMD / NODE_INFO | 地址分配、识别、清故障 | ⬜ 待实现 |
 

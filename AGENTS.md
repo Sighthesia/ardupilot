@@ -60,6 +60,42 @@ Document above each `AP_GROUPINFO` with `// @Param:`, `@DisplayName:`, `@Descrip
   `tools/escbus/gen_vectors.py` must stay byte-identical; run
   `python3 tools/escbus/check_sync.py` before committing either.
 
+## ESC bus: state of this side (2026-11)
+
+**The protocol exists as a document and as ESC-side firmware; the flight
+controller side is not written.** Nothing here talks to the ESC bus yet.
+
+| item | state |
+|---|---|
+| `docs/ESC_BUS_PROTOCOL.md` | present, mirrored in the ESC repo |
+| `tools/escbus/gen_vectors.py`, `check_sync.py` | present, shared byte-identically |
+| `libraries/AP_ESCBase/` | **does not exist** |
+| `SerialProtocol_ESCBase = 52` | **not defined**; highest is `AM32Kiss = 51` |
+| `SERIAL3_PROTOCOL` default | still `SerialProtocol_AM32Kiss`, 115200 |
+| `HAL_WITH_ESC_TELEM` | **not enabled** in hwdef |
+
+So the copter that builds today carries the old one-way AM32 KISS broadcast
+(11 bytes, 6 throttle slots, no telemetry, no parameters), not ESC Bus.
+
+When writing `AP_ESCBase`, the points that are easy to get wrong:
+
+- The link is 500000 baud, not the 115200 currently in hwdef. Both ends
+  divide that exactly; 460800 and 921600 do not.
+- The ESC side currently emits **8-O-1**, not 8N1 (`SCON = 0xD0` selects
+  mode 3 and `USARTCR2 = 0x06` enables odd parity). Either call
+  `configure_parity(1)` after `begin()`, or change the ESC to mode 1.
+  `Infineon::UARTDriver::configure_parity(1)` maps to
+  `CY_SCB_UART_PARITY_ODD` and works, but it must come after `begin()`
+  because it disables and re-enables the SCB.
+- Frames whose `src` equals our own address must be dropped. R30 (120 ohm)
+  bridges A and B with the SIT3088 unpopulated, so every node hears itself.
+- Telemetry refresh is 6 ms per node (one poll per 1 ms superframe), not
+  1 kHz. Throttle still reaches all six every 1 ms.
+
+`SRV_Channels::push()` is the only existing file that needs a line added
+(alongside the current `am32kiss.update()`); everything else is a new
+library.
+
 ## Infineon CYT4BB7 bring-up status (2026-11)
 
 Board: `UluluDriveDayun`, MCU `CYT4BB7CEBQ0AESGS` (Cortex-M7 + CM0+), flash
@@ -487,12 +523,31 @@ decodes the current task and its saved call stack from RAM only.
 
 ### pyocd build prerequisite
 
+### Build prerequisite: empy/pexpect, and where they live
+
 `Tools/AP_Periph/wscript` imports `em`/`pexpect` at *parse* time, so the whole
-build fails with "you need to install empy" even for `--target copter`. Run
-waf through an interpreter that has them
-(`/tmp/apvenv/bin/python modules/waf/waf-light copter`); `PYTHON=... ./waf`
-does not work because `waf` re-execs `modules/waf/waf-light` with its own
-interpreter.
+build fails with "you need to install empy" even for `--target copter`.
+`PYTHON=... ./waf` does not work because `waf` re-execs
+`modules/waf/waf-light` with its own interpreter.
+
+**Use `./build-copter.sh`.** It runs waf through a repo-local `.venv`
+(`.gitignore` already covers `.venv`) that holds `empy==3.3.4` and `pexpect`:
+
+```sh
+./build-copter.sh              # incremental, ~4 s
+./build-copter.sh --configure  # REQUIRED after editing hwdef.dat
+./build-copter.sh clean        # full rebuild
+```
+
+`--configure` is a separate flag because `generate_hwdef()` only runs during
+configure; an ordinary rebuild silently reuses the stale `hwdef.h`.
+
+Earlier notes here pointed at `/tmp/apvenv`, which does not survive a reboot
+and is not reproducible from the repo. Do not reintroduce a `/tmp` path.
+
+On an Arch host the system Python is PEP 668 protected, so
+`pip install --user` is refused and `--break-system-packages` would put
+empy 3.3.4 into the distro's site-packages. The repo-local venv avoids both.
 
 ### pyocd reset needs `-c "core 1"`: it is a core-selection bug, not a hardware fault
 
