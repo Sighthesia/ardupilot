@@ -715,3 +715,48 @@ over SWD. Keep its `FIELDS` list in step with the `Report` struct - a missing
 entry shifts every later field and the script reports nonsense instead of
 failing. `run_probe()` runs after `scheduler->init()`, so the tick and the
 peripheral clocks are already running when it measures.
+
+### CPU polling P18 is a dead end on this module
+
+`poll_capture()` reads `PRT18.IN` from the CPU, because with no count input
+and no frame valid there is nothing to trigger a hardware capture.
+
+Two things were learned, and the second one matters more:
+
+- **Keep the sampling loop empty.** The first version did the `DWT->CYCCNT`
+  window check, a bounds check and the running statistics inside the loop.
+  That cost about 305 CPU cycles per sample and measured 0.82 MHz - eight
+  times slower than the 6.67 MHz pixel clock, so it aliased. Moving all of
+  that out of the loop brought it to 6666 kHz.
+- **A sampling rate equal to the pixel clock is aliasing, not oversampling.**
+  6666 kHz against a 6670 kHz PCLK means each sample lands one pixel period
+  apart. Recovering pixels needs several samples per pixel period, which the
+  loop does not achieve, so the captured bytes are not consecutive pixels.
+  The report carries `poll_khz` so this can never be read as a valid capture.
+
+Measured result: 16384 samples, 4 distinct byte values, 122 transitions.
+D0..D7 are essentially static, so the port is not carrying live pixel data.
+
+### Where the camera bring-up actually stands
+
+Verified working: sensor power, SCCB at 7-bit 0x5C, the module's unlock and
+two-transaction register protocol, the full register configuration reading
+back exactly as written, and PIXCLK at 6.67 MHz on P6.5.
+
+Not working, and not fixable from the firmware side:
+
+| Symptom | Evidence |
+|---|---|
+| FRAME_VALID never pulses | scope shows a constant high across ~7 frame periods |
+| D0..D7 carry no pixel data | 16384 CPU samples, 4 distinct values, 122 transitions |
+| PIXCLK reaches no TCPWM counter | all 256 COUNT_SEL values leave counter 6 at zero |
+
+The sensor answers SCCB and emits PIXCLK, so it is running; what is missing is
+frame sync and pixel data. OE (pin 28) and STANDBY (pin 33) are not routed on
+this module, so neither explains it, and every datasheet-recommended register
+is already applied.
+
+The remaining suspects are all outside the firmware: the FPC contacts for the
+data and FV lines (PCLK and SCCB share the same cable and do work), or the
+module itself. Before spending more time on the driver, prove the module on a
+known-good board or swap the cable.
