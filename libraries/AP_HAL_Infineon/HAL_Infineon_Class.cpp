@@ -151,17 +151,18 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     infineon_boot_mark(INFINEON_BOOT_RCOUT_READY);
 
     /*
-      Camera bring-up probe. Runs here, before the scheduler exists, because
-      on this board setup() can park in the INS path and no SCHED_TASK ever
-      runs. The probe is bounded (a couple of milliseconds of cycle delay)
-      and records its result in RAM for read-back over SWD; it never blocks
-      and never claims a frame.
+      Camera bring-up probe. It used to run before the scheduler existed
+      because setup() could park in the INS path; the firmware boots now, so
+      it runs after scheduler->init() and therefore after the tick and the
+      peripheral clocks are established. It is bounded (a 20 ms sampling
+      window) and records its result in RAM for read-back over SWD; it never
+      blocks on anything and never claims a frame.
      */
-    Infineon::MT9V034Capture::run_probe();
-    infineon_boot_mark(INFINEON_BOOT_CAMERA_PROBED);
-
     scheduler->init();
     infineon_boot_mark(INFINEON_BOOT_SCHEDULER_READY);
+
+    Infineon::MT9V034Capture::run_probe();
+    infineon_boot_mark(INFINEON_BOOT_CAMERA_PROBED);
 
     scheduler_._main = 
     xTaskCreateStatic(hal_infineon_main_task,

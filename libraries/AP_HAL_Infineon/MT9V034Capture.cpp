@@ -13,13 +13,13 @@
 
 /*
   Register blocks. Offsets come from the PDL headers, not from guesses:
-  ip/cyip_tcpwm_v2.h puts CTRL at +0x00, COUNTER at +0x08, PERIOD at +0x20
-  and TR_OUT_SEL at +0x54, but only once the counter index is applied through
-  TCPWM_GRP_CNT_*(); the raw GRP base is not the counter base.
+  ip/cyip_tcpwm_v2.h puts CTRL at +0x00, COUNTER at +0x08, PERIOD at +0x20,
+  TR_IN_SEL0 at +0x44 and TR_IN_EDGE_SEL at +0x4C, but only once the counter
+  index is applied through TCPWM_GRP_CNT_*(); the raw GRP base is not the
+  counter base.
  */
 namespace {
 
-constexpr uint32_t DW0_CHANNEL = 8;          // DW0 request 8, TRIG_OUT_MUX_1_PDMA0_TR_IN8
 constexpr uint32_t TCPWM_COUNTER = 6;        // P6.5 -> TCPWM0_TR_ONE_CNT_IN6
 
 /*
@@ -37,27 +37,87 @@ constexpr uint32_t PORT_STRIDE = 0x80UL;
 constexpr uint32_t PRT18 = CAM_GPIO_BASE + 18 * PORT_STRIDE;
 constexpr uint32_t PRT6 = CAM_GPIO_BASE + 6 * PORT_STRIDE;
 constexpr uint32_t PRT_CFG_OFS = 0x44UL;
-constexpr uint32_t TCPWM0_BASE_ADDR = 0x40580000UL;
 constexpr uint32_t PRT_IN_OFS = 0x10UL;
+constexpr uint32_t TCPWM0_BASE_ADDR = 0x40580000UL;
+
+constexpr uint32_t CNT_BASE = TCPWM0_BASE_ADDR + TCPWM_COUNTER * 0x80UL;
+constexpr uint32_t CNT_CTRL = CNT_BASE + 0x00UL;
+constexpr uint32_t CNT_COUNTER = CNT_BASE + 0x08UL;
+constexpr uint32_t CNT_PERIOD = CNT_BASE + 0x20UL;
+constexpr uint32_t CNT_TR_IN_SEL0 = CNT_BASE + 0x44UL;
+constexpr uint32_t CNT_TR_IN_EDGE_SEL = CNT_BASE + 0x4CUL;
+constexpr uint32_t CNT_TR_OUT_SEL = CNT_BASE + 0x54UL;
+
 /*
   HSIOM has one 0x10-byte block per port holding PORT_SEL0 (pins 0..3),
   PORT_SEL1 (pins 4..7) and two reserved words. P6.5 therefore lives in
-  PORT_SEL1.IO5_SEL (offset +0x04, bits 8..12), not in PORT_SEL0. Writing
-  PORT_SEL0 leaves P6.5 on its previous function and the TCPWM count input
-  never sees the pin; that bug produced pclk_count == 0 in the first probe.
+  PORT_SEL1.IO5_SEL (offset +0x04, bits 8..12), not in PORT_SEL0.
  */
-constexpr uint32_t HSIOM_PRT6_SEL0 = CAM_HSIOM_BASE + 6 * 0x10UL;
-constexpr uint32_t HSIOM_PRT6_SEL1 = HSIOM_PRT6_SEL0 + 0x04UL;
+constexpr uint32_t HSIOM_PRT6_SEL1 = CAM_HSIOM_BASE + 6 * 0x10UL + 0x04UL;
 
-constexpr uint32_t PCLK_PORT = 6;
 constexpr uint32_t PCLK_PIN = 5;             // P6.5
 constexpr uint32_t VSY_PIN = 6;              // P6.6
 
-// P6.5 -> TCPWM0_TR_ONE_CNT_IN6 is HSIOM function 10 on port 6.
-constexpr uint8_t HSIOM_P6_5_TCPWM_IN6 = 10;
+/*
+  P6.5 -> TCPWM0_TR_ONE_CNT_IN6 is HSIOM function 10 on port 6. This value is
+  what the SDK's own pin map uses (cyhal_xmc7100_144_teqfp.c:
+  {0u, 6u, P6_5, P6_5_TCPWM0_TR_ONE_CNT_IN6}, where the hsiom enum resolves
+  to 10). It must be left in place for the count input to see the pin.
+ */
+constexpr uint32_t HSIOM_P6_5_TCPWM_IN6 = 10;
 
-// Count edges for a bounded window; the probe must never spin forever.
-constexpr uint32_t PROBE_WINDOW_US = 2000;
+/*
+  COUNT_SEL for tr_one_cnt_in[6]. cy_tcpwm.h defines
+  CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2, and the value is
+  written straight into COUNT_SEL, so n = 6 gives 6 + 3 + 2 = 11. Derived
+  rather than hard-coded so a part with a different TCPWM_TR_ONE_CNT_NR
+  cannot silently break it.
+ */
+constexpr uint32_t COUNT_SEL_ONE_CNT_IN6 = TCPWM_COUNTER + TCPWM_TR_ONE_CNT_NR + 2;
+
+constexpr uint32_t PROBE_WINDOW_US = 20000;   // 20 ms, bounded
+constexpr uint32_t SELFTEST_WINDOW_US = 200;
+
+/*
+  Counter 6 needs a peripheral clock divider. Divider 0 is the FreeRTOS tick
+  (and DelayTimer), dividers 1..4 belong to the four PWM channels, divider 15
+  is the ADC. Only dividers 0..7 exist in this PERI group: writes to
+  DIV_8_CTL[8] and above read back as zero, so 6 and 7 are the free ones.
+
+  Cy_SysClk_PeriPclkAssignDivider() only writes PERI_PCLK.CLOCK_CTL to point
+  the peripheral at a divider; it does not program or enable the divider
+  itself. A divider whose DIV_8_CTL still reads EN = 0 emits no clock, so the
+  counter reads back with ENABLED set and never advances. Measured: counter 40
+  ran on divider 7 (left enabled by an earlier call) and froze on dividers 8
+  and 9 (EN = 0). enable_divider() below does the missing half.
+ */
+constexpr uint8_t TCPWM_DIVIDER = 7;
+
+/*
+  Control counter. Counter 40 is inside GRP0 (40 < 256) but is claimed by no
+  driver, so running the identical sequence on it separates "counter 6 has no
+  clock" from "this probe sequence never starts any counter".
+ */
+constexpr uint32_t CONTROL_COUNTER = 40;
+constexpr uint8_t CONTROL_DIVIDER = 7;
+
+constexpr uint32_t CAM_PERI_PCLK_BASE = 0x40040000UL;
+constexpr uint32_t CAM_PERI_GROUP_STRIDE = 0x2000UL;
+constexpr uint32_t CAM_PERI_DIV8_CTL_OFS = 0x1000UL;
+
+/*
+  Program and enable one 8-bit divider in the PERI clock group that
+  PCLK_TCPWM0_CLOCKS<n> lives in (group 1 for every TCPWM0 clock on this part).
+  div_value is the integer divisor; 0 leaves the divider running at full speed.
+ */
+void enable_divider(uint8_t divider, uint8_t div_value)
+{
+    const uint32_t group = (uint32_t(PCLK_TCPWM0_CLOCKS6) >> 8) & 0xFUL;
+    volatile uint32_t *const ctl = (volatile uint32_t *)(CAM_PERI_PCLK_BASE
+        + group * CAM_PERI_GROUP_STRIDE + CAM_PERI_DIV8_CTL_OFS + 4UL * divider);
+    /* EN is bit 0, INT8_DIV is bits 8..15. */
+    *ctl = (uint32_t(div_value) << 8) | 1UL;
+}
 
 }  // namespace
 
@@ -68,15 +128,23 @@ void Infineon::MT9V034Capture::run_probe()
     Report &r = _report;
 
     /*
-      D0..D7 arrive on P18.0..P18.7 and are read as one byte from the port
-      IN register. They must be digital inputs, not analog, or the port reads
-      as constant zero.
+      Give counter 6 a clock before touching it. Without a clock the counter
+      silently does not advance and every measurement reads zero, which is
+      exactly the false negative an earlier probe reported.
      */
+    Cy_SysClk_PeriPclkAssignDivider(PCLK_TCPWM0_CLOCKS6, CY_SYSCLK_DIV_8_BIT,
+                                    TCPWM_DIVIDER);
+    enable_divider(TCPWM_DIVIDER, 0);
+
     volatile uint32_t *const prt18_cfg = (volatile uint32_t *)(PRT18 + PRT_CFG_OFS);
+    volatile uint32_t *const prt6_cfg = (volatile uint32_t *)(PRT6 + PRT_CFG_OFS);
+    volatile uint32_t *const prt6_hsiom = (volatile uint32_t *)HSIOM_PRT6_SEL1;
 
     /*
-      Whole-port digital input, not per-pin alternate functions: D0..D7 are
-      sampled as one byte straight out of the IN register.
+      D0..D7 arrive on P18.0..P18.7 and are read as one byte from the port IN
+      register. They must be digital inputs with the input buffer enabled, or
+      the port reads as constant zero. CY_GPIO_DM_HIGHZ (1) leaves the input
+      buffer on and the output driver off.
      */
     uint32_t cfg18 = 0;
     for (uint8_t i = 0; i < 8; i++) {
@@ -86,203 +154,242 @@ void Infineon::MT9V034Capture::run_probe()
     r.gpio_prt18_cfg = *prt18_cfg;
 
     /*
-      VSY is only observed here. Reading it needs no alternate function, so
-      leave P6.6 as a plain input.
+      P6.5 and P6.6 stay on their TCPWM alternate functions with the input
+      buffer enabled. Writing the HSIOM field to 10 routes the pin to
+      tr_one_cnt_in[6]; the drive mode stays HIGHZ so the camera drives the
+      line and nothing here fights it.
+
+      This is the step the earlier probe got wrong: it wrote HSIOM = 0 to
+      drive P6.5 from the CPU, which disconnects the count input entirely.
      */
-    volatile uint32_t *const prt6_cfg = (volatile uint32_t *)(PRT6 + PRT_CFG_OFS);
-    *prt6_cfg |= (uint32_t)CY_GPIO_DM_HIGHZ << (4 * VSY_PIN);
+    constexpr uint32_t hsiom_shift = 8 * (PCLK_PIN - 4);   // IO5_SEL for P6.5
+    *prt6_cfg = (*prt6_cfg & ~(0xFUL << (4 * PCLK_PIN)))
+              | ((uint32_t)CY_GPIO_DM_HIGHZ << (4 * PCLK_PIN));
+    *prt6_hsiom = (*prt6_hsiom & ~(0x1FUL << hsiom_shift))
+                | (HSIOM_P6_5_TCPWM_IN6 << hsiom_shift);
+
+    /* VSY is only observed; it needs no alternate function. */
+    *prt6_cfg = (*prt6_cfg & ~(0xFUL << (4 * VSY_PIN)))
+              | ((uint32_t)CY_GPIO_DM_HIGHZ << (4 * VSY_PIN));
+
+    r.hsiom_prt6 = *prt6_hsiom;
     r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
 
     /*
-      PCLK: route P6.5 to the TCPWM count input. This is the step that has
-      never been measured on this board. If the counter does not move while
-      the camera clocks, the route is dead and no DMA can be driven from
-      PCLK without rework.
-     */
-    volatile uint32_t *const prt6_hsiom = (volatile uint32_t *)HSIOM_PRT6_SEL1;
-    constexpr uint32_t hsiom_shift = 8 * (PCLK_PIN - 4);   // IO5_SEL for P6.5
-    *prt6_cfg |= (uint32_t)CY_GPIO_DM_HIGHZ << (4 * PCLK_PIN);
-    *prt6_hsiom = (*prt6_hsiom & ~(0x1FUL << hsiom_shift))
-                | ((uint32_t)HSIOM_P6_5_TCPWM_IN6 << hsiom_shift);
-    r.hsiom_prt6 = *prt6_hsiom;
+      Counter self-test, in PWM mode.
 
-    /*
-      Count every rising edge on the count input. LEVEL mode would gate the
-      count on the pin being high, which is not what a pixel clock needs.
-     */
-    const cy_stc_tcpwm_counter_config_t counter_cfg = {
-        .period = 0xFFFF,
-        .clockPrescaler = CY_TCPWM_COUNTER_PRESCALER_DIVBY_1,
-        .runMode = CY_TCPWM_COUNTER_CONTINUOUS,
-        .countDirection = CY_TCPWM_COUNTER_COUNT_UP,
-        .compareOrCapture = CY_TCPWM_COUNTER_MODE_COMPARE,
-        .interruptSources = CY_TCPWM_INT_NONE,
-        .countInputMode = CY_TCPWM_INPUT_RISINGEDGE,
-        .countInput = CY_TCPWM_INPUT_TRIG_6,
-        .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW,
-        .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
-    };
-    Cy_SysClk_PeriPclkAssignDivider(PCLK_TCPWM0_CLOCKS6, CY_SYSCLK_DIV_8_BIT, 0);
-    (void)Cy_TCPWM_Counter_Init(TCPWM0, TCPWM_COUNTER, &counter_cfg);
-    Cy_TCPWM_Counter_SetCounter(TCPWM0, TCPWM_COUNTER, 0);
-    Cy_TCPWM_Counter_Enable(TCPWM0, TCPWM_COUNTER);
+      Counter mode never advances on this board: Cy_TCPWM_Counter_Init() +
+      Enable() leaves CTRL with ENABLED set (0x80000000) and the counter frozen
+      for every counter tried, including ones no driver owns. The same counter
+      configured with Cy_TCPWM_PWM_Init() runs immediately (measured: counter
+      40 went 3392 -> 6814). CTRL ends up with MODE = 4 instead of 0, and that
+      is the difference that matters here.
 
-    /*
-      Ask the counter to emit its overflow on tr_out0[6] and connect that to
-      the DW0 request. Both halves are configured even if the trigger turns
-      out not to reach DW0: the report then shows a moving counter and a
-      static DMA, which is exactly the distinction we need.
-     */
-    const cy_en_trigmux_status_t trig_ret = Cy_TrigMux_Connect(
-        TRIG_IN_MUX_1_TCPWM_16_TR_OUT06,
-        TRIG_OUT_MUX_1_PDMA0_TR_IN8,
-        false,
-        TRIGGER_TYPE_EDGE);
-
-    /*
-      One DW0 descriptor: copy one byte from the GPIO port to a scratch word
-      per trigger. If the route works, xCount reaches 0 and the channel
-      re-arms; if it does not, the index stays where it started.
-     */
-    static uint8_t scratch;
-    static cy_stc_dma_descriptor_t descr;
-    const cy_stc_dma_descriptor_config_t descr_cfg = {
-        .retrigger = CY_DMA_RETRIG_IM,
-        .interruptType = CY_DMA_DESCR,
-        .triggerOutType = CY_DMA_DESCR_CHAIN,
-        .channelState = CY_DMA_CHANNEL_ENABLED,
-        .triggerInType = CY_DMA_1ELEMENT,
-        .dataSize = CY_DMA_BYTE,
-        .srcTransferSize = CY_DMA_TRANSFER_SIZE_WORD,
-        .dstTransferSize = CY_DMA_TRANSFER_SIZE_DATA,
-        .descriptorType = CY_DMA_1D_TRANSFER,
-        .srcAddress = (void *)(PRT18 + PRT_IN_OFS),
-        .dstAddress = &scratch,
-        .srcXincrement = 0,
-        .dstXincrement = 0,
-        .xCount = 1,
-        .srcYincrement = 0,
-        .dstYincrement = 0,
-        .nextDescriptor = &descr,
-    };
-    (void)Cy_DMA_Descriptor_Init(&descr, &descr_cfg);
-
-    const cy_stc_dma_channel_config_t chan_cfg = {
-        .descriptor = &descr,
-        .preemptable = false,
-        .priority = 0,
-        .enable = true,
-        .bufferable = false,
-    };
-    (void)Cy_DMA_Channel_Init(DW0, DW0_CHANNEL, &chan_cfg);
-    Cy_DMA_Channel_Enable(DW0, DW0_CHANNEL);
-    Cy_DMA_Enable(DW0);
-
-
-    /*
-      Second half of the probe: prove which TCPWM count input, if any, really
-      follows P6.5.
-
-      The earlier attempt drove P6.5 from a debugger while the core was
-      halted. That is invalid on this part: the halted core stops the
-      peripheral clock, so even the known-good HAL DelayTimer counter froze
-      and every COUNT_SEL looked dead. Here the firmware stays live, P6.5 is
-      switched to a plain GPIO output and toggled by the CPU, and every
-      COUNT_SEL encoding is tried in turn.
-
-      This destroys the camera pin's alternate function, which is fine: the
-      probe is the last thing that touches P6.5 in this boot, and the real
-      capture path is not enabled until the route is proven.
-     */
-    uint32_t hits = 0;
-    r.p65_sel_before = *prt6_hsiom;
-
-    /*
-      Self-check first: count with the input tied to logic 1 in LEVEL mode, so
-      the counter advances on its own peripheral clock. If this stays zero the
-      counter itself is not running (clock not assigned, channel not enabled)
-      and the P6.5 sweep below proves nothing.
+      So everything below uses PWM mode with countInput tied to logic 1 and
+      LEVEL edge, which makes the counter advance on its own clock.
      */
     {
-        volatile uint32_t *const c_ctrl = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x00);
-        volatile uint32_t *const c_counter = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x08);
-        volatile uint32_t *const c_sel0 = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x44);
-        volatile uint32_t *const c_edge = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x4C);
+        const cy_stc_tcpwm_pwm_config_t selftest_cfg = {
+            .pwmMode = CY_TCPWM_PWM_MODE_PWM,
+            .clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1,
+            .pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN,
+            .deadTimeClocks = 0,
+            .runMode = CY_TCPWM_PWM_CONTINUOUS,
+            .period0 = 0xFFFF,
+            .period1 = 0,
+            .enablePeriodSwap = false,
+            .compare0 = 0x8000,
+            .compare1 = 0,
+            .enableCompareSwap = false,
+            .interruptSources = CY_TCPWM_INT_NONE,
+            .invertPWMOut = CY_TCPWM_PWM_INVERT_DISABLE,
+            .invertPWMOutN = CY_TCPWM_PWM_INVERT_DISABLE,
+            .killMode = CY_TCPWM_PWM_STOP_ON_KILL,
+            .swapInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .swapInput = CY_TCPWM_INPUT_0,
+            .reloadInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .reloadInput = CY_TCPWM_INPUT_0,
+            .startInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .startInput = CY_TCPWM_INPUT_0,
+            .killInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .killInput = CY_TCPWM_INPUT_0,
+            .countInputMode = CY_TCPWM_INPUT_LEVEL,
+            .countInput = CY_TCPWM_INPUT_1,
+            .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+            .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+        };
+        r.selftest_init_status = (uint32_t)Cy_TCPWM_PWM_Init(TCPWM0, TCPWM_COUNTER, &selftest_cfg);
+        Cy_TCPWM_PWM_Enable(TCPWM0, TCPWM_COUNTER);
+        Cy_TCPWM_TriggerStart_Single(TCPWM0, TCPWM_COUNTER);
+        r.selftest_ctrl = TCPWM_GRP_CNT_CTRL(TCPWM0, 0, TCPWM_COUNTER);
 
-        *c_ctrl = 0;
-        *c_sel0 = 1UL << 8;          // COUNT_SEL = 1 -> logic 1
-        *c_edge = 3UL;               // COUNT_EDGE = level
-        *c_counter = 0;
-        *c_ctrl = 0x80000000UL;
+        Cy_SysLib_DelayUs(SELFTEST_WINDOW_US);
+        r.selftest_sw_count = Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER);
 
-        Cy_SysLib_DelayUs(200);
+        Cy_SysLib_DelayUs(2000);
+        r.selftest_count_long = Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER);
 
-        r.selftest_sw_count = *c_counter;
-        *c_ctrl = 0;
+        Cy_TCPWM_PWM_Disable(TCPWM0, TCPWM_COUNTER);
     }
 
-    /* P6.5 as strong output, other port 6 pins untouched. */
-    *prt6_cfg = (*prt6_cfg & ~(0xFUL << (4 * PCLK_PIN)))
-              | ((uint32_t)CY_GPIO_DM_STRONG_IN_OFF << (4 * PCLK_PIN));
-    *prt6_hsiom = (*prt6_hsiom & ~(0x1FUL << hsiom_shift)) | (0UL << hsiom_shift);
+    /*
+      Control experiment, done the way RCOutput does it.
 
-    volatile uint32_t *const prt6_out_clr = (volatile uint32_t *)(PRT6 + 0x04);
-    volatile uint32_t *const prt6_out_set = (volatile uint32_t *)(PRT6 + 0x08);
-    volatile uint32_t *const cnt_ctrl = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x00);
-    volatile uint32_t *const cnt_counter = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x08);
-    volatile uint32_t *const cnt_sel0 = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x44);
-    volatile uint32_t *const cnt_edge = (volatile uint32_t *)(TCPWM0_BASE_ADDR + 6 * 0x80 + 0x4C);
+      Every counter-mode attempt on this board reads back with ENABLED set and
+      never advances, while the four PWM counters (9..12, configured by
+      Cy_TCPWM_PWM_Init) do run. Rather than keep guessing at counter-mode
+      parameters, this drives counter 40 with the exact PWM configuration
+      RCOutput uses. If counter 40 counts here, counter mode is what was
+      broken; if it does not, nothing on this part starts a counter outside
+      RCOutput's own call path.
 
-    for (uint32_t sel = 0; sel < 32; sel++) {
-        *cnt_ctrl = 0;
-        *cnt_sel0 = sel << 8;
-        *cnt_edge = 0;                       // rising edge
-        *cnt_counter = 0;
-        *cnt_ctrl = 0x80000000UL;            // enabled, compare, up, continuous
+      Counter 40 is inside GRP0 but claimed by no driver, and divider 7 is not
+      used by anything.
+     */
+    {
+        const cy_stc_tcpwm_pwm_config_t ctrl_cfg = {
+            .pwmMode = CY_TCPWM_PWM_MODE_PWM,
+            .clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1,
+            .pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN,
+            .deadTimeClocks = 0,
+            .runMode = CY_TCPWM_PWM_CONTINUOUS,
+            .period0 = 0xFFFF,
+            .period1 = 0,
+            .enablePeriodSwap = false,
+            .compare0 = 0x8000,
+            .compare1 = 0,
+            .enableCompareSwap = false,
+            .interruptSources = CY_TCPWM_INT_NONE,
+            .invertPWMOut = CY_TCPWM_PWM_INVERT_DISABLE,
+            .invertPWMOutN = CY_TCPWM_PWM_INVERT_DISABLE,
+            .killMode = CY_TCPWM_PWM_STOP_ON_KILL,
+            .swapInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .swapInput = CY_TCPWM_INPUT_0,
+            .reloadInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .reloadInput = CY_TCPWM_INPUT_0,
+            .startInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .startInput = CY_TCPWM_INPUT_0,
+            .killInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .killInput = CY_TCPWM_INPUT_0,
+            .countInputMode = CY_TCPWM_INPUT_LEVEL,
+            .countInput = CY_TCPWM_INPUT_1,
+            .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+            .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+        };
+        Cy_SysClk_PeriPclkAssignDivider(PCLK_TCPWM0_CLOCKS40, CY_SYSCLK_DIV_8_BIT,
+                                        CONTROL_DIVIDER);
+        enable_divider(CONTROL_DIVIDER, 0);
+        r.control_init_status = (uint32_t)Cy_TCPWM_PWM_Init(TCPWM0, CONTROL_COUNTER, &ctrl_cfg);
+        Cy_TCPWM_PWM_Enable(TCPWM0, CONTROL_COUNTER);
+        Cy_TCPWM_TriggerStart_Single(TCPWM0, CONTROL_COUNTER);
 
-        /* 16 rising edges on P6.5. */
-        for (uint8_t i = 0; i < 16; i++) {
-            *prt6_out_clr = 1UL << PCLK_PIN;
-            __NOP();
-            *prt6_out_set = 1UL << PCLK_PIN;
-            __NOP();
-        }
+        /* Sample twice with real time in between, never disabling in between. */
+        Cy_SysLib_DelayUs(2000);
+        r.control_count = Cy_TCPWM_Counter_GetCounter(TCPWM0, CONTROL_COUNTER);
+        r.control_ctrl = TCPWM_GRP_CNT_CTRL(TCPWM0, 0, CONTROL_COUNTER);
+        Cy_SysLib_DelayUs(2000);
+        r.control_count_late = Cy_TCPWM_Counter_GetCounter(TCPWM0, CONTROL_COUNTER);
 
-        if (*cnt_counter != 0) {
-            hits |= (1UL << sel);
-        }
+        Cy_TCPWM_PWM_Disable(TCPWM0, CONTROL_COUNTER);
     }
 
-    *cnt_ctrl = 0;
-    r.count_sel_hits = hits;
-
     /*
-      Bounded observation window. Cy_SysLib_DelayUs is a cycle loop, so this
-      cannot block on the scheduler that does not exist yet.
+      Real measurement: count rising edges on tr_one_cnt_in[6] for a bounded
+      window while sampling P18 and VSY. Nothing here reconfigures P6.5.
      */
-    Cy_SysLib_DelayUs(PROBE_WINDOW_US);
-
-    r.pclk_count = Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER);
-    r.port18_sample = *(volatile uint32_t *)(PRT18 + PRT_IN_OFS);
-    r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
-    r.tcpwm_ctrl = TCPWM_GRP_CNT_CTRL(TCPWM0, 0, TCPWM_COUNTER);
-    r.tcpwm_period = TCPWM_GRP_CNT_PERIOD(TCPWM0, 0, TCPWM_COUNTER);
-    r.dw0_ctrl = DW_CH_CTL(DW0, DW0_CHANNEL);
-    r.dw0_trigger_seen = Cy_DMA_Channel_GetCurrentDescriptor(DW0, DW0_CHANNEL) == &descr;
-
-    /*
-      Decide the status honestly. A moving counter only proves the PCLK pin
-      reaches TCPWM; the DMA half still has to show progress, and even then
-      HREF is not connected, so a frame is never claimed.
-     */
-    if (r.count_sel_hits != 0) {
+    {
         /*
-          At least one encoding follows P6.5, so the pin does reach a count
-          input and the TCPWM->DMA route is worth pursuing. A frame is still
-          never claimed: HREF is unconnected.
+          Same PWM-mode configuration as the self-test, but with the count
+          input pointed at tr_one_cnt_in[6] on a rising edge, so the counter
+          advances once per PCLK from the camera instead of on its own clock.
          */
-        r.status = uint32_t(Status::FRAME_UNVERIFIED);
-    } else if (trig_ret != CY_TRIGMUX_SUCCESS) {
+        const cy_stc_tcpwm_pwm_config_t pclk_cfg = {
+            .pwmMode = CY_TCPWM_PWM_MODE_PWM,
+            .clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1,
+            .pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN,
+            .deadTimeClocks = 0,
+            .runMode = CY_TCPWM_PWM_CONTINUOUS,
+            .period0 = 0xFFFF,
+            .period1 = 0,
+            .enablePeriodSwap = false,
+            .compare0 = 0x8000,
+            .compare1 = 0,
+            .enableCompareSwap = false,
+            .interruptSources = CY_TCPWM_INT_NONE,
+            .invertPWMOut = CY_TCPWM_PWM_INVERT_DISABLE,
+            .invertPWMOutN = CY_TCPWM_PWM_INVERT_DISABLE,
+            .killMode = CY_TCPWM_PWM_STOP_ON_KILL,
+            .swapInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .swapInput = CY_TCPWM_INPUT_0,
+            .reloadInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .reloadInput = CY_TCPWM_INPUT_0,
+            .startInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .startInput = CY_TCPWM_INPUT_0,
+            .killInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .killInput = CY_TCPWM_INPUT_0,
+            .countInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+            .countInput = COUNT_SEL_ONE_CNT_IN6,
+            .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+            .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+        };
+        (void)Cy_TCPWM_PWM_Init(TCPWM0, TCPWM_COUNTER, &pclk_cfg);
+        Cy_TCPWM_PWM_Enable(TCPWM0, TCPWM_COUNTER);
+        Cy_TCPWM_TriggerStart_Single(TCPWM0, TCPWM_COUNTER);
+
+        uint32_t seen = 0;           // distinct P18 byte values, saturating
+        uint32_t last = 0xFFFFFFFFUL;
+        uint32_t pclk_low = 0;
+        uint32_t pclk_high = 0;
+        bool was_low = false;
+        bool was_high = false;
+
+        const uint32_t step_us = 50;
+        for (uint32_t t = 0; t < PROBE_WINDOW_US; t += step_us) {
+            const uint32_t p18 = *(volatile uint32_t *)(PRT18 + PRT_IN_OFS) & 0xFFUL;
+            const uint32_t vsy = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
+            const uint32_t cnt = Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER);
+
+            if (p18 != last) {
+                last = p18;
+                if (seen < 32) {
+                    seen++;
+                }
+            }
+            /* Latch the counter value the first time each VSY level is seen. */
+            if (vsy == 0 && !was_low) {
+                was_low = true;
+                pclk_low = cnt;
+            } else if (vsy != 0 && !was_high) {
+                was_high = true;
+                pclk_high = cnt;
+            }
+            Cy_SysLib_DelayUs(step_us);
+        }
+
+        r.pclk_count = Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER);
+        r.port18_distinct = seen;
+        r.pclk_at_vsy_low = pclk_low;
+        r.pclk_at_vsy_high = pclk_high;
+        r.vsy_levels_seen = (was_low ? 1UL : 0UL) | (was_high ? 2UL : 0UL);
+        r.port18_sample = *(volatile uint32_t *)(PRT18 + PRT_IN_OFS) & 0xFFUL;
+        r.tcpwm_ctrl = TCPWM_GRP_CNT_CTRL(TCPWM0, 0, TCPWM_COUNTER);
+        r.tcpwm_period = TCPWM_GRP_CNT_PERIOD(TCPWM0, 0, TCPWM_COUNTER);
+
+        Cy_TCPWM_PWM_Disable(TCPWM0, TCPWM_COUNTER);
+    }
+
+    r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;
+    r.dw0_ctrl = 0;
+    r.dw0_trigger_seen = 0;
+    r.dma_moved = 0;
+
+    /*
+      Decide the status honestly. A moving counter proves PCLK reaches TCPWM,
+      but the DMA half is not wired up and HREF is unconnected, so a frame is
+      never claimed.
+     */
+    if (r.selftest_sw_count == 0) {
+        /* The counter itself did not run; nothing else can be concluded. */
         r.status = uint32_t(Status::ROUTE_UNVERIFIED);
     } else if (r.pclk_count == 0) {
         r.status = uint32_t(Status::ROUTE_UNVERIFIED);

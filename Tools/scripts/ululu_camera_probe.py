@@ -3,8 +3,9 @@
 Read back the MT9V034Capture probe report over SWD.
 
 The report is filled by Infineon::MT9V034Capture::run_probe(), which the HAL
-calls before the scheduler starts, so it is available even when setup() parks.
-Field offsets follow the Report struct in MT9V034Capture.h.
+calls right after scheduler->init(), so the tick and the peripheral clocks are
+already running when it measures. Field order follows the Report struct in
+MT9V034Capture.h; keep the two in sync.
 """
 
 from __future__ import annotations
@@ -21,7 +22,10 @@ FIELDS = [
     'magic', 'status', 'pclk_count', 'dw0_trigger_seen', 'dma_moved',
     'port18_sample', 'vsy_level', 'tcpwm_ctrl', 'tcpwm_period',
     'dw0_ctrl', 'hsiom_prt6', 'gpio_prt18_cfg',
-    'count_sel_hits', 'p65_sel_before', 'selftest_sw_count',
+    'selftest_sw_count', 'selftest_init_status', 'selftest_ctrl',
+    'selftest_count_long', 'control_count', 'control_ctrl',
+    'control_init_status', 'control_count_late', 'vsy_levels_seen',
+    'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
 STATUS = {
@@ -31,6 +35,8 @@ STATUS = {
     3: 'FRAME_UNVERIFIED',
     4: 'READY',
 }
+
+MAGIC = 0x4D543956
 
 
 def nm():
@@ -48,7 +54,7 @@ def read_words(addrs):
     for a in addrs:
         cmds += ['-c', 'read32 0x%08x' % a]
     argv = ['pyocd', 'commander', '--connect', 'attach',
-            '-u', PROBE, '-t', TARGET, '-f', '200k'] + cmds
+            '-u', PROBE, '-t', TARGET, '-f', '8m'] + cmds
     out = subprocess.run(argv, capture_output=True, text=True, timeout=280).stdout
     return [int(x, 16) for x in
             re.findall(r'^[0-9a-f]{8}:\s+([0-9a-fA-F]{8})', out, re.M)]
@@ -67,27 +73,64 @@ def main() -> int:
             extra = '  (%s)' % STATUS.get(value, '?')
         print('  %-18s 0x%08x %10u%s' % (name, value, value, extra))
 
-    magic = words[0]
-    if magic != 0x4D543956:
+    if words[0] != MAGIC:
         print('\nreport magic mismatch: run_probe() did not complete')
         return 1
 
+    selftest = words[12]
+    init_status = words[13]
+    selftest_ctrl = words[14]
+    selftest_long = words[15]
+    control_count = words[16]
+    control_ctrl = words[17]
+    control_init = words[18]
+    control_late = words[19]
+    vsy_levels = words[20]
     pclk = words[2]
-    hits = words[12]
-    selftest = words[14]
-    print('counter self-check (input tied to logic 1): %u' % selftest)
-    if selftest == 0:
-        print('WARNING: the counter did not advance even with a constant-1 input;')
-        print('         the P6.5 sweep below is a broken measurement, not evidence.')
-    print('\nPCLK edges counted in the probe window: %u' % pclk)
-    print('COUNT_SEL encodings that followed a CPU-driven P6.5: 0x%08x' % hits)
-    if hits:
-        sel = [n for n in range(32) if hits & (1 << n)]
-        print('  working COUNT_SEL values: %s' % sel)
-        print('=> P6.5 does reach a TCPWM0 count input; the TCPWM->DMA route is viable.')
+    distinct = words[21]
+
+    print()
+    print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
+          % (init_status, selftest_ctrl, selftest, selftest_long))
+    print('control counter 40 (PWM mode): init=%u ctrl=0x%08x count=%u -> %u'
+          % (control_init, control_ctrl, control_count, control_late))
+    control_moved = control_late != control_count
+    if control_moved:
+        print('  PWM mode starts a counter that counter mode could not ->')
+        print('  counter mode on this part is the problem, not P6.5.')
+    elif control_count == 0 and selftest_long == 0:
+        print('  BOTH frozen even in PWM mode -> nothing outside RCOutput')
+        print('  starts a TCPWM counter here. Do not conclude anything about P6.5.')
+    elif selftest_long:
+        print('  Counter 6 counts.')
+    if selftest_long == 0:
+        print('COUNTER DEAD: no advance even with COUNT_SEL=1 (logic 1) after 5 ms.')
+        if selftest_ctrl == 0:
+            print('  CTRL reads 0, so Cy_TCPWM_Counter_Enable() did not stick.')
+        else:
+            print('  CTRL is set but the counter never moves: no clock reaches it.')
+        return 1
+    print('counter self-check OK: %u counts in a 200 us window' % selftest)
+
+    print('VSY levels seen (bit0=low, bit1=high): %u' % vsy_levels)
+    if vsy_levels == 2:
+        print('  VSY toggles, so the sensor is producing frames.')
     else:
-        print('=> No COUNT_SEL followed P6.5 with the firmware live.')
-        print('   P6.5 cannot clock TCPWM0 on this part.')
+        print('  VSY never toggled: the sensor is not streaming. It has not')
+        print('  been configured over SCCB (P17.1/P17.2) yet, so no PCLK is')
+        print('  expected and a zero count says nothing about P6.5.')
+    print('PCLK edges counted over the 20 ms window: %u' % pclk)
+    print('distinct byte values seen on P18: %u' % distinct)
+    if pclk:
+        print('=> P6.5 reaches TCPWM0 counter 6. The count-input route works.')
+        if distinct > 1:
+            print('   P18 is also toggling, so real pixel data is arriving.')
+        else:
+            print('   But P18 never changed, so the sensor is probably not streaming.')
+    else:
+        print('=> No PCLK edges. Either the camera is not streaming, or P6.5')
+        print('   does not reach tr_one_cnt_in[6].')
+        print('   Verify VSY toggles and that the camera is powered and configured.')
     return 0
 
 

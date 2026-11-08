@@ -3,35 +3,35 @@
 #include "AP_HAL_Infineon.h"
 
 /*
-  Bring-up scaffold for the Longqiu Shenyang MT9V034 camera on the CYT4BB7
-  board.
+  Bring-up scaffold for the MT9V034 camera on the CYT4BB7 board.
 
-  Why this runs from the HAL boot path instead of a scheduler task: on this
-  board the firmware currently parks in AP_Vehicle::setup() (the INS path
-  blocks in DelayTimer), so no SCHED_TASK ever runs. To make the camera work
-  observable at all, run_probe() is called from HAL_Infineon::run() before
-  xTaskCreate(), records its result into a RAM report and returns. Nothing
-  here depends on the scheduler.
-
-  Board facts this scaffold is built on, all verified from
-  docs/ref/Netlist_2026-10-11.txt and the V1.2.1 schematic page 5:
+  Board facts, verified from docs/ref/Netlist_2026-10-11.txt and the V1.2.1
+  schematic page 5:
 
     D0..D7  P18.0..P18.7   (GPIO port read, whole byte at once)
-    PCLK    P6.5           no PERI_TR_IO_INPUT on this part
-    VSY     P6.6           has PERI_TR_IO_INPUT8
+    PCLK    P6.5           HSIOM function 10 = TCPWM0_TR_ONE_CNT_IN6
+    VSY     P6.6           HSIOM function 10 = TCPWM0_TR_ONE_CNT_IN7
     HREF    not connected
     P17.1/P17.2            camera UART RX/TX, must stay UART (no rework)
 
-  Because P6.5 cannot drive peri.tr_io_input, the only no-rework route to a
-  DMA request is through a TCPWM counter:
+  The count-input encoding, established from the PDL sources rather than by
+  guessing:
 
-    P6.5 (TCPWM0_TR_ONE_CNT_IN6) -> TCPWM0 counter 6 -> tr_out0[6]
-         -> DW0 request 8 (TRIG_OUT_MUX_1_PDMA0_TR_IN8)
+  - cyhal_xmc7100_144_teqfp.c maps a pin to a counter with
+    cyhal_resource_pin_mapping_t {block_num, channel_num, pin, hsiom}.
+    P6.5 is {0, 6, P6_5, P6_5_TCPWM0_TR_ONE_CNT_IN6}: TCPWM0, counter 6.
+  - cy_tcpwm.h defines CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2,
+    with TCPWM_TR_ONE_CNT_NR = 3 on this part. The value written to
+    COUNT_SEL is therefore 2 + n, i.e. 8 for tr_one_cnt_in[6].
+  - tr_one_cnt_in[] is a mux destination only (72 entries in
+    xmc7100_config.h, all "to tcpwm[0].tr_one_cnt_in[n]", none as a source),
+    so the pin reaches the counter without any Cy_TrigMux_Connect call.
 
-  Whether that chain actually works has never been measured on this board.
-  The probe therefore only sets up the pieces and reports counters; it does
-  not claim a frame is captured, and it never reports READY while HREF is
-  unconnected.
+  The earlier attempt failed for a measurement reason, not a hardware one:
+  it reprogrammed P6.5's HSIOM to plain GPIO in order to drive the pin from
+  the CPU, which disconnects tr_one_cnt_in[6] and makes the counter
+  genuinely unable to see anything. This version never touches P6.5's
+  alternate function.
 
   Enable with HAL_MT9V034_CAPTURE_ENABLED=1 in the board hwdef.
  */
@@ -57,34 +57,63 @@ public:
     struct Report {
         uint32_t magic;             // report_magic once run_probe() has written
         uint32_t status;            // Status
-        uint32_t pclk_count;        // TCPWM0 counter 6 value after the test window
-        uint32_t dw0_trigger_seen;  // DW0 channel 8 x-index progress
+        uint32_t pclk_count;        // TCPWM0 counter 6 value after the window
+        uint32_t dw0_trigger_seen;  // 1 if the DW0 channel descriptor ran
         uint32_t dma_moved;         // bytes the DW0 channel reported
         uint32_t port18_sample;     // raw GPIO_PRT18 IN during the window
         uint32_t vsy_level;         // GPIO_PRT6 IN bit 6 (VSY)
         uint32_t tcpwm_ctrl;        // TCPWM0 counter 6 CTRL
         uint32_t tcpwm_period;      // TCPWM0 counter 6 PERIOD
-        uint32_t dw0_ctrl;          // DW0 channel 8 CTRL
-        uint32_t hsiom_prt6;        // HSIOM PRT6 PORT_SEL0
+        uint32_t dw0_ctrl;          // DW0 channel CTRL
+        uint32_t hsiom_prt6;        // HSIOM PRT6 PORT_SEL1 (holds P6.5)
         uint32_t gpio_prt18_cfg;    // GPIO PRT18 CFG (D0..D7 drive mode)
 
         /*
-          Result of driving P6.5 from the CPU and sweeping every TCPWM
-          COUNT_SEL encoding. count_sel_hits is a bitmask: bit n set means
-          COUNT_SEL=n counted the edges we generated ourselves. This runs
-          with the firmware live (no debugger halt), because halting stops
-          the peripheral clock and made an earlier sweep report all zeros.
-         */
-        uint32_t count_sel_hits;
-        uint32_t p65_sel_before;    // HSIOM PRT6 SEL1 value for P6.5
-
-        /*
-          Self-check for the sweep above. count_sel_hits is only meaningful
-          if the counter provably counts at all, so the probe also counts a
-          software-triggered run: selftest_sw_count must be non-zero or the
-          whole sweep result is discarded as a broken measurement.
+          Counter self-test. The counter is briefly driven by its own
+          peripheral clock (COUNT_SEL = 1 -> logic 1, LEVEL mode) so it
+          counts without any pin. If this is zero the counter itself is not
+          running and pclk_count proves nothing.
          */
         uint32_t selftest_sw_count;
+
+        /*
+          Diagnostics for the self-test: the Init return code, the CTRL value
+          read back right after enabling, and the value after a longer wait.
+          A zero counter with a valid CTRL means the counter is enabled but
+          has no clock; a zero CTRL means the write did not stick.
+         */
+        uint32_t selftest_init_status;
+        uint32_t selftest_ctrl;
+        uint32_t selftest_count_long;
+
+        /*
+          Control experiment: the same PDL sequence run on counter 20, which
+          no driver uses. If control_count moves while selftest_count_long
+          stays zero, the fault is specific to counter 6 rather than to the
+          probe code.
+         */
+        uint32_t control_count;
+        uint32_t control_ctrl;
+        uint32_t control_init_status;
+        uint32_t control_count_late;
+
+        /*
+          Raw P6.6 (VSY) level sampled repeatedly over the window, as a
+          bitmask of the distinct levels seen: bit0 = a low was seen, bit1 = a
+          high was seen. A constant value means the sensor never started a
+          frame, which is what a camera that has not been configured over SCCB
+          looks like.
+         */
+        uint32_t vsy_levels_seen;
+
+        /*
+          Number of distinct values seen on P18 while VSY was low, and the
+          PCLK-derived counter sampled on each VSY edge. These are the only
+          fields that can show real camera activity.
+         */
+        uint32_t port18_distinct;
+        uint32_t pclk_at_vsy_low;
+        uint32_t pclk_at_vsy_high;
     };
 
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
@@ -97,10 +126,9 @@ public:
     static constexpr uint32_t frame_buffer_size = uint32_t(frame_width) * frame_height;
 
     /*
-      Called once from HAL_Infineon::run(), before the scheduler exists.
-      Never blocks: it configures the pins/trigger/DMA, counts PCLK edges for
-      a bounded window, fills the report and returns. Safe to call when the
-      feature is disabled (it does nothing).
+      Called from a scheduler task once the vehicle is up. Never blocks: it
+      configures the count input, samples for a bounded window, fills the
+      report and returns. Safe to call when the feature is disabled.
      */
     static void run_probe();
 
