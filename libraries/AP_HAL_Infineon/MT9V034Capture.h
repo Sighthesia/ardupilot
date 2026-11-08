@@ -134,6 +134,16 @@ public:
         uint32_t count_sel_first_hit;
 
         /*
+          SCCB address scan. sccb_scan_count is how many 7-bit addresses
+          acknowledged, sccb_scan_addrs lists the first eight of them, and
+          sccb_scan_stuck_low is set when SDA was already low before a probe,
+          which invalidates the rest of the scan.
+         */
+        uint32_t sccb_scan_count;
+        uint32_t sccb_scan_addrs[8];
+        uint32_t sccb_scan_stuck_low;
+
+        /*
           Number of distinct values seen on P18 while VSY was low, and the
           PCLK-derived counter sampled on each VSY edge. These are the only
           fields that can show real camera activity.

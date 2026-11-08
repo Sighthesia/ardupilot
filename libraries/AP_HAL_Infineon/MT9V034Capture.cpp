@@ -70,7 +70,16 @@ constexpr uint32_t VSY_PIN = 6;              // P6.6
 constexpr uint32_t SCCB_PRT = CAM_GPIO_BASE + 17 * PORT_STRIDE;
 constexpr uint32_t SCCB_SCL_PIN = 1;         // P17.1
 constexpr uint32_t SCCB_SDA_PIN = 2;         // P17.2
-constexpr uint8_t SCCB_ADDR = 0x5C;
+/*
+  SCCB addresses are 8-bit: the 7-bit device address shifted left by one, with
+  bit0 as the read/write flag. The reference driver passes 0x2E (7-bit) to its
+  soft-I2C layer, which shifts it; the address scan here shifts too, so the
+  constant must stay 7-bit. The scan answered at 7-bit 0x5C (wire byte 0xB8),
+  which is the shifted form of the reference driver's 0x2E - the reference
+  passes 0x2E to a layer that shifts it, and this probe shifts at the call
+  site, so 0x5C is the value that belongs in the constant here.
+ */
+constexpr uint8_t SCCB_ADDR_7BIT = 0x5C;
 
 /* MT9V034 register addresses used by the bring-up. */
 constexpr uint8_t REG_CHIP_VERSION = 0x00;
@@ -306,24 +315,60 @@ uint8_t sccb_read_byte()
 bool sccb_write_reg(uint8_t reg, uint8_t value)
 {
     sccb_start();
-    const bool acked = sccb_write_byte(SCCB_ADDR);
+    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
     sccb_write_byte(reg);
     sccb_write_byte(value);
     sccb_stop();
     return acked;
 }
 
+/*
+  Put the bus into a known idle state and wait for both lines to actually
+  read high. Returns false if SDA stays low, which means a device is holding
+  the bus and any transfer that follows would produce false results.
+ */
+bool sccb_bus_ready()
+{
+    sccb_sda_release();
+    sccb_scl_release();
+    for (uint8_t i = 0; i < 10; i++) {
+        Cy_SysLib_DelayUs(20);
+        const uint32_t in = *(volatile uint32_t *)(SCCB_PRT + PRT_IN_OFS);
+        if (((in >> SCCB_SCL_PIN) & 1U) && ((in >> SCCB_SDA_PIN) & 1U)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool sccb_read_reg(uint8_t reg, uint8_t &value)
 {
+    /*
+      The address scan acks at 0x5C while this path did not, and the only
+      difference was that the scan released the bus and waited for it to read
+      high before each probe. Do the same here instead of starting straight
+      from whatever state the previous transfer left.
+     */
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
     sccb_start();
-    const bool acked = sccb_write_byte(SCCB_ADDR);
+    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
     sccb_write_byte(reg);
     sccb_stop();
 
+    if (!sccb_bus_ready()) {
+        return false;
+    }
+
     sccb_start();
-    sccb_write_byte(SCCB_ADDR | 1U);
+    sccb_write_byte((uint8_t)((SCCB_ADDR_7BIT << 1) | 1U));
     value = sccb_read_byte();
     sccb_stop();
+
+    /* Leave the bus idle for whatever runs next. */
+    (void)sccb_bus_ready();
     return acked;
 }
 
@@ -427,6 +472,36 @@ void Infineon::MT9V034Capture::run_probe()
         /* Release both lines so the sensor owns the bus afterwards. */
         sccb_sda_release();
         sccb_scl_release();
+
+        /*
+          Address scan. The sensor does not answer at 0x5C, so find out
+          whether anything on the bus answers at all. Each candidate gets a
+          bare address byte and the ninth-clock SDA level is sampled; nothing
+          is written, so no device is modified.
+
+          The two lines are also re-checked between probes, because a device
+          that holds SDA low would otherwise make every later probe look
+          acknowledged.
+         */
+        for (uint8_t addr = 0; addr < 128; addr++) {
+            sccb_sda_release();
+            sccb_scl_release();
+            Cy_SysLib_DelayUs(20);
+            const uint32_t pre = *(volatile uint32_t *)(SCCB_PRT + PRT_IN_OFS);
+            if (((pre >> SCCB_SDA_PIN) & 1U) == 0U) {
+                /* Bus is stuck low; stop before it produces false hits. */
+                r.sccb_scan_stuck_low = 1;
+                break;
+            }
+            sccb_start();
+            const bool ack = sccb_write_byte((uint8_t)(addr << 1));
+            sccb_stop();
+            if (ack) {
+                if (r.sccb_scan_count < 8) {
+                    r.sccb_scan_addrs[r.sccb_scan_count++] = addr;
+                }
+            }
+        }
     }
 
     /*

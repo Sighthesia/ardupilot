@@ -29,6 +29,10 @@ FIELDS = [
     'sccb_version_reread', 'sccb_col_start', 'sccb_row_size',
     'sccb_idle_scl', 'sccb_idle_sda',
     'count_sel_hits', 'count_sel_hit_mask', 'count_sel_first_hit',
+    'sccb_scan_count', 'sccb_scan_addrs0', 'sccb_scan_addrs1',
+    'sccb_scan_addrs2', 'sccb_scan_addrs3', 'sccb_scan_addrs4',
+    'sccb_scan_addrs5', 'sccb_scan_addrs6', 'sccb_scan_addrs7',
+    'sccb_scan_stuck_low',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
@@ -101,8 +105,11 @@ def main() -> int:
     sweep_hits = words[29]
     sweep_mask = words[30]
     sweep_first = words[31]
+    scan_count = words[32]
+    scan_addrs = words[33:41]
+    scan_stuck = words[41]
     pclk = words[2]
-    distinct = words[32]
+    distinct = words[42]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -153,6 +160,12 @@ def main() -> int:
         print('  VSY sat LOW the whole window: no frame boundary was seen.')
     else:
         print('  VSY was never sampled.')
+    print('SCCB address scan: %u device(s) acknowledged, stuck_low=%u'
+          % (scan_count, scan_stuck))
+    if scan_count:
+        print('  addrs: %s' % ', '.join('0x%02x' % a for a in scan_addrs[:scan_count]))
+    else:
+        print('  Nothing on the bus answers any 7-bit address.')
     print('COUNT_SEL sweep: hits=%u mask=0x%08x first=%s'
           % (sweep_hits, sweep_mask,
              'none' if sweep_first == 0xFFFFFFFF else str(sweep_first)))
