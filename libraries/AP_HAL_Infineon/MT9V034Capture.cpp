@@ -128,7 +128,12 @@ constexpr uint8_t REG_AEC_AGC_ENABLE = 0xAF;
  */
 constexpr uint16_t HORIZ_BLANK_MIN = 91;      /* column bin 4 */
 constexpr uint16_t MIN_ROW_TIME = 704;        /* R0x04 + R0x05 in binning mode */
-constexpr uint16_t VERT_BLANK_ROWS = 32;
+/*
+  Datasheet p.17 recommends programming R0x06 with 4. A large value lengthens
+  the frame period by that many row times, so the probe window can end up
+  containing no frame boundary at all.
+ */
+constexpr uint16_t VERT_BLANK_ROWS = 4;
 
 /*
   R0x0D value that yields the lowest PIXCLK. Datasheet p.27-28:
@@ -175,7 +180,13 @@ constexpr uint32_t HSIOM_P6_5_TCPWM_IN6 = 10;
  */
 constexpr uint32_t COUNT_SEL_SWEEP_MAX = 256;
 
-constexpr uint32_t PROBE_WINDOW_US = 20000;   // 20 ms, bounded
+/*
+  Sampling window. At the slowest pixel clock (6.67 MHz) with a 704-pixel row
+  time and a 124-row frame, one frame lasts about 13 ms, so a 20 ms window
+  covered barely one frame and could easily contain no frame boundary at all.
+  100 ms gives about seven frames, which is enough to see VSY toggle.
+ */
+constexpr uint32_t PROBE_WINDOW_US = 100000;
 constexpr uint32_t SELFTEST_WINDOW_US = 200;
 
 /*
@@ -733,6 +744,19 @@ void Infineon::MT9V034Capture::run_probe()
             if (horiz_blank < HORIZ_BLANK_MIN) {
                 horiz_blank = HORIZ_BLANK_MIN;
             }
+            /*
+              Recommended register settings from datasheet Table 8 (p.14).
+              These are marked "recommended by design" rather than optional
+              tuning: 0x20 improves behaviour at low frame rate, 0x24 corrects
+              the pixel negative dark offset when global reset is on, and
+              0x2B/0x2F improve column and near-saturation FPN.
+             */
+            (void)sccb_write_reg16(0x20, 0x03C7);
+            (void)sccb_write_reg16(0x13, 0x2D2E);
+            (void)sccb_write_reg16(0x24, 0x001B);
+            (void)sccb_write_reg16(0x2B, 0x0003);
+            (void)sccb_write_reg16(0x2F, 0x0003);
+
             r.sccb_write_hblank = sccb_write_reg16(REG_HORIZ_BLANK, horiz_blank) ? 1UL : 0UL;
             r.sccb_write_vblank = sccb_write_reg16(REG_VERT_BLANK, VERT_BLANK_ROWS) ? 1UL : 0UL;
             r.sccb_write_shutter = sccb_write_reg16(REG_COARSE_SHUTTER_TOTAL, frame_height) ? 1UL : 0UL;
