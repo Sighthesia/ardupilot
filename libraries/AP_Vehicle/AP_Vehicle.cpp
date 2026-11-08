@@ -709,19 +709,26 @@ const AP_Scheduler::Task AP_Vehicle::scheduler_tasks[] = {
 #if AP_RPM_ENABLED
     SCHED_TASK_CLASS(AP_RPM, &vehicle.rpm_sensor, update,                             50, 100, 241),
 #endif
-#if HAL_WIFI_SPI_ENABLED
-    // 50Hz keeps a 10Hz MAVLink stream plus parameter reads moving without
-    // letting the module handshake occupy the main loop
-    // the driver object is owned by the HAL (the SERIAL6 slot has to be
-    // filled during global construction), so bind the task to that instance
-    // rather than to vehicle.wifi, which is only set later in setup()
-    SCHED_TASK_CLASS(Infineon::WiFiDriver, &Infineon::WiFiDriver::instance, update, 50, 50, 239),
-#endif
 #if OSD_ENABLED
     SCHED_TASK(publish_osd_info, 1, 10, 240),
 #endif
 #if AP_TEMPERATURE_SENSOR_ENABLED
     SCHED_TASK_CLASS(AP_TemperatureSensor, &vehicle.temperature_sensor, update,        5, 50, 242),
+#endif
+#if HAL_WIFI_SPI_ENABLED
+    // 50Hz keeps a 10Hz MAVLink stream plus parameter reads moving without
+    // letting the module handshake occupy the main loop
+    // The driver object is owned by the HAL (the SERIAL6 slot has to be
+    // filled during global construction), so bind the task to that instance
+    // rather than to vehicle.wifi, which is only set later in setup().
+    //
+    // Priority must not decrease along this table: AP_Scheduler::init()
+    // walks it once and raises INTERNAL_ERROR(flow_of_control) at the first
+    // entry whose priority is lower than the previous one. This entry sits
+    // after AP_RPM (241), AP_TemperatureSensor (242) and the OSD task, so it
+    // takes 243 - the number 239 used to be here and silently broke the
+    // ordering check.
+    SCHED_TASK_CLASS(Infineon::WiFiDriver, &Infineon::WiFiDriver::instance, update, 50, 50, 243),
 #endif
 #if HAL_INS_ACCELCAL_ENABLED
     SCHED_TASK(accel_cal_update,                                                      10, 100, 245),

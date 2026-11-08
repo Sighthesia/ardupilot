@@ -170,7 +170,7 @@
                 "select" : [],
                 "DIVIDER" : 5,
                 "prediv": 4,
-                "clock_div" : 14,
+                "clock_div" : 159,
                 "mode" : 3
             }
         ]
