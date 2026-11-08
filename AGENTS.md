@@ -55,6 +55,10 @@ Document above each `AP_GROUPINFO` with `// @Param:`, `@DisplayName:`, `@Descrip
 
 - Don't bypass `AP_<FEATURE>_ENABLED` guards, put platform code in shared libs, or change existing param indices (breaks stored configs).
 - Don't touch `modules/` (upstream submodules).
+- The ESC bus protocol document `docs/ESC_BUS_PROTOCOL.md` is duplicated in the
+  AI8051U ESC repo (`STC32/AI8051U_AM32_ESC`). Both copies and both copies of
+  `tools/escbus/gen_vectors.py` must stay byte-identical; run
+  `python3 tools/escbus/check_sync.py` before committing either.
 
 ## Infineon CYT4BB7 bring-up status (2026-11)
 
@@ -82,6 +86,11 @@ From `docs/ref/Netlist_2026-10-11.txt` cross-checked against the datasheet
   `DEBUG_RX=U1.2=P0.0`. These only reach the `烧录接口` header, not the DAPLink
   CDC or the on-board CH340, so a wire is needed to read them.
 - ESC bus A/B is `U1.75=P13.1` / `U1.74=P13.0` on SCB3; U16 is not populated.
+  **`R30` (120 Ω) still bridges A to B** even though the RS485 transceiver is
+  gone, so each end hears its own transmissions and `B` idles high through
+  `R30 -> A -> R2 (4.7 kΩ) -> 3.3V`. Any node implementing the ESC bus protocol
+  must drop frames whose `src` equals its own address. See
+  `docs/ESC_BUS_PROTOCOL.md` §2.3.
 - I2C0 was moved to **SCB5** (`SCL=P7.2`, `SDA=P7.1`) because the netlist puts
   `CS_ICM` on P19.2 and LC302 on P19.0/P19.1.
 

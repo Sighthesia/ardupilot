@@ -1,0 +1,745 @@
+# ESC 串口总线协议（ESC Bus v1）
+
+本文件是两个工程之间的**唯一协议契约**：
+
+- 飞控侧：`ArduPilot`（CYT4BB7 / `UluluDriveDayun`，SCB3 → P13.1/P13.0）
+- 电调侧：`AI8051U_AM32_ESC`（AI8051U-34K64，UART1 → P3.1/P3.0）
+
+两边各存一份，**内容必须逐字节一致**；改协议要两个仓库同一个提交序列完成。
+
+> 协议尚未在真实硬件上联调。凡是标 **[未验证]** 的结论都是按数据手册和
+> 静态代码推导出来的，不能当作实测事实引用。
+
+---
+
+## 1. 为什么不用现有的 KISS 广播
+
+当前 `AP_AM32Kiss` 是**单向**的：11 字节广播，6 个油门槽位 + counter + CRC8，
+不回传、不寻址、不配置。它满足不了本协议要支撑的三件事：
+
+| 需求 | KISS 广播 | 本协议 |
+|---|---|---|
+| 1 kHz 控制环 | ✅ 满足 | ✅ 满足 |
+| 回传故障 / 转速 / 电流 | ❌ 无回程 | ✅ TEL 帧 |
+| 配置电调参数 | ❌ 只能烧写 | ✅ PARAM_REQ/RSP |
+
+因此本协议是**新的**、独立的协议，不复用 KISS 帧格式。KISS 广播保留，
+作为 `SerialProtocol_AM32Kiss` 的既有行为，不做兼容层。
+
+---
+
+## 2. 物理层与链路层参数
+
+| 项目 | 取值 | 依据 |
+|---|---|---|
+| 波特率 | **500000** 8N1 | 两侧分频都整除，误差 0%（见 §2.1） |
+| 校验 | 无 | 帧内 CRC-16 覆盖 |
+| 流控 | 无 | 半双工单主机，无 RTS/CTS |
+| 电平 | 3.3 V TTL | 网表 `A`/`B` 网络直连，U16（SIT3088）不装配 |
+| 拓扑 | 单主机 / 最多 6 节点 | 节点地址 1..6，0 = 飞控，15 = 广播 |
+| 介质 | **两根独立信号线**：`A` = 飞控 TX → 所有电调 RX；`B` = 电调 TX（6 路并联）→ 飞控 RX | 网表 `A=U1.75=P13.1`、`B=U1.74=P13.0` |
+| 双工 | 全双工物理层，**半双工使用**（靠轮询保证同一时刻只有一路在 `B` 上发言） | §4 |
+
+### 2.1 为什么必须是 500000
+
+两侧的波特率都是整数分频，选错值就会超出 8N1 的 ±2% 容差：
+
+```
+飞控 (Infineon CYT4BB7)  SCB 时钟 = PERIPHERAL_CLOCK / 8 / DIVIDER
+    160 MHz / 8 / 40 = 500000     误差 0.00%
+
+电调 (AI8051U)           定时器 2 重载值 = 10 MHz / BAUD_RATE
+    (40 MHz / 4) / 20 = 500000    误差 0.00%
+```
+
+`AI8051U` 侧 `firmware/Inc/targets.h` 的 `BAUD_RATE` **已经是 500000**，
+`BAUD_RATE_RELOAD = 0x10000 - 10000000/500000 = 0xFFEC`。
+飞控侧 `DEFAULT_SERIAL3_BAUD` 需要从 115200 改成 500。
+
+其它可用值（同样 0% 误差）：1 Mbps（N=20 / M=10）、2 Mbps（N=10 / M=5）。
+不选更高是因为 AI8051U 主环是 20 kHz（50 µs），2 Mbps 下每 5 µs 一次
+RX 中断会显著挤占控制环。
+
+> **[未验证]** AI8051U 侧 `USARTCR2 = 0x06` 的注释写的是「启动校验位，奇校验」。
+> 这与 8N1 冲突。`SCON = 0xD0` 是 9 位 UART 模式，实际帧格式取决于
+> `USARTCR1/CR2` 的位定义，需要在真实链路上用示波器确认是 8N1 还是 8E1。
+> **联调第一步就是确认这一点**，否则 CRC 会以「偶发帧错」的形式报出来。
+
+### 2.2 两根线不是一根线
+
+网表（飞控侧）把方向分得很清楚：
+
+```
+A ; D10.2 ESC1.2 ESC2.2 ESC3.2 R2.2 R24.2 R30.1 U1.75    <- 飞控 TX，只被飞控驱动
+B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并联，只被电调驱动
+```
+
+所以 `A` 上不存在冲突；冲突只可能发生在 `B` 上（6 路电调 TX 并联）。
+这就是 §4 轮询窗口存在的唯一理由：**同一时刻只允许一路电调在 `B` 上发言。**
+
+上电时电调 TX 必须是高阻，直到收到第一个 `poll` 指向自己的 CTRL 帧。
+
+### 2.3 R30 造成的本地回环（关键）
+
+`R30` 是 **120 Ω**，直接跨接在 `A` 与 `B` 之间 —— 它是 U16（SIT3088，RS485
+收发器）的差分终端电阻。**U16 不装配，但 R30 仍然装着。** 后果有两个：
+
+**（1）`B` 不是悬空的。** 它的上拉路径是 `B → R30(120Ω) → A → R2(4.7kΩ) → 3.3V`。
+空闲时 `A` 为高，`B` 通过 R30 跟着为高。所以不需要额外加上拉电阻。
+
+**（2）每一端都能听到自己发的东西。** 120 Ω 把 `A` 和 `B` 直接耦合起来：
+
+```
+飞控发 CTRL  ->  A 被拉低/拉高  ->  B 跟着变  ->  飞控自己的 RX 收到 CTRL
+电调发 TEL   ->  B 被拉低/拉高  ->  A 跟着变  ->  该电调自己的 RX 收到 TEL
+```
+
+因此协议里**必须**有一条硬规则：
+
+> **任何节点都必须丢弃 `src` 等于自己地址的帧。**
+
+没有这条规则，飞控会把自己广播的 CTRL 当成一次「收到广播」处理，电调会把自己
+发的 TEL 当成一次「收到遥测」。这条规则不是可选的优化，是这块板子上的必需项。
+
+另外，`B` 被驱动时会通过 R30 反向拉扯 `A`。若 `A` 正在被飞控驱动到高、`B` 被
+某路电调驱动到低，R30 上会流过 3.3 V / 120 Ω ≈ 27 mA。虽然落在 MCU 引脚的
+驱动能力内，但**说明 `A` 与 `B` 绝不能同时被驱动**。§4 的超帧把 CTRL 和 TEL
+安排成前后两段而不是重叠，正是为了这一点。
+
+> **建议**：若可改硬件，**不装 R30**。它只为 U16 服务，U16 不装时它只剩
+> 回环和 27 mA 短路电流两个副作用。不改硬件也能工作，但回环规则必须实现。
+
+---
+
+## 3. 帧格式
+
+所有帧定长头 + 变长载荷 + CRC-16，**小端**多字节字段。
+
+```
+偏移  长度  字段
+  0     2   SYNC   = 0xB5 0xEB
+  2     1   TYPE   = (version << 6) | type      version = 1
+  3     1   NODE   = (src << 4) | dst
+  4     1   SEQ    发送方自增序号，回绕 0xFF → 0x00
+  5     1   LEN    载荷长度，0..32
+  6   LEN    PAYLOAD
+6+LEN   2   CRC16  CRC-16/CCITT-FALSE 覆盖 TYPE..PAYLOAD
+```
+
+- 帧总长 = `6 + LEN + 2`，最短 8 字节，最长 40 字节。
+- **CRC 覆盖范围从 TYPE 开始，不含 SYNC**。SYNC 只用于重同步。
+- `SYNC = 0xB5 0xEB`：两个字节都不能是可见 ASCII，避免与文本日志混淆。
+  （已有的 `0xA5 0xC3` 诊断帧、`0x3C 0xC5` / `0x5C 0xC5` 命令帧都不冲突。）
+
+### 3.1 CRC-16/CCITT-FALSE
+
+多项式 `0x1021`，初值 `0xFFFF`，不反射，无 xorout。自检向量：
+
+| 输入 | CRC |
+|---|---|
+| ASCII `123456789` | `29B1` |
+| `00 01 02 03 04 05 06 07` | `178D` |
+
+飞控侧直接复用 `libraries/AP_Math/crc.cpp` 的 `crc16_ccitt(buf, len, 0xFFFF)`
+（查表实现，首 8 项 `0000 1021 2042 3063 4084 50A5 60C6 70E7`，与本多项式一致）。
+电调侧必须用查表或逐位实现，**不要用 8 位 CRC**。
+
+### 3.2 消息类型
+
+| TYPE | 名称 | 方向 | 载荷长度 |
+|---|---|---|---|
+| `0x01` | CTRL | 飞控 → 广播 | 8 |
+| `0x02` | TEL | 电调 → 飞控 | 14 |
+| `0x03` | PARAM_REQ | 飞控 → 单节点 | 5 |
+| `0x04` | PARAM_RSP | 电调 → 飞控 | 6 |
+| `0x05` | NODE_CMD | 飞控 → 广播/单节点 | 4 |
+| `0x06` | NODE_INFO | 电调 → 飞控 | 12 |
+| `0x07` | NODE_ACK | 电调 → 飞控 | 4 |
+
+未定义类型：**静默丢弃**，不回错误帧。
+
+### 3.3 地址
+
+| 值 | 含义 |
+|---|---|
+| `0x0` | 飞控 |
+| `0x1..0x6` | 电调节点 |
+| `0xF` | 广播（仅 CTRL / NODE_CMD 允许） |
+
+接收规则（两侧通用，顺序不可换）：
+
+1. `src == 本机地址` → **丢弃**（本地回环，见 §2.3）
+2. `dst == 0x0F` → 处理（但 TEL 永不广播，收到即丢弃）
+3. `dst == 本机地址` → 处理
+4. 其它 → 丢弃，**且不得驱动 TX 线**
+
+---
+
+## 4. 1 kHz 控制环：超帧结构
+
+飞控以 **1000 Hz** 发出超帧，每个超帧由一帧 CTRL + 一帧 TEL 组成：
+
+```
+ 0                                                             1000 us
+ |--CTRL 320us--|------ 等待轮询节点回复 ------|--TEL 440us--|-- 余量 --|
+ ^                ^                                            ^
+ 超帧起点         所有电调此刻已拿到油门                     下一超帧
+```
+
+| 项目 | 值 | 说明 |
+|---|---|---|
+| 超帧周期 | 1000 µs | 1 kHz |
+| CTRL 长度 | 16 B = 320 µs | 固定 |
+| TEL 长度 | 22 B = 440 µs | 固定 |
+| 总线占用 | 760 / 1000 µs = 76% | 余量 240 µs |
+| 轮询速率 | 每超帧 1 路 | 6 路全扫 = 6 ms，每路 166 Hz |
+| 最坏故障上报延迟 | 6 ms | 该节点上次被轮询后 5 个超帧 + 本超帧 |
+
+**为什么每超帧只轮询 1 路**：500 kbps 下 76% 已接近安全上限。若每超帧轮询
+2 路需要 1140 µs，超过 1 ms，必须升到 1 Mbps。当前选择是**控制环优先**：
+油门每 1 ms 一定到达所有电调，遥测以 6 ms 为周期轮转。
+
+**为什么遥测可以慢**：故障检测与关断在电调本地完成（`direct_app.c` 的
+`directAppFaultPinAsserted()`、`main.c` 的堵转/失速/低压判断），不依赖飞控
+回传。TEL 只用于**观测和记录**，6 ms 延迟不影响安全性。
+
+### 4.1 超帧时序（飞控侧）
+
+```
+t=0     写 CTRL 帧（广播，dst=0x0F），payload.poll = 本轮要轮询的节点
+t=320   等 TEL，超时 600 µs
+t=920   若收到 TEL：解析并缓存；若超时：该节点记一次 lost
+t=1000  下一超帧，poll 轮转 +1
+```
+
+- **CTRL 必须在超帧起点发送**，不能等到收到 TEL 之后再发，否则一次丢帧
+  会把油门延迟到下一个超帧。
+- TEL 超时不阻塞：超帧时钟由绝对时间戳驱动，不靠累计延迟。
+- 轮询顺序固定为 `1,2,3,4,5,6`（不是随机），便于示波器抓波形。
+
+### 4.2 CTRL 帧（`TYPE=0x01`）
+
+```
+偏移  长度  字段
+  0     6   thr[0..5]   节点 1..6 的油门，0..255
+  6     1   flags
+  7     1   poll        本轮要回 TEL 的节点地址，0 = 不轮询
+```
+
+`flags`：
+
+| 位 | 名称 | 含义 |
+|---|---|---|
+| 0 | `ARM` | 1 = 允许电调解锁并驱动电机 |
+| 1 | `BRAKE` | 1 = 刹车（`input=0`，不换相） |
+| 2 | `DIR_REV` | 1 = 反转 |
+| 3-7 | 保留 | 必须为 0 |
+
+**油门量化**：`thr` 是 0..255 的线性映射，与 `AP_AM32Kiss::throttle_to_byte()`
+逐位一致：
+
+```
+飞控：  byte = (clamp(pwm,1000,2000) - 1000) * 255 / 1000     （四舍五入）
+电调：  pwm  = 1000 + byte * 1000 / 255                        （整数除法）
+```
+
+| PWM (µs) | byte | 还原 (µs) | 误差 |
+|---|---|---|---|
+| 1000 | 0 | 1000 | +0 |
+| 1100 | 26 | 1101 | +1 |
+| 1250 | 64 | 1250 | +0 |
+| 1500 | 128 | 1501 | +1 |
+| 1750 | 191 | 1749 | -1 |
+| 2000 | 255 | 2000 | +0 |
+| 2100 | 255 | 2000 | +0 |
+
+误差 ≤ 1 µs，相当于 PWM 分辨率 0.4%。电调侧把还原出的 `pwm` 直接写入
+`newinput`（`main.c` 的 `setInput()` 输入源），复用既有的死区、双向、
+斜坡逻辑，不另写一套。
+
+> **为什么不用 16 位油门**：6 路 × 2 字节会让 CTRL 变成 22 字节（440 µs），
+> 超帧占用升到 880 µs。1 µs 的量化误差远小于电机本身的死区。
+
+### 4.3 TEL 帧（`TYPE=0x02`）
+
+```
+偏移  长度  字段
+  0     2   status      故障位图，见下
+  2     1   state       状态机快照，见下
+  3     2   erpm        电转速 / 100，小端
+  5     2   current     电流 / 10 mA，小端
+  7     2   voltage     电压 / 10 mV，小端
+  9     1   temp        温度 °C，有符号
+ 10     1   duty        输出占空比 0..255
+ 11     2   consumed    累计电量 mAh，小端
+ 13     1   last_seq    本节点收到的最后一个 CTRL 帧的 SEQ
+```
+
+**`last_seq` 是链路健康的唯一判据。** 飞控用 `(自己的 SEQ) - last_seq` 判断
+该节点落后了几个超帧；超过 3 就说明链路丢帧，超过 100 说明该节点在跑旧油门。
+这个字段比任何超时计时器都可靠，因为它跨过了电调侧可能存在的时钟偏差。
+
+`status` 位图：
+
+| 位 | 名称 | 置位条件 |
+|---|---|---|
+| 0 | `OVER_TEMP` | `degrees_celsius > limits.temperature` |
+| 1 | `LOW_VOLTAGE` | 低压保护已触发（`LOW_VOLTAGE_CUTOFF`） |
+| 2 | `STALL` | `bemf_timeout_happened > bemf_timeout`（堵转） |
+| 3 | `DESYNC` | `desync_check` 已置位 |
+| 4 | `OVERCURRENT` | 电流限幅正在生效 |
+| 5 | `DRIVER_FAULT` | `direct_app_nfault_asserted`（DRV8320H 拉低 nFAULT） |
+| 6 | `COMM_TIMEOUT` | 本节点超过 100 ms 没收到合法 CTRL |
+| 7 | `BAD_CRC` | 最近 1 s 内出现过 CRC 错误 |
+| 8 | `PARAM_DIRTY` | 参数已改但未 save |
+| 9-15 | 保留 | 必须为 0 |
+
+`state` 字节：
+
+| 值 | 名称 | 含义 |
+|---|---|---|
+| 0 | `IDLE` | 未解锁，电机不转 |
+| 1 | `ARMED` | 已解锁，待转 |
+| 2 | `RUNNING` | 换相在跑 |
+| 3 | `BRAKING` | 刹车中 |
+| 4 | `FAULT` | 保护已停，需要重新解锁 |
+| 5 | `SINE_START` | 正弦启动阶段 |
+
+`erpm` 单位是「电转速 / 100」，与 AM32 既有 `e_rpm` 变量一致
+（`e_rpm = running * (600000 / e_com_time)`）。机械转速 = `erpm * 100 / (极对数)`。
+
+> **注意**：AM32 既有代码在正弦启动分支里写的是
+> `e_rpm = 600 / step_delay`（注释称「hundreds」），与上面的公式单位不同。
+> 电调侧发送前必须统一到「电转速 / 100」，两个分支各自乘对应系数。
+
+### 4.4 状态机（电调侧）
+
+```
+        CTRL.ARM=0                    CTRL.ARM=1 且 油门>死区
+ IDLE ─────────────► IDLE     IDLE ───────────────────────► SINE_START
+   ▲                   │                                        │
+   │                   │ CTRL.ARM=1 但油门=0                     │ 起转成功
+   │                   ▼                                        ▼
+   │                 ARMED ─────────────────────────────────► RUNNING
+   │                   │                                        │
+   │  CTRL.ARM=0       │ 故障 / COMM_TIMEOUT                     │ 油门=0
+   └───────────────────┴────────────────────────────────────────┤
+                                                                ▼
+                                                            BRAKING → IDLE
+```
+
+**解锁安全规则**（必须与 `direct_app.c` 一致）：
+
+- `ARM=1` 且 `directAppMotorEnablePermitted()` 返回 false → 保持 `IDLE`，
+  `state` 报 `FAULT`，`status` 报具体原因。
+- 收到 `ARM=0` → 立即 `IDLE`，不管当前是什么状态。
+- `COMM_TIMEOUT`（100 ms 无合法 CTRL）→ `allOff()` + `maskPhaseInterrupts()`
+  + `running = 0`，进入 `FAULT`。**不复位**，等飞控重新 `ARM`。
+
+> **不要复用 `NVIC_SystemReset()`**（AI8051U 上它是 `while(1)`），
+> 也不要在超时里直接重启，否则飞控看到的 TEL 会中断。
+
+---
+
+## 5. 参数访问
+
+参数编号直接复用 AM32 `EEprom_t` 的字节偏移（`firmware/Mcu/8051u/Inc/eeprom.h`），
+不另建参数表。好处是两侧不需要维护第二份映射，坏处是**改 EEPROM 布局就是改协议**。
+
+### 5.1 PARAM_REQ（`TYPE=0x03`，5 字节）
+
+```
+偏移  长度  字段
+  0     1   op      0=READ, 1=WRITE, 2=SAVE, 3=RELOAD
+  1     1   param   EEPROM 字节偏移（0..191）
+  2     1   status  请求方填 0
+  3     2   value   写入值（READ 时填 0）
+```
+
+### 5.2 PARAM_RSP（`TYPE=0x04`，6 字节）
+
+```
+偏移  长度  字段
+  0     1   op      回显
+  1     1   param   回显
+  2     1   status  0=OK，见下表
+  3     2   value   当前值（写入失败时回旧值）
+  5     1   rsv     0
+```
+
+`status`：
+
+| 值 | 含义 |
+|---|---|
+| 0 | OK |
+| 1 | 参数编号越界（>191） |
+| 2 | 该参数只读 |
+| 3 | 已解锁，拒绝写入 |
+| 4 | 值超出该参数范围 |
+| 5 | SAVE 失败（IAP 写保护或校验失败） |
+| 6 | op 未知 |
+
+### 5.3 只读参数
+
+| 偏移 | 字段 | 说明 |
+|---|---|---|
+| 1 | `eeprom_version` | 布局版本，当前 4 |
+| 3-4 | `version.major/minor` | 固件版本 |
+
+其余字节可写，但 `tune[128]`（48..175）当前没有消费方，写入会被保存但不生效。
+
+### 5.4 约束
+
+- **`SAVE` 只在 `state == IDLE` 时允许**，否则返回 status 3。IAP 写
+  `0xFFF800` 会停 CPU 数十毫秒，正在换相时会炸管。
+- `SAVE` 之后必须回读校验：`read_flash_bin()` 比对 `eepromBuffer.buffer`，
+  不一致返回 status 5。
+- **一次只能有一个节点在配置**：飞控侧必须串行化，等 PARAM_RSP 或超时
+  （20 ms）再发下一个。配置期间 CTRL 照常发送（不影响 1 kHz 环）。
+- 配置不是原子的：一次 `WRITE` 只改 1 字节。改 `motor_kv` 这种会影响
+  `low_rpm_level` 的参数后，电调侧在收到 `RELOAD` 或下一次 `SAVE` 时重算派生量。
+
+---
+
+## 6. 节点管理
+
+### 6.1 NODE_CMD（`TYPE=0x05`，4 字节）
+
+```
+偏移  长度  字段
+  0     1   cmd
+  1     1   arg0
+  2     1   arg1
+  3     1   rsv
+```
+
+| cmd | 名称 | arg0 | arg1 | 目标 |
+|---|---|---|---|---|
+| 1 | `SET_ADDRESS` | 新地址 1..6 | 0 | 广播；只有 `dst` 匹配旧地址的节点执行 |
+| 2 | `IDENTIFY` | 0 | 0 | 单节点；LED 闪 3 次，便于对号 |
+| 3 | `REBOOT` | 0 | 0 | 单节点；仅在 `IDLE` 下允许 |
+| 4 | `CLEAR_FAULT` | 0 | 0 | 单节点；清 `status` 锁存位 |
+
+`SET_ADDRESS` 是**唯一需要先知道旧地址**的操作：新板出厂地址统一为 1，
+飞控按 `1..6` 逐个 `IDENTIFY` + 目视确认后 `SET_ADDRESS`。
+
+### 6.2 NODE_INFO（`TYPE=0x06`，12 字节）
+
+```
+偏移  长度  字段
+  0     1   proto_major   本协议版本，当前 1
+  1     1   proto_minor   当前 0
+  2     1   fw_major
+  3     1   fw_minor
+  4     1   hw_group      targets.h 的 HARDWARE_GROUP_*
+  5     1   poles         motor_poles
+  6     1   kv_raw        motor_kv 原始值（kv = raw*40+20，raw>=20 时再除）
+  7     1   address       当前节点地址
+  8     2   caps          能力位图，小端
+ 10     2   rsv           0
+```
+
+`caps`：
+
+| 位 | 名称 |
+|---|---|
+| 0 | 支持 PARAM |
+| 1 | 支持 SAVE |
+| 2 | 支持反转 |
+| 3 | 支持刹车 |
+| 4 | 有电流采样 |
+| 5 | 有电压采样 |
+| 6 | 有温度采样 |
+| 7 | 有 nFAULT 引脚 |
+
+`caps` 让飞控不必按板型硬编码：没有电流采样的板子，飞控就不该把
+`current` 字段当真。
+
+### 6.3 NODE_ACK（`TYPE=0x07`，4 字节）
+
+```
+偏移  长度  字段
+  0     1   cmd      回显
+  1     1   status   0=OK，1=参数错，2=当前状态不允许
+  2     1   value    结果（SET_ADDRESS 回新地址）
+  3     1   rsv      0
+```
+
+---
+
+## 7. 错误处理
+
+### 7.1 接收方（两侧通用）
+
+| 情况 | 动作 |
+|---|---|
+| SYNC 不匹配 | 丢弃 1 字节，重新扫描 |
+| version ≠ 1 | 丢弃整帧 |
+| LEN > 32 | 丢弃整帧（**不要**按 LEN 跳过，防止被噪声卡死） |
+| CRC 错 | 丢弃整帧，`status.BAD_CRC` 置位 |
+| TYPE 未知 | 丢弃整帧 |
+| `src == 本机` | 丢弃整帧，**不计入任何统计**（本地回环） |
+| dst 不匹配 | 丢弃整帧，**不驱动 TX** |
+| 帧不完整（超时） | 丢弃，重新同步 |
+
+**重同步必须是「丢 1 字节再扫」，不能是「丢整帧」。** 噪声可能制造一个假
+SYNC，此时按 LEN 跳会跳过真正的帧头。
+
+### 7.2 电调侧接收状态机
+
+电调运行在 20 kHz 主环里，**不能在 ISR 里做帧解析**。建议：
+
+- RX 用 DMA 或环形缓冲，主环每 50 µs 调一次 `escbus_poll()`。
+- `escbus_poll()` 每次最多消费 8 字节，处理完立即返回。
+- 状态机只有 4 个状态：`SYNC0 / SYNC1 / HEADER / PAYLOAD`，加上 CRC 校验。
+- 一帧 CTRL 是 16 字节 = 320 µs = 6.4 个主环周期。按每周期 8 字节的预算，
+  3 个周期内收完，不会跨超帧。
+
+> **不要开 UART 中断来解析帧**。20 kHz 主环 + 500 kbps 下每 20 µs 一次
+> RX 中断，每次中断进出开销就吃掉可观的 CPU。用轮询 + DMA 环形缓冲。
+
+### 7.3 丢帧判定
+
+飞控侧维护每节点的 `last_seq` 与 `lost_count`：
+
+```
+落后 = (uint8_t)(my_seq - node_last_seq)
+落后 <= 3   正常
+落后 <= 100 记一次 lost，继续
+落后 >  100 该节点在跑旧油门，置 ESC_TELEM 失效
+```
+
+**必须用 `uint8_t` 做差**，让回绕自动正确。
+
+---
+
+## 8. 飞控侧集成
+
+### 8.1 串口与协议号
+
+| 项目 | 值 |
+|---|---|
+| `SerialProtocol` | 新增 `SerialProtocol_ESCBase = 52`（在 `AM32Kiss = 51` 之后） |
+| 默认端口 | `SERIAL3`（SCB3，P13.1/P13.0） |
+| 默认波特率 | `500`（即 500000） |
+| `SERIAL3_PROTOCOL` | `52` |
+| RX/TX buffer | RX 128 / TX 64（RX 要能放下一个超帧的所有 TEL） |
+
+### 8.2 发送时机
+
+`AP_AM32Kiss` 现在挂在 `SRV_Channels::push()` 里，那是在**主环速率**
+（`SCHEDULER_DEFAULT_LOOP_RATE = 400 Hz`）调用的。1 kHz 要求下这不够。
+
+新增 `AP_ESCBase` 库，发送点二选一：
+
+| 方案 | 速率 | 代价 |
+|---|---|---|
+| 挂在 `SRV_Channels::push()` | 400 Hz | 达不到 1 kHz |
+| 挂在 `motors_output()` 的 `hal.rcout->push()` 之后 | 跟 rate thread 一致（可达 1–8 kHz） | 需要判断是否达到 1 kHz，否则超发 |
+
+**推荐**：在 `AP_ESCBase::update()` 里用 `AP_HAL::micros()` 做门限，
+保证两次发送间隔 ≥ 1000 µs。这样无论调用点多快，总线速率恒为 1 kHz，
+且不需要改 `rate_thread.cpp`。
+
+```cpp
+uint32_t now = AP_HAL::micros();
+if (now - _last_send_us < 1000) {
+    return;                      // 本周期不发
+}
+_last_send_us += 1000;           // 用累加，不是 = now，避免漂移
+if (now - _last_send_us > 5000) {
+    _last_send_us = now;         // 落后超过 5 个超帧就重新对齐
+}
+```
+
+### 8.3 遥测接入
+
+TEL 解析后调用 `AP_ESC_Telem` 的两个回调：
+
+```cpp
+update_rpm(esc_index, erpm * 100.0f / (poles / 2));   // 机械 RPM
+update_telem_data(esc_index, data, mask);
+```
+
+`mask` 按 `caps` 位图裁剪：`caps` 没报的字段不要填，否则 `AP_ESC_Telem`
+会把未采样的字段当成有效值（例如 `current = 0 A` 被当真）。
+
+`TelemetryData` 字段映射：
+
+| TEL 字段 | `TelemetryData` | 换算 |
+|---|---|---|
+| `temp` | `temperature_cdeg` | `× 100` |
+| `voltage` | `voltage` | `× 0.01` V |
+| `current` | `current` | `× 0.01` A |
+| `consumed` | `consumption_mah` | 直接 |
+| `duty` | `output_duty` | 直接（需 `AP_EXTENDED_ESC_TELEM_ENABLED`） |
+| `status` | `flags` | 直接（需 `AP_EXTENDED_ESC_TELEM_ENABLED`） |
+
+> `HAL_WITH_ESC_TELEM` 默认是
+> `(NUM_SERVO_CHANNELS > 0) && (HAL_SUPPORT_RCOUT_SERIAL || HAL_MAX_CAN_PROTOCOL_DRIVERS)`。
+> Infineon 板两者都可能是 0，**需要在 hwdef 里显式打开**，否则
+> `AP_ESC_Telem` 整个编译不进来。
+
+### 8.4 与现有 KISS 广播共存
+
+两个协议可以同时在同一个串口上？**不行。** 一个串口只能配一个 `SerialProtocol`。
+切换方式：`SERIAL3_PROTOCOL = 51` 用 KISS 广播，`= 52` 用本协议。
+两者不兼容，同一时刻只能用一个。
+
+---
+
+## 9. 电调侧集成
+
+### 9.1 编译开关
+
+新增 `ESC_BUS_ENABLED`（`targets.h`），默认 0。为 1 时：
+
+- `input_type = SERIAL_IN`（3）时，`newinput` 由 ESC Bus CTRL 帧驱动，
+  不走 PWM 捕获。
+- `signaltimeout` 由 ESC Bus 的 `last_rx_ms` 驱动，不再由 PWM 捕获驱动。
+- `kiss_telemetry.c` 的 TX DMA 路径**不启用**（DMA 地址超出 16 位限制，
+  见 `firmware/DirectApp/README.md` §4.1.1）。TEL 帧用**阻塞发送**，
+  在主环空闲槽位发出。
+
+### 9.2 发送预算
+
+TEL 是 22 字节 = 440 µs。**阻塞发送会吃掉 8.8 个主环周期（50 µs 每个）**。
+这不能接受。
+
+两个可选实现：
+
+| 方案 | 说明 | 风险 |
+|---|---|---|
+| A. 分片发送 | 主环每周期写 2 字节到 `SBUF`，用 `TI` 轮询推进 | 22 字节需 11 个周期 = 550 µs，超过一个超帧的余量 |
+| B. 环形缓冲 + UART 中断 | TX 中断每字节进一次，主环只填缓冲 | 每 20 µs 一次 TX 中断 |
+
+**推荐 B，但要用「写满一个字节就返回」的轻量 ISR**，且 ISR 只做
+`SBUF = buf[head++]` + `TI = 0`，不做任何判断。20 µs 一次、每次约 20 条
+指令，在 40 MHz 下占 0.25% CPU，可接受。
+
+> **[未验证]** AI8051U 是否有 UART1 TX FIFO。`ai8051u_32bit.h` 里没有
+> `S1FIFO` 之类的寄存器，`USARTCR4` 的位定义需要查手册确认。若有 FIFO，
+> 可以一次写入多字节，中断频率降一个数量级。
+
+### 9.3 关键约束
+
+- **TEL 只能在被 `poll` 选中时发送**，否则会和别的节点撞线。
+- **`poll` 匹配但状态没变也要发**：飞控靠 `last_seq` 判活，不发会被当成失联。
+- **CTRL 帧的 `SEQ` 必须原样回填到 TEL 的 `last_seq`**，这是唯一的链路判据。
+
+---
+
+## 10. 权威测试向量
+
+两侧的单元测试**必须**逐字节断言这些帧。生成器：`tools/escbus/gen_vectors.py`。
+
+### 10.1 CRC 自检
+
+| 输入 | CRC |
+|---|---|
+| ASCII `123456789` | `29B1` |
+| `00 01 02 03 04 05 06 07` | `178D` |
+
+### 10.2 帧语料
+
+| 帧 | 字节 | 长度 | 线上时间 |
+|---|---|---|---|
+| CTRL 50% node3, ARM, poll=3 | `B5 EB 41 0F 10 08 00 00 80 00 00 00 01 03 BB E4` | 16 | 320 µs |
+| CTRL disarmed | `B5 EB 41 0F 11 08 00 00 00 00 00 00 00 00 03 D3` | 16 | 320 µs |
+| TEL nominal node3 | `B5 EB 42 30 20 0E 00 00 10 39 30 7E 04 90 06 2A 78 00 00 10 99 3A` | 22 | 440 µs |
+| TEL faulted node3 | `B5 EB 42 30 21 0E 26 00 04 00 00 00 00 DC 05 5F 00 07 00 11 4F 59` | 22 | 440 µs |
+| PARAM_REQ read motor_kv | `B5 EB 43 03 30 05 00 02 00 00 00 55 7E` | 13 | 260 µs |
+| PARAM_RSP read ok | `B5 EB 44 30 31 06 00 02 00 00 2A 00 C7 90` | 14 | 280 µs |
+| PARAM_REQ write motor_kv=43 | `B5 EB 43 03 32 05 01 02 00 2B 00 45 D0` | 13 | 260 µs |
+| PARAM_RSP refused (armed) | `B5 EB 44 30 33 06 01 02 03 00 2A 00 96 4A` | 14 | 280 µs |
+| PARAM_REQ save | `B5 EB 43 03 34 05 02 00 00 00 00 3D 53` | 13 | 260 µs |
+| NODE_CMD set address 4 | `B5 EB 45 0F 40 04 01 04 00 00 4C DB` | 12 | 240 µs |
+| NODE_ACK set address 4 | `B5 EB 47 40 41 04 01 00 04 00 C1 DC` | 12 | 240 µs |
+| NODE_INFO node4 | `B5 EB 46 40 42 0C 01 00 02 15 04 0E 2A 04 07 00 00 00 70 13` | 20 | 400 µs |
+
+### 10.3 解码校验
+
+每个语料帧都要能往返解码回原始字段（`parse_frame()` 已断言）。
+
+---
+
+## 11. 两侧实现清单
+
+### 11.1 飞控侧（ArduPilot）
+
+| 项 | 文件 | 状态 |
+|---|---|---|
+| 帧编解码 + CRC | 新增 `libraries/AP_ESCBase/AP_ESCBase.cpp` | 待实现 |
+| 超帧调度（1 kHz 门限） | `AP_ESCBase::update()` | 待实现 |
+| 参数事务串行化 | `AP_ESCBase` | 待实现 |
+| 节点发现 / 地址分配 | `AP_ESCBase` | 待实现 |
+| `SerialProtocol_ESCBase = 52` | `libraries/AP_SerialManager/AP_SerialManager.h` | 待实现 |
+| 默认协议 + 500 kbaud | `hwdef/UluluDriveDayun/hwdef.dat` | 待实现 |
+| `AP_ESC_Telem` 接入 | `AP_ESCBase` → `update_telem_data()` | 待实现 |
+| 打开 `HAL_WITH_ESC_TELEM` | hwdef | 待实现 |
+| 发送点 | `SRV_Channels::push()` 里调用 `escbase.update()` | 待实现 |
+| 单元测试 | `libraries/AP_ESCBase/tests/test_escbase.cpp` | 待实现 |
+
+**要改的既有代码只有一处**：`SRV_Channels::push()` 加 3 行（与现有
+`am32kiss.update()` 并列）。
+
+### 11.2 电调侧（AI8051U）
+
+| 项 | 文件 | 状态 |
+|---|---|---|
+| 帧编解码 + CRC16 | 新增 `Src/escbus.c` + `Inc/escbus.h` | 待实现 |
+| RX 轮询状态机 | `escbus_poll()`，主环每 50 µs 调用 | 待实现 |
+| TX 环形缓冲 + UART1 中断 | `escbus.c` + `Mcu/8051u/Src/uart.c` | 待实现 |
+| 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | 待实现 |
+| `status` 位图组装 | `escbus.c` 读既有全局量 | 待实现 |
+| `newinput` 接管 | `main.c` 的 `setInput()` 增加 `SERIAL_IN` 分支 | 待实现 |
+| `signaltimeout` 接管 | `main.c` 的 `tenKhzRoutine()` | 待实现 |
+| `ESC_BUS_ENABLED` 开关 | `Inc/targets.h` | 待实现 |
+| 单元测试（宿主机） | `tools/escbus/test_vectors.py` | 待实现 |
+
+### 11.3 共同验收
+
+两个工程各自跑 `python3 tools/escbus/gen_vectors.py`，
+**输出必须逐字节相同**。这是唯一的对齐检查。
+
+另需两侧各有一条「回环丢弃」测试：把本机地址作为 `src` 构造一帧，
+断言解析器返回丢弃且统计不变。
+
+---
+
+## 12. 未验证事项与已知风险
+
+按「必须先解决」排序：
+
+1. **8N1 vs 8E1**：`uart.c` 的 `USARTCR2 = 0x06` 注释与 8N1 冲突，
+   `SCON = 0xD0` 又是 9 位模式。联调第一步用示波器/逻辑分析仪确认帧格式。
+   若实际是 9 位或带校验，本协议的字节流假设全部作废。
+2. **线序**：`A`（飞控 TX）必须接到电调 `RXD`（P3.0），`B` 接电调 `TXD`（P3.1）。
+   两份网表都不含连接器之间的排线定义，**线序只能靠实测确认**。接反就是
+   两个推挽输出对顶。
+3. **R30 回环**（§2.3）：120 Ω 跨接 A/B，两端都会听到自己的发送。
+   `src == 本机` 丢弃规则必须实现，否则飞控会把自己的 CTRL 当广播处理。
+   建议硬件上去掉 R30。
+4. **AI8051U UART TX FIFO 是否存在**：决定 §9.2 用方案 A 还是 B。
+   `ai8051u_32bit.h` 里没有 `S1FIFO` 一类寄存器，`USARTCR4` 位定义需查手册。
+5. **500 kbps 下 76% 占用的实际表现**：用示波器抓满 6 路轮询时的总线波形，
+   确认没有累积偏移；同时确认 27 mA 的回环电流没有把 `A` 的高电平拉塌。
+6. **`NVIC_SystemReset()` 在 AI8051U 上是 `while(1)`**（`targets.h:264`）：
+   既有代码里信号超时会调用它，接本协议时必须改成状态机复位。
+7. **电流/电压未标定**：`MILLIVOLT_PER_AMP = 50`、`CURRENT_OFFSET = 0`
+   都未实测（`firmware/DirectApp/README.md` §6 B4）。TEL 里的电流值
+   在标定前不能用于任何保护判断。
+8. **台架镜像没有保护**：`ss15hold` 等台架变体关闭了堵转/失速/低压保护。
+   接本协议做台架测试时，`status` 位图里的对应位永远是 0，不能据此
+   认为「保护已验证」。
+
+---
+
+## 13. 参考
+
+- AM32 EEPROM 布局：`firmware/Mcu/8051u/Inc/eeprom.h`
+- AM32 遥测帧（既有）：`firmware/AM32Core/upstream/Src/kiss_telemetry.c`
+- KISS 广播（飞控侧既有）：`libraries/AP_AM32Kiss/`
+- 网表：`docs/ref/Netlist_2026-10-11.txt`（飞控）/ `ref/Netlist_五寸六旋翼_双路BLDC电调_2026-09-14.tel`（电调）
+- 板级说明：`firmware/DirectApp/README.md` §6（B1-B5 阻塞项）
+- 串口调试协议（不冲突）：`docs/SERIAL_DEBUG.md`
