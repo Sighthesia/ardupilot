@@ -21,6 +21,21 @@ Infineon::SPIBus::SPIBus(infineon_spi_def_t &spi_info) :
 
 }
 
+/*
+  Which PERI_PCLK divider pool this bus takes its clock from.
+
+  PERI_PCLK gives each instance a CLOCK_CTL field that names a divider
+  *number*; the divider hardware is shared, so two instances naming the same
+  number end up with the same rate and whichever one configures it last wins.
+  This board only has eight 8-bit dividers and already spends all of them
+  (SCB0/2/3/4/5/8/9 plus divider 0 for the TCPWM tick), so a bus added later
+  sets div16 in hwdef and takes one of the 256 16-bit dividers instead.
+ */
+cy_en_divider_types_t Infineon::SPIBus::divider_type() const
+{
+    return _spi_info.div_16bit ? CY_SYSCLK_DIV_16_BIT : CY_SYSCLK_DIV_8_BIT;
+}
+
 bool Infineon::SPIBus::init()
 {
     Cy_GPIO_Pin_FastInit(MAKE_PORT(_spi_info.mosi), MAKE_NUM(_spi_info.mosi),
@@ -96,7 +111,7 @@ bool Infineon::SPIBus::init()
       and the bus never works. A device may still change the rate later with
       set_speed().
      */
-    infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
+    infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, divider_type(),
                         _spi_info.divider, _spi_info.clock_div);
 
     cy_en_scb_spi_status_t spi_status =
@@ -395,14 +410,14 @@ void Infineon::SPIBus::set_speed(AP_HAL::Device::Speed speed)
             // already at or below the low speed setting, no change needed
             break;
         }
-        infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
+        infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, divider_type(),
                             _spi_info.divider, 9);
         break;
     case AP_HAL::Device::Speed::SPEED_HIGH:
         // BMI088 on SCB9 needs a bus clock of about 10MHz, which is a
         // divider of 16 from the 160MHz peripheral clock; other buses keep
         // the original divider of 1 (fastest possible)
-        infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, CY_SYSCLK_DIV_8_BIT,
+        infineon_init_clock((en_clk_dst_t)_spi_info.clk_dst, divider_type(),
                             _spi_info.divider, _spi_info.clock_div);
         break;
     }

@@ -169,8 +169,9 @@
                 "MISO": [2,0],
                 "select" : [],
                 "DIVIDER" : 5,
+                "div16": 1,
                 "prediv": 4,
-                "clock_div" : 159,
+                "clock_div" : 39,
                 "mode" : 3
             }
         ]

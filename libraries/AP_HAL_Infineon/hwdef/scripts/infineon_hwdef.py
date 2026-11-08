@@ -145,9 +145,18 @@ typedef struct{
     int clk_dst;
     uint32_t prescaler;
     uint8_t divider;
-    // value of the 8-bit divider assigned to the SCB, giving division by
+    // value of the divider assigned to the SCB, giving division by
     // (clock_div+1). Used as the SPEED_HIGH setting.
     uint32_t clock_div;
+    /*
+      Which hardware divider pool `divider` indexes. PERI_PCLK exposes only
+      eight 8-bit dividers per group and this board already spends all of
+      them, so a peripheral added later must take one of the 256 16-bit
+      dividers instead. The divider number is a shared resource: two
+      instances that name the same number get the same rate and whichever
+      configures it last wins.
+     */
+    uint8_t div_16bit;
     uint32_t irq_num;
     void* callback;
     void* event_callback;
@@ -373,6 +382,7 @@ infineon_spi_def_t spi_info{id} = {{        \\
     .prescaler = {PRESCALER},                 \\
     .divider = {DIV},                     \\
     .clock_div = {CLOCK_DIV},                 \\
+    .div_16bit = {DIV16},                     \\
     .irq_num = scb_{SCB}_interrupt_IRQn,     \\
     .callback = (void*)spi{id}_isr,          \\
     .event_callback = (void*)spi{id}_event_isr,          \\
@@ -382,7 +392,8 @@ SPIBus spibus{id}(spi_info{id});        \\
 void spi{id}_isr(){{spibus{id}.spi_isr();}} \\
 void spi{id}_event_isr(uint32_t events){{spibus{id}.spi_event_isr(events);}}
 '''.format(SCB=spidata['SCB'], id=spidata['id'], DIV=spidata['DIVIDER'], PRESCALER=spidata['prediv'],
-             CLOCK_DIV=spidata.get('clock_div', 0), mode = spidata['mode']))
+             CLOCK_DIV=spidata.get('clock_div', 0), mode = spidata['mode'],
+             DIV16=1 if spidata.get('div16', 0) else 0))
 
 
 

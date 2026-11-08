@@ -33,6 +33,9 @@ public:
     bool init();
     bool deinit();
 
+    // which PERI_PCLK divider pool hwdef asked for (8 or 16 bit)
+    cy_en_divider_types_t divider_type() const;
+
     bool transfer(uint8_t address, const uint8_t *send, uint8_t *recv, uint32_t len);
 
     /*
