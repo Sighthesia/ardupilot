@@ -169,6 +169,8 @@ public:
         uint32_t sccb_write_chip_ctrl;
         uint32_t sccb_readback_row_size;
         uint32_t sccb_readback_col_size;
+        uint32_t sccb_write_read_mode;
+        uint32_t sccb_readback_read_mode;
         uint32_t sccb_id_ok_after_reset;
         uint32_t sccb_id_after_reset;
 

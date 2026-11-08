@@ -105,6 +105,20 @@ constexpr uint8_t REG_CHIP_CONTROL = 0x07;
 constexpr uint8_t REG_SENSOR_MODE = 0x1B;
 constexpr uint8_t REG_READ_MODE = 0x0D;
 
+/*
+  R0x0D value that yields the lowest PIXCLK. Datasheet p.27-28:
+    bit0 = row bin 2      (halves rows, frame rate x2)
+    bit1 = row bin 4      (quarters rows, frame rate x4)
+    bit2 = column bin 2   (PIXCLK / 2)
+    bit3 = column bin 4   (PIXCLK / 4, the slowest available)
+    bit4 = row flip, bit5 = column flip (must stay 0)
+
+  0x0B = column bin 4 | row bin 4 | row bin 2, so PIXCLK is one quarter of the
+  26.66 MHz master clock (6.67 MHz) and the row count is one quarter, which
+  also raises the frame rate.
+ */
+constexpr uint16_t REG_READ_MODE_SLOWEST_PCLK = 0x000B;
+
 /* Half-period of one SCCB bit. The reference driver uses 400 loop counts. */
 constexpr uint32_t SCCB_HALF_PERIOD_US = 5;
 
@@ -649,10 +663,32 @@ void Infineon::MT9V034Capture::run_probe()
             (void)sccb_write_reg16(0xAE, 0x0014);
             (void)sccb_write_reg16(0xAF, 0x0101);
             (void)sccb_write_reg16(0xAD, 0x0000);
-            r.sccb_write_chip_ctrl = 1;
 
-            /* Lock the module again so it does not accept stray writes. */
-            (void)sccb_write_reg16(REG_UNLOCK, 0xDEAD);
+            /*
+              Read mode: the lowest PIXCLK the sensor can produce.
+
+              Datasheet p.27-28: PIXCLK is a nominally inverted copy of
+              SYSCLK (26.66 MHz default), and column binning 2 or 4
+              (R0x0D bit 2 or bit 3) slows it to one half or one quarter:
+
+                bit2 -> PIXCLK 13.33 MHz
+                bit3 -> PIXCLK  6.67 MHz   <- lowest available
+
+              Row binning (bit 0 or bit 1) does not change PIXCLK; it halves
+              or quarters the row count and raises the frame rate by 2x or
+              4x. Bits 4 and 5 are row and column flip and must stay 0.
+
+              0x000B = column bin 4 | row bin 4 | row bin 2.
+              The earlier value 0x0300 left bits 2 and 3 clear, so PIXCLK
+              stayed at the full master clock.
+             */
+            const bool read_mode_ok =
+                sccb_write_reg16(REG_READ_MODE, REG_READ_MODE_SLOWEST_PCLK) ? 1UL : 0UL;
+            r.sccb_write_read_mode = read_mode_ok ? 1UL : 0UL;
+
+            /* Lock only the read-mode registers, as the datasheet describes. */
+            (void)sccb_write_reg16(REG_UNLOCK, 0xDEAF);
+            r.sccb_write_chip_ctrl = 1;
         }
 
         /* Read the window back so a silently ignored write is visible. */
@@ -667,6 +703,11 @@ void Infineon::MT9V034Capture::run_probe()
         (void)sccb_read_reg16(REG_COL_SIZE, rb_col);
         r.sccb_readback_row_size = rb_row;
         r.sccb_readback_col_size = rb_col;
+
+        /* Read the read-mode register back to prove the binning took. */
+        uint16_t rb_mode = 0;
+        (void)sccb_read_reg16(REG_READ_MODE, rb_mode);
+        r.sccb_readback_read_mode = rb_mode;
 
         /*
           Bus idle self-check. With both lines released and nothing driving
