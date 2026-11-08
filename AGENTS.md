@@ -624,3 +624,94 @@ first entry is 1.
 A group carrying `AP_PARAM_FLAG_ENABLE` (here `WIFIENABLE`) hides all of its
 children until it is set to 1, so enable it first or every child write is
 rejected with no obvious reason.
+
+## MT9V034 camera: SCCB works, PCLK cannot reach a TCPWM counter
+
+### What is verified
+
+- SCCB (the camera's I2C-like control bus) is bit-banged on P17.1 = SCL and
+  P17.2 = SDA. The slave is at 7-bit address **0x5C**.
+- `sccb_write_byte()` puts its argument on the wire unchanged, so the address
+  constant must already be shifted. Writing `0x5C` into a call that shifts
+  again sends the wrong address; the earlier `0x2E` value was equally wrong.
+  An address scan over all 7-bit addresses found exactly one responder and is
+  what settled this.
+- On this part `CY_GPIO_DM_PULLUP` only lets the internal pull-up act while
+  the pin's OUT bit is 1. Releasing an SCCB line by changing CFG alone leaves
+  OUT at 0, so SDA reads low for the whole transfer, every read bit comes back
+  0, and the ninth-clock sample looks like an ACK. `sccb_sda_release()` and
+  `sccb_scl_release()` must therefore also set OUT.
+- The module is **not** a bare MT9V034 register map. A 16-bit register write
+  is two separate transactions: high byte to the register, low byte to
+  **0xF0**. `0xFE = 0xBEEF` unlocks before a configuration block and
+  `0xFE = 0xDEAF` locks only the read-mode registers afterwards. Without the
+  unlock the module acknowledges writes and discards them.
+- With the module protocol in place the sensor configures correctly and reads
+  back exactly what was written: row size 120, column size 188, read mode
+  `0x000B`, horizontal blanking 516, shutter 120, chip ID `0x1324` after the
+  soft reset.
+
+### Lowest PCLK
+
+Datasheet p.27-28: PIXCLK is a nominally inverted copy of SYSCLK (26.66 MHz
+default), and column binning 2 or 4 (`R0x0D` bit 2 or bit 3) slows it to one
+half or one quarter. Row binning (bit 0/1) does not change PIXCLK but halves
+or quarters the row count and raises the frame rate. Bits 4 and 5 are row and
+column flip.
+
+`R0x0D = 0x000B` gives column bin 4 (PIXCLK 6.67 MHz, the slowest available)
+plus row bin 4 and row bin 2. This is confirmed on hardware: P6.5 carries a
+6.67 MHz waveform.
+
+### P6.5 does reach the pin, but not any counter
+
+Measured with the sensor configured and PCLK at 6.67 MHz:
+
+- `PRT6.IN` bit 5 toggles between 0 and 1 with HSIOM left at 10, so the pixel
+  clock really is present on the pin.
+- A full sweep of all **256** `COUNT_SEL` values leaves TCPWM0 counter 6 at
+  zero. The counter itself is proven alive by a logic-1 self-test (20024
+  counts) and by a counter-40 control running through the same sequence
+  (3392 -> 6814).
+
+So the pin is fine and the counter is fine; the one-to-one count input
+`tr_one_cnt_in[6]` is what does not work. Note the SDK's
+`CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2` gives 11 for n = 6,
+but `TCPWM_TR_ONE_CNT_NR` is 3 while the package pin map lists
+`tr_one_cnt_in` indices up to 1558, so the macro addresses `tr_all_cnt_in[9]`
+instead. `tr_one_cnt_in[]` also appears only as a trigger-matrix *destination*
+in `xmc7100_config.h` (72 entries, none as a source), so it cannot be routed
+through `Cy_TrigMux_Connect` either.
+
+### Two measurement traps that produced false results
+
+- **TCPWM counter mode never starts a counter on this part.**
+  `Cy_TCPWM_Counter_Init()` + `Enable()` leaves CTRL with ENABLED set and the
+  counter frozen, for every counter tried including ones no driver owns. The
+  same counter configured with `Cy_TCPWM_PWM_Init()` runs immediately. All
+  probe counters now use PWM mode.
+- **Only dividers 0..7 exist in this PERI clock group.** Writes to
+  `DIV_8_CTL[8]` and above read back as zero. Divider 6 also produced a frozen
+  counter while divider 7 worked, so the probe uses 7.
+  `Cy_SysClk_PeriPclkAssignDivider()` only writes `CLOCK_CTL`; the divider's
+  own `DIV_8_CTL` EN bit must be set separately.
+
+### Frame valid never pulses
+
+P6.6 (FRAME_VALID) sits high permanently, confirmed with a scope across about
+seven frame periods, even with every datasheet-recommended register applied
+(`R0x20`/`R0x13`/`R0x24`/`R0x2B`/`R0x2F`, vertical blanking 4, horizontal
+blanking 516, shutter 120). PCLK runs at 6.67 MHz and P18 shows activity, so
+the sensor is streaming; only FV is missing.
+
+The MT9V034 output-enable pin (28) and STANDBY pin (33) are not routed on
+this module's FPC connector, so neither explains it. With FV unavailable, a
+frame boundary has to be inferred from PCLK counting rather than from P6.6.
+
+### Probe report
+
+`Tools/scripts/ululu_camera_probe.py` reads `Infineon::MT9V034Capture::_report`
+over SWD. Keep its `FIELDS` list in step with the `Report` struct - a missing
+entry shifts every later field and the script reports nonsense instead of
+failing. `run_probe()` runs after `scheduler->init()`, so the tick and the
+peripheral clocks are already running when it measures.
