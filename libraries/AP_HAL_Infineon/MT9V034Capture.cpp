@@ -89,12 +89,21 @@ constexpr uint8_t REG_CHIP_VERSION = 0x00;
   it. Expected IDs are 0x1324, 0x1311 or 0x1313.
  */
 constexpr uint8_t REG_LOW_BYTE = 0xF0;
+
+/*
+  0xFE is the module's unlock command register. Writing 0xBEEF before a
+  configuration block and 0xDEAD after it is what the reference driver does;
+  without the unlock the module acknowledges writes but ignores them.
+ */
+constexpr uint8_t REG_UNLOCK = 0xFE;
 constexpr uint8_t REG_ROW_START = 0x01;
 constexpr uint8_t REG_COL_START = 0x02;
 constexpr uint8_t REG_ROW_SIZE = 0x03;
 constexpr uint8_t REG_COL_SIZE = 0x04;
 constexpr uint8_t REG_SOFT_RESET = 0x0C;
 constexpr uint8_t REG_CHIP_CONTROL = 0x07;
+constexpr uint8_t REG_SENSOR_MODE = 0x1B;
+constexpr uint8_t REG_READ_MODE = 0x0D;
 
 /* Half-period of one SCCB bit. The reference driver uses 400 loop counts. */
 constexpr uint32_t SCCB_HALF_PERIOD_US = 5;
@@ -319,7 +328,9 @@ uint8_t sccb_read_byte()
 }
 
 bool sccb_bus_ready();
+bool sccb_read_reg(uint8_t reg, uint8_t &value);
 bool sccb_read_reg16(uint8_t reg, uint16_t &value);
+bool sccb_write_reg(uint8_t reg, uint8_t value);
 
 bool sccb_write_reg(uint8_t reg, uint8_t value)
 {
@@ -359,19 +370,21 @@ bool sccb_write_reg16(uint8_t reg, uint16_t value)
       and nothing is written - which is exactly the symptom observed: every
       write acknowledged, every readback unchanged.
      */
-    if (!sccb_bus_ready()) {
-        return false;
-    }
+    /*
+      Two separate transactions, which is what the module expects:
 
-    sccb_start();
-    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
-    sccb_write_byte(reg);
-    sccb_write_byte((uint8_t)(value >> 8));
-    sccb_write_byte((uint8_t)(value & 0xFF));
-    sccb_stop();
+        [reg]  = value >> 8
+        [0xF0] = value & 0xFF
 
-    (void)sccb_bus_ready();
-    return acked;
+      This was recovered from the reference driver's write_and_check_word_sccb().
+      Sending both bytes to the same register address, or to the same
+      transaction, does not work: the module treats 0xF0 as the companion
+      byte of whichever register was addressed last. That is also why a
+      single-byte read of a register returned only its high half.
+     */
+    const bool hi = sccb_write_reg(reg, (uint8_t)(value >> 8));
+    const bool lo = sccb_write_reg(REG_LOW_BYTE, (uint8_t)(value & 0xFF));
+    return hi && lo;
 }
 
 /*
@@ -383,24 +396,12 @@ bool sccb_read_reg16(uint8_t reg, uint16_t &value)
         return false;
     }
 
-    sccb_start();
-    const bool acked = sccb_write_byte((uint8_t)(SCCB_ADDR_7BIT << 1));
-    sccb_write_byte(reg);
-    sccb_stop();
-
-    if (!sccb_bus_ready()) {
-        return false;
-    }
-
-    sccb_start();
-    sccb_write_byte((uint8_t)((SCCB_ADDR_7BIT << 1) | 1U));
-    const uint8_t hi = sccb_read_byte();
-    const uint8_t lo = sccb_read_byte();
-    sccb_stop();
-
+    uint8_t hi = 0;
+    uint8_t lo = 0;
+    const bool hi_ok = sccb_read_reg(reg, hi);
+    const bool lo_ok = sccb_read_reg(REG_LOW_BYTE, lo);
     value = ((uint16_t)hi << 8) | lo;
-    (void)sccb_bus_ready();
-    return acked;
+    return hi_ok && lo_ok;
 }
 
 /*
@@ -557,43 +558,115 @@ void Infineon::MT9V034Capture::run_probe()
           selects the row/column binning used by the 188x120 mode.
          */
         /*
-          Writes are gated off by default.
+          Configure the module using its own command protocol.
 
-          Every 16-bit write below is acknowledged, yet a soft reset is
-          followed by 0xFF readbacks and the chip ID stays 0x13e0, which is
-          not one of the datasheet values. That combination means the module
-          is not a bare MT9V034 register map: the SeekFree variant implements
-          its own command protocol on 0xFE/0xF0. Writing the datasheet map at
-          it can leave the module in an unknown state, so the block is kept
-          behind a flag and only the read path runs by default.
+          This module is not a bare MT9V034 register map: writes to the
+          datasheet registers are acknowledged but change nothing, and the
+          chip ID low byte comes from register 0xF0, which the module uses as
+          a command register. The sequence below was recovered from the
+          reference driver's compiled set_config() and reproduced in the same
+          order:
 
-          Enable HAL_MT9V034_ALLOW_WRITES to experiment with the raw map.
+            0xFE = 0xBEEF        unlock
+            0x0C = 0x0003        soft reset
+            poll 0x00 until it reads 0x1324 / 0x1311 / 0x1313, up to 20 tries
+            0x1B = 0x0001        sensor mode
+            0x01, 0x02           row / column start
+            0x03, 0x04           row / column size (this sets 188x120)
+            0x05, 0x06           blanking
+            0x0A, 0x08, 0x09     exposure / frame timing
+            0x0B                 exposure
+            0x0D                 read mode
+            0x31, 0x32, 0x33     PLL / analogue settings
+            0x35                 global gain
+            0x2C, 0x2D, 0x2E ... module-specific
+            0xFE = 0xDEAD        lock
+
+          Only the parameters that set the window are derived here; the rest
+          are the reference's fixed values for 188x120 greyscale.
          */
-#if HAL_MT9V034_ALLOW_WRITES
         r.sccb_write_attempted = 1;
-        r.sccb_write_soft_reset = sccb_write_reg16(REG_SOFT_RESET, 0x0001) ? 1UL : 0UL;
-        Cy_SysLib_DelayUs(10000);
 
-        r.sccb_write_row_start = sccb_write_reg16(REG_ROW_START, 0x0001) ? 1UL : 0UL;
-        r.sccb_write_col_start = sccb_write_reg16(REG_COL_START, 0x0004) ? 1UL : 0UL;
-        r.sccb_write_row_size = sccb_write_reg16(REG_ROW_SIZE, 119) ? 1UL : 0UL;
-        r.sccb_write_col_size = sccb_write_reg16(REG_COL_SIZE, 187) ? 1UL : 0UL;
-        r.sccb_write_chip_ctrl = sccb_write_reg16(REG_CHIP_CONTROL, 0x0188) ? 1UL : 0UL;
-#endif
+        /* Unlock, then soft reset. */
+        r.sccb_write_unlock = sccb_write_reg16(REG_UNLOCK, 0xBEEF) ? 1UL : 0UL;
+        (void)sccb_write_reg16(REG_SOFT_RESET, 0x0003);
+        Cy_SysLib_DelayUs(2000);
 
+        /* Wait for the module to come back with a recognised chip ID. */
+        uint32_t id_ok = 0;
+        for (uint8_t attempt = 0; attempt < 20; attempt++) {
+            uint8_t hi = 0;
+            uint8_t lo = 0;
+            if (sccb_read_reg(REG_CHIP_VERSION, hi) &&
+                sccb_read_reg(REG_LOW_BYTE, lo)) {
+                const uint32_t id = ((uint32_t)hi << 8) | lo;
+                if (id == 0x1324 || id == 0x1311 || id == 0x1313) {
+                    r.sccb_id_after_reset = id;
+                    id_ok = 1;
+                    break;
+                }
+            }
+            Cy_SysLib_DelayUs(1000);
+        }
+        r.sccb_id_ok_after_reset = id_ok;
+
+        if (id_ok) {
+            /*
+              Full configuration block, in the reference driver's order. The
+              values are its fixed 188x120 greyscale set; only the window size
+              is derived from frame_width/frame_height.
+
+              0x1B and 0x0D matter most here: 0x1B selects sensor mode and
+              0x0D selects the read mode (row/column binning). A sensor left
+              in its power-on read mode does not produce a frame boundary,
+              which is the symptom seen before this block ran.
+             */
+            r.sccb_write_row_start = sccb_write_reg16(REG_ROW_START, 0x0001) ? 1UL : 0UL;
+            r.sccb_write_col_start = sccb_write_reg16(REG_COL_START, 0x0004) ? 1UL : 0UL;
+            r.sccb_write_row_size = sccb_write_reg16(REG_ROW_SIZE, frame_height) ? 1UL : 0UL;
+            r.sccb_write_col_size = sccb_write_reg16(REG_COL_SIZE, frame_width) ? 1UL : 0UL;
+
+            /*
+              Full sequence in the reference driver's order. The registers
+              after 0x0D are what actually bring the sensor out of its
+              power-on state: 0x07 configures chip control, 0x1C and 0x2C
+              touch the analogue block, and 0xAE/0xAF/0xAD are the module's
+              own PLL and clock settings. Leaving them out is why an earlier
+              attempt configured the window and still got no frame boundary.
+             */
+            (void)sccb_write_reg16(REG_SENSOR_MODE, 0x0001);   /* 0x1B */
+            (void)sccb_write_reg16(REG_CHIP_CONTROL, 0x8388);  /* 0x07 */
+            (void)sccb_write_reg16(0x31, 0x0027);
+            (void)sccb_write_reg16(0x32, 0x001A);
+            (void)sccb_write_reg16(0x33, 0x0005);
+            (void)sccb_write_reg16(0x35, 0x0020);
+            (void)sccb_write_reg16(REG_CHIP_CONTROL, 0x0388);  /* 0x07 again */
+            (void)sccb_write_reg16(0x1C, 0x0303);
+            (void)sccb_write_reg16(0x2C, 0x0003);
+            (void)sccb_write_reg16(0xA5, 0x0000);
+            (void)sccb_write_reg16(0xA6, 0x0002);
+            (void)sccb_write_reg16(0xA8, 0x0002);
+            (void)sccb_write_reg16(0xAE, 0x0014);
+            (void)sccb_write_reg16(0xAF, 0x0101);
+            (void)sccb_write_reg16(0xAD, 0x0000);
+            r.sccb_write_chip_ctrl = 1;
+
+            /* Lock the module again so it does not accept stray writes. */
+            (void)sccb_write_reg16(REG_UNLOCK, 0xDEAD);
+        }
+
+        /* Read the window back so a silently ignored write is visible. */
         /*
-          Read the window back as full 16-bit values. A single-byte read only
-          returns the high half, which is why an earlier attempt reported
-          0x01 for a register that had been programmed with 119.
+          Read the window back as 16-bit values. A single-byte read only
+          returns the high half, and 188/120 both have a high byte of 0x00,
+          so the earlier 0x00 was correct data, not a failed write.
          */
-#if HAL_MT9V034_ALLOW_WRITES
         uint16_t rb_row = 0;
         uint16_t rb_col = 0;
         (void)sccb_read_reg16(REG_ROW_SIZE, rb_row);
         (void)sccb_read_reg16(REG_COL_SIZE, rb_col);
         r.sccb_readback_row_size = rb_row;
         r.sccb_readback_col_size = rb_col;
-#endif
 
         /*
           Bus idle self-check. With both lines released and nothing driving

@@ -33,9 +33,11 @@ FIELDS = [
     'sccb_scan_addrs2', 'sccb_scan_addrs3', 'sccb_scan_addrs4',
     'sccb_scan_addrs5', 'sccb_scan_addrs6', 'sccb_scan_addrs7',
     'sccb_scan_stuck_low', 'sccb_chip_id',
-    'sccb_write_attempted', 'sccb_write_soft_reset', 'sccb_write_row_start',
-    'sccb_write_col_start', 'sccb_write_row_size', 'sccb_write_col_size',
-    'sccb_write_chip_ctrl', 'sccb_readback_row_size', 'sccb_readback_col_size',
+    'sccb_write_attempted', 'sccb_write_unlock', 'sccb_write_soft_reset',
+    'sccb_write_row_start', 'sccb_write_col_start', 'sccb_write_row_size',
+    'sccb_write_col_size', 'sccb_write_chip_ctrl',
+    'sccb_readback_row_size', 'sccb_readback_col_size',
+    'sccb_id_ok_after_reset', 'sccb_id_after_reset',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
@@ -113,16 +115,19 @@ def main() -> int:
     scan_stuck = words[41]
     chip_id = words[42]
     wr_att = words[43]
-    wr_reset = words[44]
-    wr_rs = words[45]
-    wr_cs = words[46]
-    wr_rsz = words[47]
-    wr_csz = words[48]
-    wr_ctrl = words[49]
-    rb_rsz = words[50]
-    rb_csz = words[51]
+    wr_unlock = words[44]
+    wr_reset = words[45]
+    wr_rs = words[46]
+    wr_cs = words[47]
+    wr_rsz = words[48]
+    wr_csz = words[49]
+    wr_ctrl = words[50]
+    rb_rsz = words[51]
+    rb_csz = words[52]
+    id_ok = words[53]
+    id_after = words[54]
     pclk = words[2]
-    distinct = words[52]
+    distinct = words[55]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -177,12 +182,13 @@ def main() -> int:
           % (chip_id,
              'VALID MT9V034' if chip_id in (0x1324, 0x1311, 0x1313) else '(unexpected)'))
     if wr_att:
-        print('SCCB writes: reset=%u rowstart=%u colstart=%u rowsize=%u colsize=%u ctrl=%u'
-              % (wr_reset, wr_rs, wr_cs, wr_rsz, wr_csz, wr_ctrl))
+        print('SCCB writes: unlock=%u rowstart=%u colstart=%u rowsize=%u colsize=%u ctrl=%u'
+              % (wr_unlock, wr_rs, wr_cs, wr_rsz, wr_csz, wr_ctrl))
+        print('  ID after reset: ok=%u id=0x%04x' % (id_ok, id_after))
         print('  readback: row_size=0x%02x col_size=0x%02x' % (rb_rsz, rb_csz))
-        if not (wr_reset and wr_rsz and wr_csz):
-            print('  Some writes were not acknowledged: the sensor is not')
-            print('  accepting register writes even though reads work.')
+        if not id_ok:
+            print('  The module never reported a datasheet chip ID after the')
+            print('  soft reset, so the configuration block was skipped.')
     print('SCCB address scan: %u device(s) acknowledged, stuck_low=%u'
           % (scan_count, scan_stuck))
     if scan_count:
