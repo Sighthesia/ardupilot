@@ -28,6 +28,7 @@ FIELDS = [
     'sccb_addr_acked', 'sccb_chip_version', 'sccb_row_start',
     'sccb_version_reread', 'sccb_col_start', 'sccb_row_size',
     'sccb_idle_scl', 'sccb_idle_sda',
+    'count_sel_hits', 'count_sel_hit_mask', 'count_sel_first_hit',
     'port18_distinct', 'pclk_at_vsy_low', 'pclk_at_vsy_high',
 ]
 
@@ -97,8 +98,11 @@ def main() -> int:
     sccb_rowsz = words[26]
     sccb_scl = words[27]
     sccb_sda = words[28]
+    sweep_hits = words[29]
+    sweep_mask = words[30]
+    sweep_first = words[31]
     pclk = words[2]
-    distinct = words[29]
+    distinct = words[32]
 
     print()
     print('selftest: init_status=%u ctrl=0x%08x count=%u count_long=%u'
@@ -138,13 +142,26 @@ def main() -> int:
     else:
         print('  No ACK at 0x5C. Check P17.1/P17.2 wiring, sensor power and')
         print('  that both lines idle high through their pull-ups.')
+    # vsy_levels is a bitmask: bit0 = a low was seen, bit1 = a high was seen.
+    # Only 3 means the line actually toggled; 1 or 2 means it sat still.
     print('VSY levels seen (bit0=low, bit1=high): %u' % vsy_levels)
-    if vsy_levels == 2:
-        print('  VSY toggles, so the sensor is producing frames.')
+    if vsy_levels == 3:
+        print('  VSY toggled, so the sensor is producing frames.')
+    elif vsy_levels == 2:
+        print('  VSY sat HIGH the whole window: no frame boundary was seen.')
+    elif vsy_levels == 1:
+        print('  VSY sat LOW the whole window: no frame boundary was seen.')
     else:
-        print('  VSY never toggled: the sensor is not streaming. It has not')
-        print('  been configured over SCCB (P17.1/P17.2) yet, so no PCLK is')
-        print('  expected and a zero count says nothing about P6.5.')
+        print('  VSY was never sampled.')
+    print('COUNT_SEL sweep: hits=%u mask=0x%08x first=%s'
+          % (sweep_hits, sweep_mask,
+             'none' if sweep_first == 0xFFFFFFFF else str(sweep_first)))
+    if sweep_first != 0xFFFFFFFF:
+        print('  COUNT_SEL=%u is the encoding that makes counter 6 count PCLK.'
+              % sweep_first)
+    elif pclk == 0:
+        print('  No COUNT_SEL encoding counts: either PCLK is absent at the')
+        print('  pin, or counter 6 has no route from tr_one_cnt_in[6].')
     print('PCLK edges counted over the 20 ms window: %u' % pclk)
     print('distinct byte values seen on P18: %u' % distinct)
     if pclk:

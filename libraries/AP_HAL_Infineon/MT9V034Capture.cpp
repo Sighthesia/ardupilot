@@ -99,7 +99,18 @@ constexpr uint32_t HSIOM_P6_5_TCPWM_IN6 = 10;
   rather than hard-coded so a part with a different TCPWM_TR_ONE_CNT_NR
   cannot silently break it.
  */
-constexpr uint32_t COUNT_SEL_ONE_CNT_IN6 = TCPWM_COUNTER + TCPWM_TR_ONE_CNT_NR + 2;
+/*
+  COUNT_SEL for the pin's dedicated one-to-one input.
+
+  The SDK says CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2, which
+  gives 11 for n = 6. That is wrong for this part: TCPWM_TR_ONE_CNT_NR is 3,
+  yet the package pin map lists tr_one_cnt_in indices up to 1558, so the macro
+  badly under-reports the hardware and its value addresses tr_all_cnt_in[9]
+  instead of the dedicated input. The probe therefore sweeps COUNT_SEL over
+  the whole 8-bit field and reports which values actually count PCLK, rather
+  than trusting one encoding.
+ */
+constexpr uint32_t COUNT_SEL_SWEEP_MAX = 256;
 
 constexpr uint32_t PROBE_WINDOW_US = 20000;   // 20 ms, bounded
 constexpr uint32_t SELFTEST_WINDOW_US = 200;
@@ -323,6 +334,7 @@ Infineon::MT9V034Capture::Report Infineon::MT9V034Capture::_report;
 void Infineon::MT9V034Capture::run_probe()
 {
     Report &r = _report;
+    r.count_sel_first_hit = 0xFFFFFFFFUL;
 
     /*
       Give counter 6 a clock before touching it. Without a clock the counter
@@ -570,7 +582,7 @@ void Infineon::MT9V034Capture::run_probe()
             .killInputMode = CY_TCPWM_INPUT_RISINGEDGE,
             .killInput = CY_TCPWM_INPUT_0,
             .countInputMode = CY_TCPWM_INPUT_RISINGEDGE,
-            .countInput = COUNT_SEL_ONE_CNT_IN6,
+            .countInput = 2U,   /* tr_all_cnt_in[0]; the sweep below finds the real one */
             .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
             .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
         };
@@ -618,6 +630,68 @@ void Infineon::MT9V034Capture::run_probe()
         r.tcpwm_period = TCPWM_GRP_CNT_PERIOD(TCPWM0, 0, TCPWM_COUNTER);
 
         Cy_TCPWM_PWM_Disable(TCPWM0, TCPWM_COUNTER);
+
+        /*
+          COUNT_SEL sweep against the real PCLK.
+
+          P6.5 is routed to tr_one_cnt_in[6] by HSIOM, but the SDK's
+          CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2 encodes 11 for
+          n = 6, and TCPWM_TR_ONE_CNT_NR is 3 while the package pin map lists
+          tr_one_cnt_in indices up to 1558. The macro therefore cannot express
+          this input, so sweep every 8-bit COUNT_SEL value and record which
+          ones count while PCLK is actually toggling.
+
+          Nothing here touches P6.5's HSIOM, so the pin keeps feeding the
+          trigger matrix throughout.
+         */
+        uint32_t sweep_hits = 0;
+        for (uint32_t sel = 0; sel < COUNT_SEL_SWEEP_MAX; sel++) {
+            const cy_stc_tcpwm_pwm_config_t sweep_cfg = {
+                .pwmMode = CY_TCPWM_PWM_MODE_PWM,
+                .clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1,
+                .pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN,
+                .deadTimeClocks = 0,
+                .runMode = CY_TCPWM_PWM_CONTINUOUS,
+                .period0 = 0xFFFF,
+                .period1 = 0,
+                .enablePeriodSwap = false,
+                .compare0 = 0x8000,
+                .compare1 = 0,
+                .enableCompareSwap = false,
+                .interruptSources = CY_TCPWM_INT_NONE,
+                .invertPWMOut = CY_TCPWM_PWM_INVERT_DISABLE,
+                .invertPWMOutN = CY_TCPWM_PWM_INVERT_DISABLE,
+                .killMode = CY_TCPWM_PWM_STOP_ON_KILL,
+                .swapInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+                .swapInput = CY_TCPWM_INPUT_0,
+                .reloadInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+                .reloadInput = CY_TCPWM_INPUT_0,
+                .startInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+                .startInput = CY_TCPWM_INPUT_0,
+                .killInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+                .killInput = CY_TCPWM_INPUT_0,
+                .countInputMode = CY_TCPWM_INPUT_RISINGEDGE,
+                .countInput = sel,
+                .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+                .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+            };
+            (void)Cy_TCPWM_PWM_Init(TCPWM0, TCPWM_COUNTER, &sweep_cfg);
+            Cy_TCPWM_PWM_Enable(TCPWM0, TCPWM_COUNTER);
+            Cy_TCPWM_TriggerStart_Single(TCPWM0, TCPWM_COUNTER);
+            Cy_SysLib_DelayUs(300);
+            if (Cy_TCPWM_Counter_GetCounter(TCPWM0, TCPWM_COUNTER) != 0) {
+                if (sweep_hits < 32) {
+                    sweep_hits++;
+                }
+                r.count_sel_first_hit = (r.count_sel_first_hit == 0xFFFFFFFFUL)
+                                      ? sel : r.count_sel_first_hit;
+                if (sel < 32) {
+                    r.count_sel_hit_mask |= (1UL << sel);
+                }
+            }
+            Cy_TCPWM_PWM_Disable(TCPWM0, TCPWM_COUNTER);
+        }
+        r.count_sel_hits = sweep_hits;
     }
 
     r.vsy_level = (*(volatile uint32_t *)(PRT6 + PRT_IN_OFS) >> VSY_PIN) & 1U;

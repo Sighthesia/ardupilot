@@ -122,6 +122,18 @@ public:
         uint32_t sccb_idle_sda;
 
         /*
+          COUNT_SEL sweep against the real PCLK. count_sel_hits counts how many
+          of the 256 encodings made the counter advance, count_sel_hit_mask
+          records which of the first 32 did, and count_sel_first_hit is the
+          first working encoding (0xFFFFFFFF when none worked). The SDK's
+          CY_TCPWM_INPUT_TRIG() cannot express tr_one_cnt_in[6] on this part,
+          so the encoding has to be found empirically.
+         */
+        uint32_t count_sel_hits;
+        uint32_t count_sel_hit_mask;
+        uint32_t count_sel_first_hit;
+
+        /*
           Number of distinct values seen on P18 while VSY was low, and the
           PCLK-derived counter sampled on each VSY edge. These are the only
           fields that can show real camera activity.
