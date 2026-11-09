@@ -66,6 +66,7 @@
 #include <AP_LTM_Telem/AP_LTM_Telem.h>       // AP_LTM_TELEM_ENABLED
 #include <AP_Hott_Telem/AP_Hott_Telem.h>     // HAL_HOTT_TELEM_ENABLED
 #include <AP_AM32Kiss/AP_AM32Kiss_config.h>  // AP_AM32KISS_ENABLED
+#include <AP_ESCBase/AP_ESCBase_config.h>
 
 /*
   returns true if handling for the given serial protocol is compiled into this
@@ -113,6 +114,7 @@ constexpr bool serial_protocol_compiled_in(AP_SerialManager::SerialProtocol p)
         (p != AP_SerialManager::SerialProtocol_Winch            || (AP_WINCH_ENABLED)) &&
         (p != AP_SerialManager::SerialProtocol_WindVane         || (AP_WINDVANE_ENABLED)) &&
         (p != AP_SerialManager::SerialProtocol_AM32Kiss         || (AP_AM32KISS_ENABLED)) &&
+        (p != AP_SerialManager::SerialProtocol_ESCBase          || (AP_ESCBASE_ENABLED)) &&
         true;
 }
 

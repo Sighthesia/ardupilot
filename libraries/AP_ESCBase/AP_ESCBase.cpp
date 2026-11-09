@@ -1,0 +1,232 @@
+/*
+ * Output mapping and ESC telemetry integration follow ArduPilot's AM32Kiss
+ * and FETtecOneWire drivers: https://github.com/ArduPilot/ardupilot
+ */
+#include "AP_ESCBase.h"
+
+#if AP_ESCBASE_ENABLED
+#include <AP_SerialManager/AP_SerialManager.h>
+#include <SRV_Channel/SRV_Channel.h>
+#include <GCS_MAVLink/GCS.h>
+
+extern const AP_HAL::HAL &hal;
+
+const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
+    // @Param: POLL
+    // @DisplayName: ESC Bus telemetry polling
+    // @Description: Enable only after verifying peer UART timing and removing the R30 TX/RX bridge. The existing AI8051U peer cannot meet the standard reply window. Control output remains enabled with polling disabled.
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Advanced
+    AP_GROUPINFO("POLL", 1, AP_ESCBase, _poll, 0),
+
+    // @Param: POLES
+    // @DisplayName: ESC Bus motor poles
+    // @Description: Number of magnetic motor poles, shared by all six nodes. Zero disables RPM publication. Must be even. Set while disarmed.
+    // @Range: 0 100
+    // @User: Advanced
+    AP_GROUPINFO("POLES", 2, AP_ESCBase, _poles, 0),
+
+    // @Param: CAPS
+    // @DisplayName: ESC Bus sensor capabilities
+    // @Description: Explicitly verified sensor capabilities shared by all nodes. No fields are assumed present without configuration because the existing peer does not provide NODE_INFO. Set while disarmed.
+    // @Bitmask: 4:Current,5:Voltage,6:Temperature
+    // @User: Advanced
+    AP_GROUPINFO("CAPS", 3, AP_ESCBase, _caps, 0),
+    AP_GROUPEND
+};
+
+AP_ESCBase::AP_ESCBase()
+{
+    AP_Param::setup_object_defaults(this, var_info);
+}
+
+bool AP_ESCBase::permitted() const
+{
+    return hal.util->get_soft_armed() &&
+           hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED &&
+           !SRV_Channels::get_emergency_stop();
+}
+
+void AP_ESCBase::stop_outputs()
+{
+    WITH_SEMAPHORE(_sem);
+    _snapshot.permitted = false;
+    memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
+    _suppress_push = true;
+}
+
+void AP_ESCBase::update()
+{
+    if (!_attempted) {
+        _uart = AP::serialmanager().find_serial(AP_SerialManager::SerialProtocol_ESCBase, 0);
+        if (_uart == nullptr) {
+            return;
+        }
+        _attempted = true;
+        uint32_t motor_mask = 0;
+        for (uint8_t i = 0; i < ESCBus::NODE_COUNT; i++) {
+            motor_mask |= SRV_Channels::get_output_channel_mask(SRV_Channels::get_motor_function(i));
+        }
+        if (motor_mask) {
+            SRV_Channels::set_digital_outputs(motor_mask, 0);
+        }
+        if (!hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_ESCBase::thread, void),
+                                           "ESC Bus", 2048, AP_HAL::Scheduler::PRIORITY_TIMER, 0)) {
+            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "ESC Bus: thread creation failed");
+            return;
+        }
+    }
+    if (_uart == nullptr) {
+        return;
+    }
+
+    ESCBus::Snapshot next;
+    next.produced_us = AP_HAL::micros();
+    next.generation = ++_generation;
+    if (next.generation == 0) {
+        next.generation = ++_generation;
+    }
+    next.permitted = permitted();
+    // Keep the configuration stable while armed; worker receives one coherent copy.
+    {
+        WITH_SEMAPHORE(_sem);
+        next.poll = _snapshot.poll;
+        next.poles = _snapshot.poles;
+        next.caps = _snapshot.caps;
+    }
+    if (!hal.util->get_soft_armed()) {
+        next.poll = _poll.get() == 1;
+        const int8_t poles = _poles.get();
+        next.poles = poles >= 2 && poles <= 100 && (poles % 2) == 0 ? poles : 0;
+        next.caps = uint16_t(_caps.get()) & 0x70;
+    }
+    bool have_output = false;
+    for (uint8_t i = 0; i < ESCBus::NODE_COUNT; i++) {
+        uint8_t channel;
+        uint16_t pwm;
+        const auto function = SRV_Channels::get_motor_function(i);
+        if (SRV_Channels::find_channel(function, channel) && SRV_Channels::get_output_pwm(function, pwm)) {
+            next.channels[i] = channel;
+            next.slots[i] = ESCBus::throttle(pwm);
+            have_output |= pwm >= 1000;
+        }
+    }
+    next.permitted &= have_output;
+    {
+        WITH_SEMAPHORE(_sem);
+        if (_suppress_push) {
+            next.permitted = false;
+            memset(next.slots, 0, sizeof(next.slots));
+            _suppress_push = false;
+        }
+        _snapshot = next;
+    }
+}
+
+void AP_ESCBase::thread()
+{
+    // begin() sets RX ownership on HALs such as ChibiOS, so do it here.
+    _uart->begin(500000, 128, 64);
+    if (!_uart->is_initialized()) {
+        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "ESC Bus: UART initialization failed");
+        return;
+    }
+    _uart->configure_parity(1);
+    _uart->set_stop_bits(1);
+    _uart->set_flow_control(AP_HAL::UARTDriver::FLOW_CONTROL_DISABLE);
+    ESCBus::Snapshot snapshot;
+    ESCBus::Cadence cadence;
+    while (true) {
+        if (_sem.take_nonblocking()) {
+            snapshot = _snapshot;
+            _sem.give();
+        }
+        // Sample after the copy: a concurrently published snapshot must never
+        // appear to originate in the future and underflow the age calculation.
+        const uint32_t now = AP_HAL::micros();
+        receive(snapshot, now);
+        if (cadence.due(now)) {
+            if (_reply.node) {
+                _missed_replies++;
+                _reply.node = 0;
+            }
+            if (!_uart->tx_pending() && _uart->txspace() >= 16) {
+                uint8_t payload[8];
+                const uint8_t poll = snapshot.poll ? _next_node : 0;
+                _safety.payload(snapshot, now, permitted(), poll, payload);
+                uint8_t frame[16];
+                ESCBus::encode(ESCBus::CTRL, 0, 15, _seq, payload, sizeof(payload), frame);
+                if (_uart->write(frame, sizeof(frame)) == sizeof(frame)) {
+                    _sent_frames++;
+                    _reply = {now, poll, _seq};
+                    _seq++;
+                    if (poll) {
+                        _next_node = poll % ESCBus::NODE_COUNT + 1;
+                    }
+                } else {
+                    _tx_errors++;
+                    // A partial packet is not repaired by queueing stale bytes.
+                    _parser.reset();
+                }
+            } else {
+                _tx_errors++;
+            }
+        }
+        // Service RX within the reply window without busy-spinning the CPU.
+        hal.scheduler->delay_microseconds(100);
+    }
+}
+
+void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
+{
+    uint8_t buf[128];
+    // Infineon available() refreshes the DMA producer position; read() alone
+    // cannot see bytes still accounted for by the hardware ring.
+    const uint32_t available = _uart->available();
+    const uint16_t wanted = available > sizeof(buf) ? sizeof(buf) : available;
+    const ssize_t count = wanted ? _uart->read(buf, wanted) : 0;
+    ESCBus::Frame frame;
+    for (ssize_t i = 0; i < count; i++) {
+        if (!_parser.feed(buf[i], now, frame) || !_reply.accept(frame, now)) {
+            continue;
+        }
+        _received_frames++;
+        const uint8_t node = frame.src - 1;
+        const uint8_t channel = snapshot.channels[node];
+        const uint8_t *p = frame.payload;
+        _status[node] = ESCBus::le16(p);
+#if HAL_WITH_ESC_TELEM
+        if (channel == 255) {
+            continue;
+        }
+        if (snapshot.poles) {
+            update_rpm(channel, float(ESCBus::le16(p + 3)) * 200.0f / snapshot.poles);
+        }
+        TelemetryData data {};
+        uint16_t mask = 0;
+        if (snapshot.caps & (1U << 4)) {
+            data.current = ESCBus::le16(p + 5) * 0.01f;
+            data.consumption_mah = ESCBus::le16(p + 11);
+            mask |= CURRENT | CONSUMPTION;
+        }
+        if (snapshot.caps & (1U << 5)) {
+            data.voltage = ESCBus::le16(p + 7) * 0.01f;
+            mask |= VOLTAGE;
+        }
+        if (snapshot.caps & (1U << 6)) {
+            data.temperature_cdeg = int16_t(int8_t(p[9])) * 100;
+            mask |= TEMPERATURE;
+        }
+#if AP_EXTENDED_ESC_TELEM_ENABLED
+        data.output_duty = p[10];
+        mask |= OUTPUT_DUTY;
+#endif
+        if (mask) {
+            update_telem_data(channel, data, mask);
+        }
+#else
+        (void)channel;
+#endif
+    }
+}
+#endif // AP_ESCBASE_ENABLED
