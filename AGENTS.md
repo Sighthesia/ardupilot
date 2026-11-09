@@ -589,6 +589,31 @@ What remains true: a **truncated flash write** still looks exactly like a
 firmware that never starts, so verify the image after flashing. And SWD still
 drops out at high clock rates - use `-f 8m`, falling back to `-f 200k`.
 
+### CY_GPIO_DM_HIGHZ is ANALOG on this part, not a digital input
+
+`GPIO_PRT_CFG` packs each pin as a nibble: bits 4n+0..2 are the drive mode and
+bit 4n+3 is the input buffer enable. The PDL's `CY_GPIO_DM_*` constants are
+written straight into that nibble, so the low three bits are the drive mode:
+
+| constant | value | drive mode | input buffer |
+|---|---|---|---|
+| `CY_GPIO_DM_ANALOG` | 0x00 | 0 (analog) | off |
+| `CY_GPIO_DM_HIGHZ` | **0x08** | **0 (analog!)** | on |
+| `CY_GPIO_DM_PULLUP` | 0x0A | 2 (pull-up) | on |
+| `CY_GPIO_DM_STRONG_IN_OFF` | 0x06 | 6 (strong) | off |
+
+`CY_GPIO_DM_HIGHZ` therefore does not give a digital high-impedance input: it
+sets drive mode 0, which is analog, with the input buffer on. A pin configured
+that way cannot be read as a logic level at all. Measured on PRT0: asking for
+HIGHZ on P0.2 (the WIFI module's INT line) left the nibble at 0x0, so
+`wait_idle()` never saw the line change and the driver reported the module as
+permanently idle.
+
+Use `CY_GPIO_DM_PULLUP` (0x0A) for an input that must actually read a level.
+The same trap applies to the MISO pin: it is configured with
+`CY_GPIO_DM_PULLUP` in `SPIBus::init()` and that is correct, but a driver that
+"improves" it to HIGHZ would break it.
+
 ### Every SCB needs its own clock divider, and the 8-bit ones run out
 
 `PERI_PCLK` gives each peripheral instance a `CLOCK_CTL[inst]` field that

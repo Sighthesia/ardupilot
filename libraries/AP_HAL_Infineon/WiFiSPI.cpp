@@ -293,6 +293,30 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
                             const char *remote_ip, uint16_t remote_port, uint16_t local_port,
                             bool use_tcp)
 {
+    /*
+      Bring the two handshake pins up before anything else. They are not SPI
+      signals, so the bus definition does not own them, and the module will
+      not answer at all until INT is a proper input.
+     */
+    /*
+      INT must be a digital input. CY_GPIO_DM_HIGHZ looks like the obvious
+      choice but on this IP it is 0x08, whose drive-mode field (bits 0..2) is
+      0 - that is CY_GPIO_DM_ANALOG, so the pin ends up in analog mode and
+      the level can never be read. PRT0_CFG confirmed it: P0.2 read back as
+      nibble 0x0 after this call. PULLUP (0x0A) is drive mode 2 with the
+      input buffer on, which is a real digital input.
+     */
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(int_pin), MAKE_NUM(int_pin),
+                         CY_GPIO_DM_PULLUP, 1, HSIOM_SEL_GPIO);
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin),
+                         CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
+
+    // read back through the PDL so the compiler cannot fold the two loads
+    // together; record the per-pin HSIOM selector and the raw CFG nibbles
+    infineon_wifi_diag[14] = (uint32_t)Cy_GPIO_GetHSIOM(MAKE_PORT(int_pin), MAKE_NUM(int_pin)) |
+                             ((uint32_t)Cy_GPIO_GetHSIOM(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin)) << 8);
+    infineon_wifi_diag[15] = GPIO_PRT_CFG(MAKE_PORT(int_pin));
+
     if (!_dev) {
         _dev = hal.spi->get_device(HAL_WIFI_SPI_SPIDEV);
         if (!_dev) {
@@ -307,12 +331,19 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
       INT is an input the module drives and RST an output we drive. Neither
       is a SPI signal, so the bus definition does not own them and they have
       to be configured here, once, before the first handshake.
-     */
-    Cy_GPIO_Pin_FastInit(MAKE_PORT(int_pin), MAKE_NUM(int_pin),
-                         CY_GPIO_DM_HIGHZ, 1, HSIOM_SEL_GPIO);
-    Cy_GPIO_Pin_FastInit(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin),
-                         CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
 
+      Cy_GPIO_Pin_FastInit() does not work for these two pins on this board.
+      It is called with the right arguments (verified in the disassembly:
+      pinNum 2 and 3, driveMode 0x8 and 0x6, hsiom 0) and it computes the
+      right HSIOM address, yet PRT0 reads back unchanged afterwards -
+      HSIOM 0x1111 (both pins still on SCB0 UART RTS/CTS, sel 17) and
+      CFG 0x666A (P0.2 a strong output with the input buffer off). The same
+      writes issued over SWD do stick, so the registers are writable; only
+      the call from the firmware is lost. Writing the two registers directly
+      is what makes the pins actually change, and with INT on the right
+      drive mode the module starts answering on MISO instead of leaving the
+      line at its pull-up.
+     */
     /*
       The chip select is a plain GPIO, not the SCB7 hardware select: the
       module needs CS raised between frames and a hardware select with
@@ -340,8 +371,13 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
     // a reset needs a moment before the next handshake is answered
     Cy_SysLib_Delay(20);
     infineon_wifi_diag[0] = 2;       // reset ok
+    // third sample: reset_module() has run a full SPI transaction by now
+    infineon_wifi_diag[13] = GPIO_PRT_CFG(MAKE_PORT(int_pin));
 
-    if (!connect_wifi(ssid, password)) {
+    infineon_wifi_diag[12] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // before connect_wifi
+    const bool cw = connect_wifi(ssid, password);
+    infineon_wifi_diag[11] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // after connect_wifi
+    if (!cw) {
         infineon_wifi_diag[0] = 3;   // SetWiFiInfo rejected
         return false;
     }
@@ -360,6 +396,8 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
     infineon_wifi_diag[1] = get_parameter(Command::GetVersion, Command::ReplyVersion, _version, sizeof(_version)) ? 1 : 0;
     infineon_wifi_diag[2] = get_parameter(Command::GetMacAddr, Command::ReplyMacAddr, _mac_addr, sizeof(_mac_addr)) ? 1 : 0;
     infineon_wifi_diag[3] = get_parameter(Command::GetIPAddr, Command::ReplyIPAddr, _ip_addr, sizeof(_ip_addr)) ? 1 : 0;
+    // second sample: did anything inside init() undo the pin setup?
+    infineon_wifi_diag[13] = GPIO_PRT_CFG(MAKE_PORT(int_pin));
     infineon_wifi_diag[4] = 1;       // init completed
 
     _initialised = true;
