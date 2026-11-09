@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "Scheduler.h"
+#include "UARTBaud.h"
 #include "stdio.h"
 
 Infineon::UARTDriver::UARTDriver(infineon_uart_def_t & uart_info,cy_stc_dma_descriptor_t* descriptor_){
@@ -27,7 +28,7 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
         }
         tx_dma_channel->disable();
         Cy_SCB_UART_Disable((CySCB_Type*)def_uart_info.scb,&uart_context);
-        uint32_t dummy = PERIPHERAL_CLOCK/b/8;
+        const uint32_t dummy = uart_divider(PERIPHERAL_CLOCK, b);
         baud = b;
         infineon_init_clock(
             (en_clk_dst_t)def_uart_info.clk_dst,
@@ -91,7 +92,7 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
         b = def_uart_info.baudrate;
     }
         baud = b;
-    uint32_t dummy = PERIPHERAL_CLOCK/b/8;
+    const uint32_t dummy = uart_divider(PERIPHERAL_CLOCK, b);
     infineon_init_clock(
         (en_clk_dst_t)def_uart_info.clk_dst,
         CY_SYSCLK_DIV_8_BIT,
