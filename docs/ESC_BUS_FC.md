@@ -77,6 +77,12 @@ Run `python3 tools/escbus/test_fc.py` for the actual C++ codec, safety, scheduli
 and divider tests with address/undefined-behavior sanitizers. Run the mirrored
 contract check from the original checkout with `python3 tools/escbus/check_sync.py`.
 Reconfigure after hwdef edits, then build with the repo-local virtualenv.
+When changing a feature macro in hwdef, rebuild all dependent objects: an
+incremental build can mix enabled and disabled implementations and fail at link
+time. If cleaning removes generated hwdef.h, configure again before building.
+UART DMA receive positions must be refreshed through available() before read().
+Sample the current time after copying a producer snapshot to prevent an unsigned
+age underflow when a concurrent producer publishes between those operations.
 Software tests and successful builds do not establish physical bus timing,
 actual baud rate, ESC reception, motor operation or electrical compatibility.
 No firmware was flashed as part of this implementation.
