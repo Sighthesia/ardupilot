@@ -2,6 +2,23 @@
 
 Personal fork for experimenting with ArduPilot (vehicles fly/drive/dive). Verify APIs/params/MAVLink against source, don't invent them.
 
+## Shared flight-controller / ESC project
+
+This repository and the AI8051U ESC repository are two parts of the same project
+and must be developed together:
+
+- Flight controller: `/home/Sighthesia/0_Files/Producing/Hardware/MCU/Infineon/ardupilot`
+- ESC: `/home/Sighthesia/0_Files/Producing/Hardware/MCU/STC32/AI8051U_AM32_ESC`
+
+Before changing the ESC link, read both repositories' `AGENTS.md` and verify
+both checked-out branches, protocol implementations, pin mappings and build
+configuration. Coordinate wire-format, baud/parity, addressing, arming and
+failsafe changes across both sides; distinguish compiled firmware from the
+image actually flashed. Keep the mirrored protocol document and vector
+generator byte-identical and run `tools/escbus/check_sync.py` before committing
+shared-contract changes. Record paired commits and firmware hashes for bench
+verification; a successful build on one side does not establish compatibility.
+
 ## Layout
 
 - Vehicles: `ArduCopter/`, `ArduPlane/`, `Rover/`, `ArduSub/`, `Blimp/`, `AntennaTracker/`, `Tools/AP_Periph/`. Each has `mode_*.cpp`, `Parameters.*`, `GCS_*.cpp`, `wscript` (library list).
