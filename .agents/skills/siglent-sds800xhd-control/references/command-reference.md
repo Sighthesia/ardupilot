@@ -78,7 +78,7 @@ Evidence label: `firmware-scoped` — SDS824X HD, firmware `4.8.12.1.1.6.5`, SCP
 | Command | Type | Parameters / range | Notes | Source |
 |---|---|---|---|---|
 | `:ACQuire:NUMACq?` | query | — | 已采集帧数；水平/垂直变更等影响采集的操作会使其复位；不是通用平均完成标志。手册印刷 pp. 21-23。 | signal-discovery-and-measurement.md (manual pp. 21-23) |
-| `:ACQuire:POINts?` / `ACQ:POIN?` | query | — | 当前记录点数（`scope_record_points`）；用于与描述符点数比对判断 `COMPLETE`/`INCOMPLETE`。手册印刷 pp. 21-23。 | signal-discovery-and-measurement.md (manual pp. 21-23)<br>scripts/scope_protocol.py |
+| `:ACQuire:POINts?` / `ACQ:POIN?` | query | — | 屏幕上当前波形的采样点数（手册印刷 p. 21）。现代传输中与 WAVEDESC 波形点数分别报告；载荷完整性按描述符校验，屏幕／波形范围对应关系单独记录，不能仅因二者不同就断言短读。 | signal-discovery-and-measurement.md (manual pp. 21-23)<br>scripts/scope_protocol.py |
 | `:ACQuire:SRATe?` / `SARA?` | query | — | 当前采样率（Sa/s）。**没有离散档位表**：手册只说“超过可设定值会自动匹配”，因此不能预先枚举，必须在设备上读取。手册印刷 pp. 21-23。 | signal-discovery-and-measurement.md (manual pp. 21-23)<br>scripts/scope_protocol.py<br>scripts/capture_scope.py |
 | `:ACQuire:SRATe` / `ACQ:SRAT` / `ACQ:SRATe` | set | `<rate>`，浮点 NR3，**不带单位后缀**（如 `2.00E+07`）；手册示例为 `5.00E9` | **两个条件同时成立才生效**：`MMANagement FSRate`、`SAST?` 不在 `Stop`。写入后必须回读，实测值可能与请求值不同；改变采集上下文，只能在 `TRMD SINGLE` 之前写。**写入短形式 `SARA <值>` 被拒 `-113 Undefined header`**（`SARA` 只能查询）；**带单位后缀的值也被拒**，`ACQuire:SRATe 20MSa/s` 返回 `-131,"Invalid suffix"`，只能用裸 NR3。手册印刷 p. 22。`firmware-scoped` 实测（4.8.12.1.1.6.5）。 | signal-discovery-and-measurement.md (manual pp. 22-23)<br>scripts/scope_protocol.py |
 | `MMAN?` | — | — | **不存在**。`MMAN?`（无论 `ACQ:MMAN?`、`ACQuire:MMAN?`）都会回 `-113 Undefined header`，而且**不回包**，详见“写入失败模式”一节的查询型误用。 | 固件实测 `firmware-scoped` |
@@ -264,7 +264,9 @@ Evidence label: `firmware-scoped` — SDS824X HD, firmware `4.8.12.1.1.6.5`, SCP
 
 **常见错误（`firmware-scoped`，SDS824X HD 4.8.12.1.1.6.5，SCPI TCP 5025）**：不要猜测 `DEC1?`、`DEC1:STAT/TYPE/SPI?`、`DEC:SPI?`、`DEC:A:*`、`D1:*` 等发明节点——这些不是本机合法查询；未定义查询 **0 字节返回并入队 `-113,"Undefined header;..."`**，`readline()` 会超时，复用同一连接还会造成响应错位。手册给出的短形式（如 `DEC:LIST1:RES?`）仍属合法命令树；规则是“不发明 header/node”。`DEC?`/`DECODE?` 可能返回全局 `ON/OFF`（本机观察值），但**不**返回总线/列表/解码明细。查询无返回时在**新连接**上 `SYST:ERR?` 排空直到 `0,"No error"`；`RESult?` 多行读取首字节用正常超时、首字节后用 idle 超时（启发式），并显式报告 `complete/truncated` 风险，勿静默截断。`scripts/read_decode_list.py` 仅发送文档化只读查询集（含 `*IDN?` 识别），不接受任意写命令。
 
-协议专用解码设置（协议/源/阈值/速率等）只在手册印刷 pp. 73-148 提及，Skill 未记录具体命令，见“Coverage gaps”。
+**解码查询指导（通用）**：只使用手册/已验证读回确认的解码命令；不要发明 header/node。未定义查询在部分固件上可能 0 字节返回并入队错误，单行 `readline()` 会挂起并造成响应错位——无返回时在**新连接**上 `SYST:ERR?` 排空直到 `0,"No error"`。全局解码开关不能替代总线/协议选择或 `LIST/BUS RESult?`。若已配置解码器，**先读 `:DECode:LIST<n>:RESult?` 再做 host 侧重建**；host 侧重建无法证明仪器的帧边界、采样点、阈值/源、时钟/边沿、位序与帧格式。`RESult?` 为多行 ASCII：首字节用正常超时、首字节后用 idle 超时（启发式），保留全部行并显式报告完整性/截断风险。`scripts/read_decode_list.py` 仅发送固定只读查询集（含 `*IDN?`）。
+
+**解码器配置读回（通用）**：本 Skill 记录 `LIST/RES`、`BUS/RES`、协议/列表选择等结果/状态查询，但**未**完整映射协议专用配置读回（源、阈值、速率、时钟/边沿、位序、帧格式等，手册印刷 pp. 73-148）。未确认的配置一律标 `UNVERIFIED`：以编程手册为准逐项验证候选查询的读回与 `SYST:ERR?`；不得仅凭解码字节或 host 侧波形重建反推配置。
 
 ## Search / anomaly
 
@@ -300,7 +302,7 @@ Evidence label: `firmware-scoped` — SDS824X HD, firmware `4.8.12.1.1.6.5`, SCP
 - **时基/采集写入**：已记录 `ACQ:MDEP`、`ACQ:SRAT`、`ACQ:MMAN`、`ACQ:MODE`、`ACQ:TYPE`、`ACQ:SEQuence`、`TIM:DEL`、`TIM:REF:POS`、`TDIV`；`ACQ:AMODe`、`ACQ:INTerpolation`、`ACQ:CSWeep` 已列但未实现为脚本参数；数字通道、平均/ERES 与记录深度的交互只按手册记录，未实测。
 - **采样率可取值集合**：两份手册都没有离散档位表，只有“超过可设定值自动匹配”的说明。Roll 模式下的采样率由 50 ms/div 下限与（未公开的）深度限制共同约束，只能现场读 `:ACQuire:MDEPth?`/`:ACQuire:POINts?`/`:ACQuire:SRATe?` 获取，不得用公式代替实测。
 - **触发系统**：已记录 `TRIGger:MODE`（含 `FTRIG`）、`TRIGger:TYPE` 的 24 种类型、`TRIGger:STATus?`、`TRIGger:RUN/STOP` 与边沿触发序列；各类型的具体参数（脉宽、欠幅上下限、释抑、耦合、噪声抑制、串行协议阈值/速率）未逐条记录，手册印刷 pp. 245-410。
-- **测量**：简单测量已记录 `MEASure` 总开关、`MEASure:MODE`、`SIMPle:ITEM` 的 52 项参数与 `VALue?`；高级测量已记录槽位使能、`TYPE` 写入、双源、值、统计、历史；门限/参考电平设置（`THReshold`）、统计复位与 `MAXCount`、`ASTRategy`、门控（`GATE`）未记录。
+- **测量**：简单测量已记录 `MEASure` 总开关、`MEASure:MODE`、`SIMPle:ITEM` 的 52 项参数与 `VALue?`；高级测量已记录槽位使能、`TYPE` 写入、双源、值、统计、历史；阈值上下文 `THReshold:SOURce/TYPE/PERCent/ABSolute` 已记录（手册印刷 pp. 183-185）；统计复位与 `MAXCount`、`ASTRategy`、门控（`GATE`）未记录。
 - **波形传输**：只记录了现代 WAV 与旧式 `C<n>:WF? DAT2/DESC`；`WAV:SOURce` 的数字通道/数学等扩展源、历史帧/存储媒介选择（`MEMory`/`SAVE` 类）未记录。
 - **文件与保存**：已记录 `SAVe:IMAGe`（含菜单开关）；`:SAVe:WAVEform`、`:SAVe:SETup`、`:RECall:*`、`:MEMory:*`、`:REF:*` 未记录，属写文件操作，需按需授权。
 - **协议解码**：只记录 5 条总线/列表查询；`DECode`/`DECode:BUS<n>` 使能、`BUS<n>:PROTocol` 写入，以及手册印刷 pp. 73-148 的协议专用设置（I2C/SPI/UART/CAN/LIN 等的源、阈值、位速、帧格式）未记录。

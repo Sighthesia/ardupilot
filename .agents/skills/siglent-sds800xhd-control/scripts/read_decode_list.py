@@ -4,12 +4,11 @@
 This fetches documented decode-related queries over raw SCPI TCP port 5025. It
 never changes scope or decode configuration.
 
-Firmware-scoped notes (SDS824X HD, firmware 4.8.12.1.1.6.5, SCPI TCP 5025,
-observed): do not guess command names such as DEC1/DEC:A/D1; undefined queries
-return 0 bytes and queue -113. LIST/BUS RESult responses are multi-line ASCII
-text (not IEEE 488.2 blocks), so a single readline() would keep only the header
-and desynchronize the stream. This script drains the full response with an idle
-timeout after the first byte arrives (heuristic; end status is reported).
+It uses the documented/manual-mapped decode query tree, reads multiline text
+responses in full (idle-timeout heuristic after the first byte, with end status
+reported), and treats no-response cases conservatively by draining SYST:ERR? on
+a fresh connection. Use it to obtain instrument decode evidence before any
+host-side reconstruction.
 """
 
 from __future__ import annotations
@@ -187,8 +186,8 @@ def query_text_with_diagnosis(host: str, port: int, command: str, **kwargs: Any)
     # Do not ship raw bytes in the default JSON-oriented report; keep text/status.
     result.pop("raw", None)
     if result["bytes"] == 0:
-        # Undefined-header queries return 0 bytes and queue -113 on this
-        # firmware. Read/drain on a fresh connection to avoid buffer skew.
+        # An unsupported/undefined query may return no bytes and queue an error on
+        # some firmware. Read/drain on a fresh connection to avoid buffer skew.
         try:
             result["system_error"] = drain_system_errors(
                 host, port, timeout=kwargs.get("timeout", 4.0), idle=0.4
@@ -196,7 +195,7 @@ def query_text_with_diagnosis(host: str, port: int, command: str, **kwargs: Any)
         except Exception as exc:  # noqa: BLE001 - diagnostic best effort
             result["system_error_lookup_failed"] = f"{type(exc).__name__}: {exc}"
         result["warning"] = (
-            "no response bytes; possible undefined header (-113) or first-byte timeout. "
+            "no response bytes; possible unsupported/undefined query or first-byte timeout. "
             "Do not reuse a connection after an unanswered query."
         )
     return result
