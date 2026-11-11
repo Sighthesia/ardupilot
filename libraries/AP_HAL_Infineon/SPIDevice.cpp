@@ -72,7 +72,8 @@ bool Infineon::SPIBus::init()
         .enableMsbFirst = true,
         .enableFreeRunSclk = false,
         .enableInputFilter = false,
-        .enableMisoLateSample = true,
+        // Select MISO late sampling from the per-bus configuration.
+        .enableMisoLateSample = (_spi_info.miso_late_sample != 0),
         .enableTransferSeperation = false,
         .ssPolarity = (CY_SCB_SPI_ACTIVE_LOW << CY_SCB_SPI_SLAVE_SELECT0)|
         (CY_SCB_SPI_ACTIVE_LOW << CY_SCB_SPI_SLAVE_SELECT1)|
@@ -235,6 +236,8 @@ bool Infineon::SPIBus::transfer_duplex(uint8_t address, bool gpio_cs, uint16_t c
 
     if (gpio_cs) {
         Cy_GPIO_Write(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin), 0);
+        // Allow 2us of GPIO chip-select setup time before clocking the transfer.
+        Cy_SysLib_DelayUs(2);
     } else {
         Cy_SCB_SPI_SetActiveSlaveSelect(scb, (cy_en_scb_spi_slave_select_t)address);
     }

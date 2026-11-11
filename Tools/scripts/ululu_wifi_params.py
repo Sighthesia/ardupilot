@@ -51,9 +51,17 @@ def main() -> int:
 
     set_param('WIFIENABLE', 1)
     if ssid:
-        # AP_Param has no string type: the SSID is a byte array WIFISSID0..31
-        for i, ch in enumerate(ssid[:32]):
-            set_param('WIFISSID%d' % i, ord(ch))
+        # AP_Param has no string type: the SSID is a byte array WIFISSID0..31.
+        # Write a zero terminator too, so a shorter name is not left with the
+        # tail of the previous one.
+        for i in range(32):
+            ch = ord(ssid[i]) if i < len(ssid) else 0
+            set_param('WIFISSID%d' % i, ch)
+    if password:
+        # same story for the password table, WIFIPASS_PW1..PW63 (no PW0)
+        for i in range(63):
+            ch = ord(password[i]) if i < len(password) else 0
+            set_param('WIFIPASS_PW%d' % (i + 1), ch)
     set_param('WIFIPORT', 14550)
 
     print('\nreboot the board for WIFIENABLE to take effect')

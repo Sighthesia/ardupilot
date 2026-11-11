@@ -564,6 +564,21 @@ void Infineon::WiFiDriver::write_pending()
  */
 void Infineon::WiFiDriver::update()
 {
+    // proof that the scheduler actually calls this; diag[6] is otherwise
+    // used for the SPI FIFO status, so count in diag[7]
+    infineon_wifi_diag[7] = infineon_wifi_diag[7] + 1;
+
+    // Maintain the module's INT/RST GPIO configuration on each update.
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(HAL_WIFI_SPI_INT_PIN), MAKE_NUM(HAL_WIFI_SPI_INT_PIN),
+                         CY_GPIO_DM_PULLDOWN, 1, HSIOM_SEL_GPIO);
+    Cy_GPIO_Pin_FastInit(MAKE_PORT(HAL_WIFI_SPI_RST_PIN), MAKE_NUM(HAL_WIFI_SPI_RST_PIN),
+                         CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
+
+    // record what the two pins read back as, from inside the task context
+    infineon_wifi_diag[10] = GPIO_PRT_CFG(MAKE_PORT(HAL_WIFI_SPI_INT_PIN));
+    infineon_wifi_diag[9]  = (uint32_t)Cy_GPIO_GetHSIOM(MAKE_PORT(HAL_WIFI_SPI_INT_PIN),
+                                                       MAKE_NUM(HAL_WIFI_SPI_INT_PIN));
+
     if (!_enabled) {
         // AP_SerialManager only calls begin() on ports whose SERIALn_PROTOCOL
         // is set, but the module has to be brought up and polled even when

@@ -19,7 +19,7 @@
 
     "NETLIST_WIFI" : "SERIAL6 is the SeekFree high speed WIFI SPI module on SCB7, so it behaves like any other telemetry port: SERIAL6_PROTOCOL 2 is MAVLink2 and the ground station connects over UDP to WIFI_IP0..3:WIFI_PORT",
     "DEFAULT_SERIAL6_PROTOCOL" : "SerialProtocol_MAVLink2",
-    "DEFAULT_SERIAL6_BAUD" : 115200,
+    "DEFAULT_SERIAL6_BAUD" : 115,
 
     "HAL_WIFI_SPI_ENABLED" : 1,
     "HAL_WIFI_SPI_SPIDEV" : "\"wifi\"",
@@ -171,7 +171,8 @@
                 "DIVIDER" : 5,
                 "div16": 1,
                 "prediv": 4,
-                "clock_div" : 39,
+                "clock_div" : 3,
+                "miso_late_sample": 0,
                 "mode" : 3
             }
         ]

@@ -3,6 +3,8 @@
 #include "AP_HAL_Infineon.h"
 #include "infineon.h"
 
+#include <AP_HAL/utility/RingBuffer.h>
+
 /*
   Driver for the SeekFree "high speed WIFI SPI" module (逐飞科技 高速 WIFI SPI
   模块), the board the UluluDriveDayun hwdef wires onto SCB7.
@@ -59,19 +61,25 @@ public:
     static constexpr uint32_t max_payload = 64;
 
     /*
-      A reply is always clocked as a fixed size frame, not just the header.
-      The reference driver (zf_device_wifi_spi.c) transfers
-      WIFI_SPI_RECVIVE_SIZE = 32 bytes for every reply and marks the value
-      "do not modify"; reading only the 4 byte header leaves the module
-      mid-frame, so the header that comes back is zero and every command
-      looks rejected.
+      Reply payload the module clocks behind the 4 byte header. The reference
+      driver calls it WIFI_SPI_RECVIVE_SIZE, uses it for every data fetch and
+      marks the value "do not modify"; its transfer routine always clocks
+      sizeof(head) + length bytes, so a data fetch is 36 bytes in total while
+      an acknowledgement is the header alone (4 bytes).
      */
-    static constexpr uint32_t reply_frame = 32;
+    static constexpr uint32_t recvive_size = 32;
     static constexpr uint32_t max_ssid = 32;
     static constexpr uint32_t max_password = 64;
-    static constexpr uint32_t timeouts_100us = 10000;    // one second
+    /*
+      Wait timeouts in milliseconds, mirroring the reference driver's macros
+      (zf_device_wifi_spi.c): WIFI_CONNECT_TIME_OUT = 10000 for SetWiFiInfo,
+      OTHER_TIME_OUT = 1000 for everything else. Its wifi_spi_wait_idle()
+      takes milliseconds and loops timeout*100 times on a 10us step.
+     */
+    static constexpr uint32_t connect_timeout_ms = 10000;
+    static constexpr uint32_t default_timeout_ms = 1000;
 
-    WiFiSPI() {}
+    WiFiSPI() : _rx_queue(256) {}
 
     // bring the module up: reset, join the access point, open a socket.
     // Returns false if any step failed; call again to retry.
@@ -96,12 +104,22 @@ public:
     const char *ip_addr() const { return _ip_addr; }
 
 private:
-    bool wait_idle();
+    // timeout_ms follows the reference driver: milliseconds, polled in 10us steps
+    bool wait_idle(uint32_t timeout_ms = default_timeout_ms);
+
     bool burst(const uint8_t *send, uint8_t *recv, uint32_t len);
+    bool exchange_data(Command command, const uint8_t *payload, uint16_t payload_len,
+                       Header &reply);
+    bool queue_data_reply(const Header &reply, const uint8_t *payload,
+                          uint32_t payload_len);
     bool write_command(Command command, uint16_t length,
                        const uint8_t *payload, uint32_t payload_len);
+    // clocks sizeof(Header) + payload_len bytes; payload_len == 0 is the
+    // 4 byte acknowledgement form
     bool read_reply(Header &reply, uint8_t *payload, uint32_t payload_len);
-    bool set_parameter(Command command, const char *payload);
+    bool set_parameter(Command command, const char *payload,
+                       uint32_t timeout_ms = default_timeout_ms);
+
     bool get_parameter(Command command, Command expect, char *out, uint32_t out_len);
     bool reset_module();
     bool connect_wifi(const char *ssid, const char *password);
@@ -115,6 +133,11 @@ private:
 
     AP_HAL::OwnPtr<AP_HAL::Device> _dev{nullptr};
     bool _initialised = false;
+
+    // Data replies can arrive while a DATA/UDPSend request is being clocked.
+    // Keep them until receive() can return them without overwriting unread data.
+    ByteBuffer _rx_queue;
+    uint32_t _rx_queue_overflows = 0;
 
     // set once the socket is up, so send() can tell UDP batching apart
     bool _udp = false;

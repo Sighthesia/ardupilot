@@ -13,19 +13,17 @@ using namespace Infineon;
 extern const AP_HAL::HAL& hal;
 
 /*
-  INT is low while the module needs time. It is asserted as soon as the
-  request header has been clocked in, so the wait happens twice per command:
-  once before the write and once before the reply is fetched. Matching the
-  reference driver here matters more than saving the second wait: the module
-  fills its reply buffer in the gap and a premature read returns stale bytes.
+  The reference driver waits for INT high before writing a command and again
+  before fetching its reply.
  */
-bool Infineon::WiFiSPI::wait_idle()
+bool Infineon::WiFiSPI::wait_idle(uint32_t timeout_ms)
 {
-    for (uint32_t i = 0; i < timeouts_100us; i++) {
+    const uint32_t polls = timeout_ms * 100;
+    for (uint32_t i = 0; i < polls; i++) {
         if (Cy_GPIO_Read(MAKE_PORT(int_pin), MAKE_NUM(int_pin)) != 0) {
             return true;
         }
-        Cy_SysLib_DelayUs(100);
+        Cy_SysLib_DelayUs(10);
     }
     return false;
 }
@@ -66,8 +64,65 @@ bool Infineon::WiFiSPI::burst(const uint8_t *send, uint8_t *recv, uint32_t len)
 }
 
 /*
-  Send a command header plus an optional payload, discarding whatever the
-  module echoes back. This is the write half of every command.
+  Reference: https://gitee.com/seekfree/CYT4BB7_Library
+  libraries/zf_device/zf_device_wifi_spi.c: wifi_spi_transfer_data(),
+  wifi_spi_read_buffer() and wifi_spi_udp_send_now(). Data transactions clock
+  at least 32 reply payload bytes under the same CS as the request header.
+  A single full-duplex burst also clocks the outgoing tail when it exceeds
+  32 bytes; short outgoing payloads are zero padded to 32 bytes.
+ */
+bool Infineon::WiFiSPI::exchange_data(Command command, const uint8_t *payload,
+                                      uint16_t payload_len, Header &reply)
+{
+    if (payload_len > max_payload || (payload_len > 0 && payload == nullptr)) {
+        return false;
+    }
+    // Reserve a whole reply before sending: send() must not consume incoming
+    // data that receive() has not yet had room to return.
+    if (_rx_queue.space() < recvive_size) {
+        _rx_queue_overflows++;
+        return false;
+    }
+    if (!wait_idle()) {
+        return false;
+    }
+
+    Header header {};
+    header.command = uint8_t(command);
+    header.length = payload_len;
+    uint8_t tx[sizeof(Header) + max_payload] {};
+    uint8_t rx[sizeof(Header) + max_payload] {};
+    memcpy(tx, &header, sizeof(Header));
+    if (payload_len > 0) {
+        memcpy(&tx[sizeof(Header)], payload, payload_len);
+    }
+    const uint32_t frame = sizeof(Header) + MAX(uint32_t(payload_len), recvive_size);
+    if (!burst(tx, rx, frame)) {
+        return false;
+    }
+    Cy_SysLib_DelayUs(20);
+    memcpy(&reply, rx, sizeof(Header));
+    return queue_data_reply(reply, &rx[sizeof(Header)], recvive_size);
+}
+
+bool Infineon::WiFiSPI::queue_data_reply(const Header &reply, const uint8_t *payload,
+                                         uint32_t payload_len)
+{
+    if (reply.command != uint8_t(Command::ReplyDataStart) &&
+        reply.command != uint8_t(Command::ReplyDataEnd)) {
+        return true;
+    }
+    if (reply.length > recvive_size || reply.length > payload_len ||
+        _rx_queue.space() < reply.length) {
+        _rx_queue_overflows++;
+        return false;
+    }
+    return _rx_queue.write(payload, reply.length) == reply.length;
+}
+
+/*
+  Send a parameter command header plus an optional payload, discarding the
+  command phase response. Parameter commands fetch their reply separately.
  */
 bool Infineon::WiFiSPI::write_command(Command command, uint16_t length,
                                      const uint8_t *payload, uint32_t payload_len)
@@ -93,12 +148,7 @@ bool Infineon::WiFiSPI::write_command(Command command, uint16_t length,
         return false;
     }
 
-    /*
-      The command phase also clocks bytes back: the module starts driving
-      MISO as soon as it has decoded the header. Recording them shows whether
-      the module saw the command at all, separately from whether the reply
-      phase could read the answer.
-     */
+    // Record the bytes received during the command phase for diagnostics.
     for (uint32_t i = 0; i < 8 && i < cmd_len; i++) {
         infineon_wifi_diag[16 + i] = rx[i];
     }
@@ -126,17 +176,7 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
     header.command = uint8_t(Command::Data);
     header.length = 0;
 
-    /*
-      The reference driver clocks two different reply sizes:
-
-        set_parameter()  -> wifi_spi_transfer_command(head, 0),  i.e. 4 bytes
-        get_parameter()  -> wifi_spi_transfer_command(head, 32), i.e. 32 bytes
-
-      so the frame size belongs to the caller, not to this function. Forcing a
-      fixed 32 bytes on the acknowledged commands leaves the module shifting
-      extra bytes after the reply and the header comes back zero.
-     */
-    const uint32_t frame = MAX(sizeof(Header), sizeof(Header) + payload_len);
+    const uint32_t frame = sizeof(Header) + payload_len;
     if (frame > sizeof(_tx_buf)) {
         return false;
     }
@@ -150,17 +190,10 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
         return false;
     }
 
-    // the reference driver sleeps 20us after the DATA frame before it reads
-    // the reply byte, so the module can fill the rest of the frame
+    // The reference driver waits 20us after the DATA frame.
     Cy_SysLib_DelayUs(20);
 
-    /*
-      Record the bytes the module actually clocked back, not just the header.
-      A header of 0x00000000 is ambiguous on its own: it can mean the module
-      replied with zeros, or that the burst returned stale FIFO contents. The
-      raw bytes tell those apart, and they are captured under the firmware's
-      real timing, which an SWD probe cannot reproduce.
-     */
+    // Record the raw reply bytes alongside the decoded header.
     for (uint32_t i = 0; i < 8 && i < frame; i++) {
         infineon_wifi_diag[8 + i] = rx[i];
     }
@@ -176,21 +209,25 @@ bool Infineon::WiFiSPI::read_reply(Header &reply, uint8_t *payload, uint32_t pay
 }
 
 // a command with a payload, acknowledged with REPLY_OK
-bool Infineon::WiFiSPI::set_parameter(Command command, const char *payload)
+bool Infineon::WiFiSPI::set_parameter(Command command, const char *payload,
+                                       uint32_t timeout_ms)
 {
     const uint32_t length = payload == nullptr ? 0 : strlen(payload);
     if (length > max_payload) {
         return false;
     }
 
-    if (!wait_idle()) {
+    if (!wait_idle(timeout_ms)) {
+        infineon_wifi_diag[5] = 0x1000;      // wait before write timed out
         return false;
     }
     if (!write_command(command, uint16_t(length),
                        reinterpret_cast<const uint8_t *>(payload), length)) {
+        infineon_wifi_diag[5] = 0x2000;      // write failed
         return false;
     }
-    if (!wait_idle()) {
+    if (!wait_idle(timeout_ms)) {
+        infineon_wifi_diag[5] = 0x3001;      // wait after write timed out
         return false;
     }
 
@@ -201,31 +238,32 @@ bool Infineon::WiFiSPI::set_parameter(Command command, const char *payload)
     }
     infineon_wifi_diag[5] = (uint32_t(reply.command) << 16) | uint32_t(reply.length);
 
-    return reply.command == uint8_t(Command::ReplyOK);
+    const bool acknowledged = reply.command == uint8_t(Command::ReplyOK);
+    Cy_SysLib_DelayUs(20);
+    return acknowledged;
 }
 
 // a command that answers with its own command byte and a short string
 bool Infineon::WiFiSPI::get_parameter(Command command, Command expect,
                                      char *out, uint32_t out_len)
 {
-    if (!wait_idle()) {
+    if (!wait_idle(default_timeout_ms)) {
         return false;
     }
     if (!write_command(command, 0, nullptr, 0)) {
         return false;
     }
-    if (!wait_idle()) {
+    if (!wait_idle(default_timeout_ms)) {
         return false;
     }
 
     /*
-      get_parameter() in the reference driver clocks WIFI_SPI_RECVIVE_SIZE
-      (32) bytes, not the size of the caller's buffer, and marks that value
-      "do not modify". Ask for exactly that.
+      The reference driver's transfer length is payload bytes after the
+      header: WIFI_SPI_RECVIVE_SIZE is 32, for a 36-byte reply frame.
      */
     Header reply {};
     uint8_t payload[max_payload] {};
-    if (!read_reply(reply, payload, reply_frame - sizeof(Header))) {
+    if (!read_reply(reply, payload, recvive_size)) {
         return false;
     }
 
@@ -241,7 +279,7 @@ bool Infineon::WiFiSPI::get_parameter(Command command, Command expect,
 
 bool Infineon::WiFiSPI::reset_module()
 {
-    if (!wait_idle()) {
+    if (!wait_idle(default_timeout_ms)) {
         return false;
     }
     // the reference driver marks a reset with the magic 0xA5A5 length and
@@ -271,7 +309,7 @@ bool Infineon::WiFiSPI::connect_wifi(const char *ssid, const char *password)
 
     // the payload is longer than one burst only for long credentials, so
     // the slow path is not worth it; truncation is caught above
-    return set_parameter(Command::SetWiFiInfo, payload);
+    return set_parameter(Command::SetWiFiInfo, payload, connect_timeout_ms);
 }
 
 bool Infineon::WiFiSPI::connect_socket(const char *remote_ip, uint16_t remote_port,
@@ -294,20 +332,11 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
                             bool use_tcp)
 {
     /*
-      Bring the two handshake pins up before anything else. They are not SPI
-      signals, so the bus definition does not own them, and the module will
-      not answer at all until INT is a proper input.
-     */
-    /*
-      INT must be a digital input. CY_GPIO_DM_HIGHZ looks like the obvious
-      choice but on this IP it is 0x08, whose drive-mode field (bits 0..2) is
-      0 - that is CY_GPIO_DM_ANALOG, so the pin ends up in analog mode and
-      the level can never be read. PRT0_CFG confirmed it: P0.2 read back as
-      nibble 0x0 after this call. PULLUP (0x0A) is drive mode 2 with the
-      input buffer on, which is a real digital input.
+      Configure INT as a pull-down input, matching the reference driver's
+      gpio_init(WIFI_SPI_INT_PIN, GPI, 0, GPI_PULL_DOWN). RST is a GPIO output.
      */
     Cy_GPIO_Pin_FastInit(MAKE_PORT(int_pin), MAKE_NUM(int_pin),
-                         CY_GPIO_DM_PULLUP, 1, HSIOM_SEL_GPIO);
+                         CY_GPIO_DM_PULLDOWN, 1, HSIOM_SEL_GPIO);
     Cy_GPIO_Pin_FastInit(MAKE_PORT(rst_pin), MAKE_NUM(rst_pin),
                          CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
 
@@ -322,36 +351,11 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
         if (!_dev) {
             return false;
         }
-        // SPI mode 3 and the clock rate are fixed in hwdef; the module caps
-        // out at 50 Mbit/s in mode 3, which 2.5 MHz is far below
+        // SPI mode and the high-speed clock rate are configured in hwdef.
         _dev->set_speed(AP_HAL::Device::SPEED_HIGH);
     }
 
-    /*
-      INT is an input the module drives and RST an output we drive. Neither
-      is a SPI signal, so the bus definition does not own them and they have
-      to be configured here, once, before the first handshake.
-
-      Cy_GPIO_Pin_FastInit() does not work for these two pins on this board.
-      It is called with the right arguments (verified in the disassembly:
-      pinNum 2 and 3, driveMode 0x8 and 0x6, hsiom 0) and it computes the
-      right HSIOM address, yet PRT0 reads back unchanged afterwards -
-      HSIOM 0x1111 (both pins still on SCB0 UART RTS/CTS, sel 17) and
-      CFG 0x666A (P0.2 a strong output with the input buffer off). The same
-      writes issued over SWD do stick, so the registers are writable; only
-      the call from the firmware is lost. Writing the two registers directly
-      is what makes the pins actually change, and with INT on the right
-      drive mode the module starts answering on MISO instead of leaving the
-      line at its pull-up.
-     */
-    /*
-      The chip select is a plain GPIO, not the SCB7 hardware select: the
-      module needs CS raised between frames and a hardware select with
-      SSEL_CONTINUOUS stays asserted across transfers. After reset P2.3 still
-      carries the SCB7 SELECT0 alternate function, so unless the pin is
-      switched to GPIO here the SCB drives it as well and the module sees a
-      chip select that never deasserts.
-     */
+    // Configure chip select as GPIO so each burst can deassert it.
     Cy_GPIO_Pin_FastInit(MAKE_PORT(cs_pin), MAKE_NUM(cs_pin),
                          CY_GPIO_DM_STRONG_IN_OFF, 1, HSIOM_SEL_GPIO);
 
@@ -364,19 +368,16 @@ bool Infineon::WiFiSPI::init(const char *ssid, const char *password,
     _initialised = false;
     _udp = !use_tcp;
 
-    if (!reset_module()) {
-        infineon_wifi_diag[0] = 1;   // reset failed
-        return false;
-    }
-    // a reset needs a moment before the next handshake is answered
-    Cy_SysLib_Delay(20);
-    infineon_wifi_diag[0] = 2;       // reset ok
-    // third sample: reset_module() has run a full SPI transaction by now
+    /*
+      Match the reference driver's wifi_spi_init(): pulse RST, wait 100ms,
+      then connect WiFi. It does not call the separate wifi_spi_reset().
+     */
+    infineon_wifi_diag[0] = 2;       // reset pin pulsed, module left to boot
     infineon_wifi_diag[13] = GPIO_PRT_CFG(MAKE_PORT(int_pin));
 
-    infineon_wifi_diag[12] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // before connect_wifi
+    infineon_wifi_diag[20] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // before connect_wifi
     const bool cw = connect_wifi(ssid, password);
-    infineon_wifi_diag[11] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // after connect_wifi
+    infineon_wifi_diag[21] = GPIO_PRT_CFG(MAKE_PORT(int_pin));   // after connect_wifi
     if (!cw) {
         infineon_wifi_diag[0] = 3;   // SetWiFiInfo rejected
         return false;
@@ -418,10 +419,8 @@ uint32_t Infineon::WiFiSPI::send(const uint8_t *buffer, uint32_t length)
     while (sent < length) {
         const uint32_t chunk = MIN(length - sent, max_payload);
 
-        if (!wait_idle()) {
-            break;
-        }
-        if (!write_command(Command::Data, uint16_t(chunk), &buffer[sent], chunk)) {
+        Header reply {};
+        if (!exchange_data(Command::Data, &buffer[sent], uint16_t(chunk), reply)) {
             break;
         }
         sent += chunk;
@@ -441,39 +440,17 @@ uint32_t Infineon::WiFiSPI::receive(uint8_t *buffer, uint32_t length)
         return 0;
     }
 
-    uint32_t received = 0;
+    uint32_t received = _rx_queue.read(buffer, length);
 
-    // bound the number of exchanges so a chatty peer cannot stall the caller
+    // Bound exchanges so a chatty peer cannot stall the caller. Each poll is
+    // one DATA header + 32-byte reply, with one wait_idle() in exchange_data().
     for (uint8_t i = 0; i < 4 && received < length; i++) {
-        if (!wait_idle()) {
-            break;
-        }
-        if (!write_command(Command::Data, 0, nullptr, 0)) {
-            break;
-        }
-        if (!wait_idle()) {
-            break;
-        }
-
         Header reply {};
-        uint8_t payload[max_payload] {};
-        if (!read_reply(reply, payload, sizeof(payload))) {
+        if (!exchange_data(Command::Data, nullptr, 0, reply)) {
             break;
         }
-
-        if (reply.command != uint8_t(Command::ReplyDataStart) &&
-            reply.command != uint8_t(Command::ReplyDataEnd)) {
-            break;
-        }
-
-        const uint32_t copy = MIN(MIN(uint32_t(reply.length), uint32_t(sizeof(payload))),
-                                  length - received);
-        if (copy > 0) {
-            memcpy(&buffer[received], payload, copy);
-            received += copy;
-        }
-
-        if (reply.command == uint8_t(Command::ReplyDataEnd)) {
+        received += _rx_queue.read(&buffer[received], length - received);
+        if (reply.command != uint8_t(Command::ReplyDataStart)) {
             break;
         }
     }
@@ -495,17 +472,16 @@ bool Infineon::WiFiSPI::udp_flush()
         return false;
     }
 
-    if (!wait_idle()) {
-        return false;
-    }
-    if (!write_command(Command::UDPSend, 0, nullptr, 0)) {
+    // The reference's wifi_spi_udp_send_now() clocks a full 36-byte UDPSend
+    // exchange first, retaining any incoming data, then fetches the 4-byte ACK.
+    Header reply {};
+    if (!exchange_data(Command::UDPSend, nullptr, 0, reply)) {
         return false;
     }
     if (!wait_idle()) {
         return false;
     }
 
-    Header reply {};
     if (!read_reply(reply, nullptr, 0)) {
         return false;
     }

@@ -157,6 +157,8 @@ typedef struct{
       configures it last wins.
      */
     uint8_t div_16bit;
+    // whether the SCB samples MISO on the trailing edge of the bit clock
+    uint8_t miso_late_sample;
     uint32_t irq_num;
     void* callback;
     void* event_callback;
@@ -250,8 +252,12 @@ TRIGGER_DST=dma['trigger'], BUFSIZE=dma['bufsize'], BLOCKSIZE=dma['blocksize'],C
 
 
     def uart_process(self,uarts):
+        num_serial_ports = len(uarts)
+        if self.config.get('HAL_WIFI_SPI_ENABLED', 0):
+            # The SPI WiFi driver occupies logical SERIAL6 without a UART.
+            num_serial_ports = max(num_serial_ports, 7)
         self.f.write('#define HAL_UART_NUM_SERIAL_PORTS {num}'
-        .format(num=len(uarts)))
+        .format(num=num_serial_ports))
         for i in uarts:
             if len(i)>1:
                 self.f.write('''
@@ -383,6 +389,7 @@ infineon_spi_def_t spi_info{id} = {{        \\
     .divider = {DIV},                     \\
     .clock_div = {CLOCK_DIV},                 \\
     .div_16bit = {DIV16},                     \\
+    .miso_late_sample = {LATE},               \\
     .irq_num = scb_{SCB}_interrupt_IRQn,     \\
     .callback = (void*)spi{id}_isr,          \\
     .event_callback = (void*)spi{id}_event_isr,          \\
@@ -393,7 +400,8 @@ void spi{id}_isr(){{spibus{id}.spi_isr();}} \\
 void spi{id}_event_isr(uint32_t events){{spibus{id}.spi_event_isr(events);}}
 '''.format(SCB=spidata['SCB'], id=spidata['id'], DIV=spidata['DIVIDER'], PRESCALER=spidata['prediv'],
              CLOCK_DIV=spidata.get('clock_div', 0), mode = spidata['mode'],
-             DIV16=1 if spidata.get('div16', 0) else 0))
+             DIV16=1 if spidata.get('div16', 0) else 0,
+             LATE=1 if spidata.get('miso_late_sample', 1) else 0))
 
 
 
