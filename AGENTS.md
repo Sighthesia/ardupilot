@@ -246,10 +246,11 @@ full rebuild.
 
 ### Flashing reliability
 
-SWD drops out (`SWD/JTAG communication failure (Unexpected ACK '5')`) at the
-default clock, especially after the core has been left halted or locked up.
-Flash at `-f 500k` or `-f 200k`; `pyocd cmd -c "reset halt"` recovers a target
-that no longer responds.
+SWD is always driven at a fixed `-f 8m`. A `SWD/JTAG communication failure
+(Unexpected ACK '5')` after the core has been left halted or locked up is a
+physical interface/USB problem - reseat the probe and USB cable, power-cycle
+the board, then `pyocd cmd -c "reset halt"`. Do not lower the SWD clock to
+work around it.
 
 ### SPI clock ordering fix (verified)
 
@@ -407,10 +408,11 @@ reflects the removed version until you re-run `configure`. Symptom:
 
 `SWD/JTAG communication failure (Unexpected ACK '5'/'6' or No ACK)` happens
 often; `pyocd list` still shows the probe, so it is the target side. Use
-`-f 200k` for every pyocd invocation. If the target stops answering even at
-that clock, **power-cycle the board** (battery and USB) - and note that a
-mid-transfer failure shows up as a **truncated flash write**, which looks
-exactly like a firmware that never starts. Verify after flashing.
+`-f 8m` for every pyocd invocation and treat a dropout as a physical
+interface/USB problem: reseat the probe and cable, then **power-cycle the
+board** (battery and USB). Do not lower the clock. A mid-transfer failure
+shows up as a **truncated flash write**, which looks exactly like a firmware
+that never starts. Verify after flashing.
 
 ### hwdef.dat changes need a re-configure
 
@@ -586,8 +588,9 @@ to 15. Any script that resets this board must select core 1 first;
 `ululu_boot_diag.py` and `ululu_imu_mavlink.py` already do.
 
 What remains true: a **truncated flash write** still looks exactly like a
-firmware that never starts, so verify the image after flashing. And SWD still
-drops out at high clock rates - use `-f 8m`, falling back to `-f 200k`.
+firmware that never starts, so verify the image after flashing. SWD runs at a
+fixed `-f 8m`; when it drops out, fix the physical interface/USB connection
+rather than the clock.
 
 ### CY_GPIO_DM_HIGHZ is ANALOG on this part, not a digital input
 
@@ -737,19 +740,84 @@ rejected with no obvious reason.
 
 ### WIFI current status: bidirectional UDP and IMU verified
 
-After mode 3 was reconfigured and the SCB7 consumer forcibly rebuilt, the
-working protocol uses 4-byte ACK reads, 36-byte GET reads, and full-duplex DATA
-frames of `4 + max(txlen, 32)` bytes. Preserve incoming DATA replies in the RX
-queue, including during sends. `HAL_UART_NUM_SERIAL_PORTS` must be at least 7
-for logical port SERIAL6. After hwdef changes, reconfigure and rebuild the
-consumers; an incremental build alone can retain stale SCB7 settings.
+After mode 3 was reconfigured and the SCB7 consumer forcibly rebuilt, the link
+carries bidirectional MAVLink. Validation used only a UDP listener on port
+14550: over 20 seconds it received 201 `RAW_IMU` messages and 20 HEARTBEATs
+from `10.42.0.234`, plus a requested `PARAM_VALUE` (`SERIAL6_PROTOCOL=2`) and
+one `COMMAND_ACK` (command 511, result 0). That is a short bench result, not a
+stability or flight test. Inspect `infineon_boot_marker` and `infineon_wifi_diag`
+by symbol from the current ELF, rather than saved addresses.
 
-Validation used only a UDP listener on port 14550: over 20 seconds it received
-201 `RAW_IMU` messages and 20 HEARTBEATs from `10.42.0.234`, plus requested
-`PARAM_VALUE` (`SERIAL6_PROTOCOL=2`) and `COMMAND_ACK` (command 511, result 0).
-This verifies bidirectional UDP and IMU telemetry for that interval; long-term
-stability and flight have not been tested. Inspect `infineon_boot_marker` and
-`infineon_wifi_diag` by symbol from the current ELF, rather than saved addresses.
+Implementation baseline: commits `4f474232d0` and `9f61915390` on branch
+`wifi-verify`, **not merged to master**. Treat those two commits as the
+starting point rather than as a permanent HEAD.
+
+### WIFI telemetry handoff: code entry points
+
+SERIAL6 is the module, and everything above the HAL treats it as a UART:
+
+| layer | location |
+|---|---|
+| UART adapter (`AP_HAL::UARTDriver`) | `libraries/AP_HAL_Infineon/WiFiDriver.{h,cpp}` |
+| packet protocol over SCB7 | `libraries/AP_HAL_Infineon/WiFiSPI.{h,cpp}` |
+| SERIAL6 slot | `libraries/AP_HAL_Infineon/HAL_Infineon_Class.cpp` (`HAL_WIFI_SPI_ENABLED` selects `WiFiDriver::get_singleton()`) |
+| parameter group + boot probe | `libraries/AP_Vehicle/AP_Vehicle.cpp` (`AP_SUBGROUPPTR(wifi, "WIFI", 34, ...)`; bound in `setup()` before `load_parameters()`) |
+| scheduler task | `libraries/AP_Vehicle/AP_Vehicle.cpp`: `SCHED_TASK_CLASS(Infineon::WiFiDriver, &Infineon::WiFiDriver::instance, update, 50, 50, 243)` |
+| message entry | `libraries/GCS_MAVLink/GCS_Common.cpp`: `send_raw_imu()` and `handle_command_set_message_interval()` |
+
+At runtime `WiFiDriver::update()` sends queued `_writebuf` bytes and places
+incoming bytes in `_readbuf`; the MAVLink layer consumes them through `_read()`.
+`_write()` only queues bytes. `boot_probe()` also performs synchronous SPI from
+`AP_Vehicle::setup()`, before `AP_Scheduler::init()`, so transfers are not
+restricted to the 50 Hz task.
+
+### Using SERIAL6 for telemetry
+
+- Set `SERIAL6_PROTOCOL=2` (MAVLink2) and `WIFIENABLE=1`; point `WIFIIP0..3` at
+the ground-station address and `WIFIPORT` at its UDP port (14550 is the value
+used in the verified run). SSID and password live in `WIFISSID0..31` and
+`WIFIPASS_PW1..63` (no `PW0`) and are not recorded here.
+- The ground station listens on UDP 14550 and sends a 1 Hz HEARTBEAT to keep
+the link up.
+- Request `RAW_IMU` with `MAV_CMD_SET_MESSAGE_INTERVAL` at 100000 us (10 Hz).
+It lands in `handle_command_set_message_interval()` and is answered with
+`COMMAND_ACK`.
+- Do not treat a HEARTBEAT on SERIAL0 as proof of the WIFI link: SERIAL0 also
+defaults to MAVLink2 and produces the same stream with no module fitted.
+`INFINEON_BOOT_WIFI_LINK` (18) in `infineon_boot_marker` only proves `init()`
+and `connect()` succeeded, not that telemetry flows; only the UDP
+request/response above is an end-to-end acceptance check.
+
+### Build and link constraints
+
+`HAL_UART_NUM_SERIAL_PORTS` must be at least 7 so logical SERIAL6 exists. SCB7
+runs SPI mode 3, which is verified working; the measured SCK is about 6.25 MHz,
+not the 10 MHz the module documentation advertises, and that is enough for the
+observed stream. After any `hwdef.dat` change run `./build-copter.sh --configure`
+and force a rebuild of the SCB7 consumers - an incremental build keeps stale
+clock settings. Do not re-open the GPIO/divider guesses recorded above unless a
+measurement contradicts them.
+
+### Protocol invariants to preserve
+
+ACK replies are 4 bytes (header only), GET replies are 36 bytes
+(`4 + recvive_size`), and DATA frames are `4 + max(txlen, 32)` bytes. Incoming
+DATA replies must stay in the RX queue even while a send is in flight; dropping
+them is what broke duplex operation before.
+
+### Known limits before trusting this link
+
+The short bench verification above does not cover backpressure or recovery.
+Known gaps: under backpressure
+`write_pending()` reads one chunk from `_writebuf` and ignores the remainder
+reported by `_wifi.send()`, so the tail of a burst is dropped; `init()` does not
+clear a queue left over from a previous connection; reconnect behaviour,
+sustained load and flight are untested. The next step for application telemetry
+is an end-to-end acceptance run, not more blind SPI changes.
+
+Raw evidence, if still present, is under `/home/Sighthesia/.cache/wifi-debug/`
+(`udp-sustained.json`, `duplex-fixed-waveform/`). That directory is a cache, not
+an archive: confirm the files exist before citing them.
 
 Ruled out: the claimed PRT0 overwrite came from reading the wrong port;
 recheck the port derived from `HAL_WIFI_SPI_INT_PIN` before revisiting it.
