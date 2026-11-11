@@ -282,7 +282,7 @@ header rather than by hand:
 | `SCB_SPI_CTRL` | SCB + **0x20** | not 0x100; 0x100 reads zero and looks like "SPI not configured" |
 | `SCB_SPI_STATUS` | SCB + 0x24 | same block, not 0x104 |
 | `TCPWM_CNT_PERIOD` | counter + **0x20** | 0x40 is `TR_CMD`; reading 0x40 gave "PERIOD = 0" and a false "tick frozen" |
-| `GPIO_PRT.CFG` | PRT + **0x44** | 0x04 is `OUT_CLR`; reading 0x04 made a correctly driven port look ANALOG |
+| `GPIO_PRT.CFG` | PRT + **0x44** | 0x04 is `OUT_CLR`; reading 0x04 made a correctly driven port look ANALOG. Watch the *port* too: PRT0 CFG is 0x403100**44**, PRT2 CFG is 0x403101**44**. Reading the wrong port's CFG shows a stale-looking nibble and sends you chasing a pin that was configured correctly all along |
 | `GPIO_PRT.IN` | PRT + 0x10 | |
 | `GPIO_PRT15` base | **0x40310780** | not 0x403100F0; stride is 0x80 and the index is the base |
 | DW1 channel n | **0x40298000 + 0x40*n** | the array sits at 0x8000, so ch16 is 0x40298400, not 0x40290b00 |
@@ -664,7 +664,7 @@ during static initialisation, so binding `vehicle.wifi` there captures a null
 pointer and update() is silently never called. Bind the static member instance
 directly instead.
 
-### WIFI module: init() fails at SetWiFiInfo, the reply header reads back as zero
+### WIFI module: historical SetWiFiInfo failure (superseded below)
 
 An earlier version of this file claimed the WIFI link was verified end to end.
 That is withdrawn, and the way it was wrong is worth recording because the
@@ -681,26 +681,24 @@ The check that would have settled it was already in the tree: `boot_probe()`
 only sets `INFINEON_BOOT_WIFI_LINK` (18) if `connect()` returns true, and
 `connect()` requires `init()` to succeed, which requires `SetWiFiInfo` to be
 answered with `ReplyOK`. Reading the boot marker after a boot with
-`WIFIENABLE=1` shows 15 (main loop) and never 18 - the link was never up. A
+`WIFIENABLE=1` showed 15 (main loop) and never 18 in that test. A
 marker that is asserted only on real success is worth more than a byte stream
 that can come from another port.
 
-What is measured now, with the laptop hotspot as the access point:
+Historical observations with the laptop hotspot (before the verified fixes below):
 
 - the module was once seen to **join**: the hotspot handed it `10.42.0.234`
   over DHCP and the ARP entry was REACHABLE. This is a single observation that
-  has **not** been reproduced, and it cannot currently be re-checked because
-  the hotspot is off. Treat it as a lead, not as established fact - in
+  was not reproduced at that stage because the hotspot was off. It did not
+  establish that the supplied configuration was used - in
   particular it does not show the module acted on the *SSID we sent*, only
   that something associated at some point.
-- `WiFiSPI::init()` still reports failure, because `set_parameter()` requires
-  the reply command to be `ReplyOK` and the reply header comes back as **0**
+- `WiFiSPI::init()` reported failure: `set_parameter()` required
+  the reply command to be `ReplyOK`, but the reply header came back as **0**
   (command 0, length 0)
 
-So the command reaches the module and the module acts on it, but nothing
-appears on MISO. This is the same signature the BMI088 showed before its
-pull-up was added, so the next step is a scope on the WIFI bus rather than
-more register reading.
+These observations did not establish whether the command was acted on or
+whether MISO was driven. A zero reply alone does not prove a hardware fault.
 
 `infineon_wifi_diag` (see `BootMarker.h`) records how far the bring-up got and
 the raw reply header of the rejected command, so one RAM read after boot tells
@@ -714,7 +712,7 @@ the two failure modes apart:
 [5] raw reply header, command<<16 | length, 0xDEAD if read_reply() failed
 ```
 
-SCB7 itself is configured correctly, so do not go looking there first:
+Historical SCB7 register snapshot (not proof that the active build used the intended configuration):
 
 ```
 SCB7_CTRL     = 0x81000003   (EN=1, MODE=SPI, OVS=3 for prescaler 4)
@@ -736,6 +734,27 @@ first entry is 1.
 A group carrying `AP_PARAM_FLAG_ENABLE` (here `WIFIENABLE`) hides all of its
 children until it is set to 1, so enable it first or every child write is
 rejected with no obvious reason.
+
+### WIFI current status: bidirectional UDP and IMU verified
+
+After mode 3 was reconfigured and the SCB7 consumer forcibly rebuilt, the
+working protocol uses 4-byte ACK reads, 36-byte GET reads, and full-duplex DATA
+frames of `4 + max(txlen, 32)` bytes. Preserve incoming DATA replies in the RX
+queue, including during sends. `HAL_UART_NUM_SERIAL_PORTS` must be at least 7
+for logical port SERIAL6. After hwdef changes, reconfigure and rebuild the
+consumers; an incremental build alone can retain stale SCB7 settings.
+
+Validation used only a UDP listener on port 14550: over 20 seconds it received
+201 `RAW_IMU` messages and 20 HEARTBEATs from `10.42.0.234`, plus requested
+`PARAM_VALUE` (`SERIAL6_PROTOCOL=2`) and `COMMAND_ACK` (command 511, result 0).
+This verifies bidirectional UDP and IMU telemetry for that interval; long-term
+stability and flight have not been tested. Inspect `infineon_boot_marker` and
+`infineon_wifi_diag` by symbol from the current ELF, rather than saved addresses.
+
+Ruled out: the claimed PRT0 overwrite came from reading the wrong port;
+recheck the port derived from `HAL_WIFI_SPI_INT_PIN` before revisiting it.
+Late sampling and the 2us CS setup delay are configuration details, not
+individually proven causes of the earlier zero replies.
 
 ## MT9V034 camera: SCCB works, PCLK cannot reach a TCPWM counter
 
