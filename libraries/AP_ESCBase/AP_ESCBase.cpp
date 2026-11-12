@@ -38,6 +38,14 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Values: 0:Inactive,1:Start zero throttle handshake
     // @User: Advanced
     AP_GROUPINFO("TEST", 4, AP_ESCBase, _test, 0),
+
+    // @Param: FMT
+    // @DisplayName: ESC Bus control frame format
+    // @Description: Wire format of the 1 kHz control broadcast. Legacy is the 16 byte TYPE/NODE/LEN frame that supports polling; Compact is the 12 byte fixed broadcast with no poll field. Takes effect after a reboot: the worker latches this value when it starts so the format cannot change in flight. A compact peer must be built for the same format; the two are not auto-detected.
+    // @Values: 0:Legacy 16 byte,1:Compact 12 byte
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("FMT", 5, AP_ESCBase, _fmt, 0),
     AP_GROUPEND
 };
 
@@ -163,6 +171,14 @@ void AP_ESCBase::thread()
     _uart->configure_parity(1);
     _uart->set_stop_bits(1);
     _uart->set_flow_control(AP_HAL::UARTDriver::FLOW_CONTROL_DISABLE);
+
+    // Latch the control frame format once. A parameter change mid-run must not
+    // change the wire format, and the parser must not be handed bytes produced
+    // for the other format, so discard whatever the UART already holds.
+    _compact = _fmt.get() == 1;
+    _parser.reset();
+    drain_rx();
+
     ESCBus::Snapshot snapshot;
     ESCBus::Cadence cadence;
     while (true) {
@@ -179,16 +195,28 @@ void AP_ESCBase::thread()
                 _missed_replies++;
                 _reply.node = 0;
             }
+            // The compact frame has no poll field, so a compact peer is never
+            // polled. Forcing the node to zero here keeps that invariant in one
+            // place instead of relying on the parameter being set consistently.
             if (!_uart->tx_pending() && _uart->txspace() >= 16) {
                 uint8_t payload[8];
-                const uint8_t poll = snapshot.poll ? _next_node : 0;
+                const uint8_t poll = (!_compact && snapshot.poll) ? _next_node : 0;
                 _safety.payload(snapshot, now, permitted(), poll, payload);
                 ESCBus::bench_payload(snapshot, now, hal.util->get_soft_armed(),
                     SRV_Channels::get_emergency_stop() ||
                     hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED, payload);
-                uint8_t frame[16];
-                ESCBus::encode(ESCBus::CTRL, 0, 15, _seq, payload, sizeof(payload), frame);
-                if (_uart->write(frame, sizeof(frame)) == sizeof(frame)) {
+                uint8_t frame[16] {};
+                uint8_t frame_len;
+                if (_compact) {
+                    // payload[6] is the ARM byte and payload[0..5] the six
+                    // slots, so both formats share one safety decision.
+                    frame_len = ESCBus::encode_compact(_seq, payload[6], payload, frame);
+                } else {
+                    frame_len = ESCBus::encode(ESCBus::CTRL, 0, 15, _seq, payload, 8, frame);
+                }
+                if (frame_len == 0) {
+                    _tx_errors++;
+                } else if (_uart->write(frame, frame_len) == frame_len) {
                     _sent_frames++;
                     _reply = {now, poll, _seq};
                     _seq++;
@@ -209,8 +237,30 @@ void AP_ESCBase::thread()
     }
 }
 
+void AP_ESCBase::drain_rx()
+{
+    // Bytes queued before the format was latched belong to the previous format
+    // (or to a previous boot). Feeding them to the parser would be decoding two
+    // formats from one stream, so they are dropped unread.
+    uint8_t discard[32];
+    uint8_t guard = 0;
+    while (_uart->available() > 0 && guard++ < 64) {
+        const uint32_t available = _uart->available();
+        const uint16_t wanted = available > sizeof(discard) ? sizeof(discard) : available;
+        if (_uart->read(discard, wanted) <= 0) {
+            break;
+        }
+    }
+}
+
 void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
 {
+    // A compact peer never replies, so there is nothing to parse in that mode.
+    // Not running the legacy parser here is what keeps the two formats from
+    // being mixed within one stream.
+    if (_compact) {
+        return;
+    }
     uint8_t buf[128];
     // Infineon available() refreshes the DMA producer position; read() alone
     // cannot see bytes still accounted for by the hardware ring.

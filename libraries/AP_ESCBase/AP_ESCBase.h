@@ -21,11 +21,16 @@ public:
 private:
     void thread();
     void receive(const ESCBus::Snapshot &snapshot, uint32_t now);
+    void drain_rx();
     bool permitted() const;
 
     AP_Int8 _test;
     bool _test_initialised = false;
     uint32_t _test_until_us = 0;
+    AP_Int8 _fmt;
+    // Latched by the worker on its first pass. Reading the parameter on every
+    // slot would let a stray parameter write change the wire format in flight.
+    bool _compact = false;
     AP_Int8 _poll;
     AP_Int8 _poles;
     AP_Int16 _caps;

@@ -16,6 +16,20 @@ constexpr uint32_t PERIOD_US = 1000;
 constexpr uint32_t OUTPUT_TIMEOUT_US = 100000;
 constexpr uint32_t REPLY_TIMEOUT_US = 950;
 
+// Optional fixed 12-byte control broadcast: SYNC(2) SEQ(1) FLAGS(1) THR(6)
+// CRC(2).  See docs/ESC_BUS_PROTOCOL.md section 4.2.1.  It carries no node,
+// length or poll byte because it is broadcast-only and the receiver never
+// replies, so there is nothing to poll.
+constexpr uint8_t COMPACT_FRAME_LEN = 12;
+constexpr uint8_t COMPACT_SYNC0 = 0xB5;
+constexpr uint8_t COMPACT_SYNC1 = 0xEC;
+// CRC covers SEQ..THR[5]; SYNC is excluded so it can be used for resync.
+constexpr uint8_t COMPACT_CRC_SPAN = 8;
+
+enum Flags : uint8_t {
+    FLAG_ARM = 0x01, FLAG_BRAKE = 0x02, FLAG_DIR_REV = 0x04, FLAG_RESERVED = 0xF8
+};
+
 enum Type : uint8_t {
     CTRL = 1, TEL, PARAM_REQ, PARAM_RSP, NODE_CMD, NODE_INFO, NODE_ACK
 };
@@ -130,6 +144,99 @@ private:
     uint8_t _buf[MAX_FRAME] {};
     uint8_t _used = 0;
     uint32_t _last_byte_us = 0;
+};
+
+// Encoder for the compact broadcast.  `flags` and `thr` come from the same
+// Safety/bench policy the legacy frame uses, so the two formats can never
+// disagree about what was permitted.
+inline uint8_t encode_compact(uint8_t seq, uint8_t flags, const uint8_t thr[NODE_COUNT],
+                              uint8_t *out)
+{
+    if ((flags & FLAG_RESERVED) != 0) {
+        return 0;
+    }
+    out[0] = COMPACT_SYNC0;
+    out[1] = COMPACT_SYNC1;
+    out[2] = seq;
+    out[3] = flags;
+    memcpy(out + 4, thr, NODE_COUNT);
+    const uint16_t crc = crc16(out + 2, COMPACT_CRC_SPAN);
+    out[COMPACT_FRAME_LEN - 2] = crc >> 8;
+    out[COMPACT_FRAME_LEN - 1] = crc & 0xFF;
+    return COMPACT_FRAME_LEN;
+}
+
+struct CompactFrame {
+    uint8_t seq;
+    uint8_t flags;
+    uint8_t thr[NODE_COUNT];
+};
+
+// Strict compact decoder, used by the host tests and by any future FC-side
+// consumer of a compact frame.  It is deliberately strict about length and
+// reserved bits: a frame that fails either is not a partial command.
+inline bool decode_compact(const uint8_t *buf, uint8_t len, CompactFrame &out)
+{
+    if (len != COMPACT_FRAME_LEN || buf[0] != COMPACT_SYNC0 || buf[1] != COMPACT_SYNC1) {
+        return false;
+    }
+    if ((buf[3] & FLAG_RESERVED) != 0) {
+        return false;
+    }
+    const uint16_t want = uint16_t((uint16_t(buf[COMPACT_FRAME_LEN - 2]) << 8) | buf[COMPACT_FRAME_LEN - 1]);
+    if (crc16(buf + 2, COMPACT_CRC_SPAN) != want) {
+        return false;
+    }
+    out.seq = buf[2];
+    out.flags = buf[3];
+    memcpy(out.thr, buf + 4, NODE_COUNT);
+    return true;
+}
+
+// Resynchronising byte-stream splitter for the compact format.
+//
+// A payload may itself contain 0xB5 0xEC, so the sync bytes are not proof of a
+// frame start.  What makes this safe is the combination the document requires:
+// the length is fixed, the CRC covers every semantic byte, and a rejected
+// candidate drops exactly one byte so a false header can never step over a real
+// frame.  Bytes are never skipped based on an unvalidated header.
+class CompactParser {
+public:
+    void reset() { _used = 0; }
+
+    bool feed(uint8_t b, CompactFrame &frame)
+    {
+        if (_used == sizeof(_buf)) {
+            discard();
+        }
+        _buf[_used++] = b;
+        for (uint8_t pos = 0; pos + 1 < _used; pos++) {
+            if (_buf[pos] != COMPACT_SYNC0 || _buf[pos + 1] != COMPACT_SYNC1) {
+                continue;
+            }
+            if (_used - pos < COMPACT_FRAME_LEN) {
+                continue;
+            }
+            if (!decode_compact(_buf + pos, COMPACT_FRAME_LEN, frame)) {
+                continue;
+            }
+            const uint8_t remaining = _used - pos - COMPACT_FRAME_LEN;
+            memmove(_buf, _buf + pos + COMPACT_FRAME_LEN, remaining);
+            _used = remaining;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    void discard()
+    {
+        memmove(_buf, _buf + 1, --_used);
+    }
+    // One frame plus a partial candidate is enough: the scan restarts at every
+    // buffered byte, so no more history than the longest frame is needed.
+    uint8_t _buf[COMPACT_FRAME_LEN] {};
+    uint8_t _used = 0;
 };
 
 struct Snapshot {

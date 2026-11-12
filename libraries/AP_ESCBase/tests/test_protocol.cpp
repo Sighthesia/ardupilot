@@ -1,8 +1,15 @@
 /* Host tests of production code; vectors from tools/escbus/gen_vectors.py.
  * Reference patterns: https://github.com/ArduPilot/ardupilot
+ *
+ * The frame corpus is not copied here.  test_fc.py runs the shared generator
+ * with --emit-c and compiles this file against its output, so the flight
+ * controller's encoder is checked against the same bytes the ESC's parser is
+ * checked against.  A copy in each test tree would let the two drift while both
+ * stayed green.
  */
 #include "../ESCBase_Protocol.h"
 #include "../../AP_HAL_Infineon/UARTBaud.h"
+#include "escbus_generated_vectors.h"
 #include <assert.h>
 #include <stdio.h>
 #include <vector>
@@ -173,5 +180,187 @@ int main()
     CHECK(Infineon::uart_divider(100000000, 0) == 255);
     CHECK(Infineon::uart_divider(100000000, 1) == 255);
     CHECK(Infineon::uart_divider(100000000, UINT32_MAX) == 0);
+
+    // ---- compact CTRL ----------------------------------------------------
+    // The generator is the single source of truth for both sides' bytes.
+    CHECK(crc16(reinterpret_cast<const uint8_t *>("123456789"), 9) == ESCBUS_GEN_CRC_SELFTEST);
+    CHECK(crc16(nullptr, 0) == 0xFFFF);
+    {
+        const uint8_t eight[] = {0, 1, 2, 3, 4, 5, 6, 7};
+        CHECK(crc16(eight, 8) == ESCBUS_GEN_CRC_SELFTEST2);
+    }
+    for (unsigned i = 0; i < ESCBUS_GEN_COMPACT_COUNT; i++) {
+        uint8_t encoded_compact[COMPACT_FRAME_LEN] {};
+        CHECK(encode_compact(escbus_gen_compact_seq[i], escbus_gen_compact_flags[i],
+                             escbus_gen_compact_thr[i], encoded_compact) == COMPACT_FRAME_LEN);
+        CHECK(memcmp(encoded_compact, escbus_gen_compact[i], COMPACT_FRAME_LEN) == 0);
+        CompactFrame decoded {};
+        CHECK(decode_compact(escbus_gen_compact[i], COMPACT_FRAME_LEN, decoded));
+        CHECK(decoded.seq == escbus_gen_compact_seq[i]);
+        CHECK(decoded.flags == escbus_gen_compact_flags[i]);
+        CHECK(memcmp(decoded.thr, escbus_gen_compact_thr[i], NODE_COUNT) == 0);
+    }
+    // Reserved flag bits are a rejection, not a partial apply.
+    {
+        uint8_t out[COMPACT_FRAME_LEN] {};
+        CHECK(encode_compact(1, FLAG_ARM | 0x08, escbus_gen_compact_thr[0], out) == 0);
+        CompactFrame decoded {};
+        auto reserved = std::vector<uint8_t>(escbus_gen_compact[0],
+                                             escbus_gen_compact[0] + COMPACT_FRAME_LEN);
+        reserved[3] |= 0x80;
+        reserved[COMPACT_FRAME_LEN - 2] = crc16(reserved.data() + 2, COMPACT_CRC_SPAN) >> 8;
+        reserved[COMPACT_FRAME_LEN - 1] = crc16(reserved.data() + 2, COMPACT_CRC_SPAN) & 0xFF;
+        CHECK(!decode_compact(reserved.data(), COMPACT_FRAME_LEN, decoded));
+        // Wrong length in either direction.
+        CHECK(!decode_compact(escbus_gen_compact[0], COMPACT_FRAME_LEN - 1, decoded));
+        CHECK(!decode_compact(escbus_gen_compact[0], COMPACT_FRAME_LEN + 1, decoded));
+        // A legacy frame must not decode as compact, and vice versa.
+        CHECK(!decode_compact(escbus_gen_legacy[0], COMPACT_FRAME_LEN, decoded));
+        CHECK(encode_compact(0, FLAG_ARM, escbus_gen_compact_thr[0], out) == COMPACT_FRAME_LEN);
+        CHECK(out[0] == COMPACT_SYNC0 && out[1] == COMPACT_SYNC1);
+        CHECK(out[0] != 0xB5 || out[1] != 0xEB);
+    }
+    // Every single-bit corruption must be rejected: this is the CRC claim.
+    for (unsigned i = 0; i < ESCBUS_GEN_COMPACT_COUNT; i++) {
+        for (unsigned bit = 0; bit < COMPACT_FRAME_LEN * 8; bit++) {
+            auto corrupt = std::vector<uint8_t>(escbus_gen_compact[i],
+                                                escbus_gen_compact[i] + COMPACT_FRAME_LEN);
+            corrupt[bit / 8] ^= uint8_t(1U << (bit % 8));
+            CompactFrame decoded {};
+            const bool accepted = decode_compact(corrupt.data(), COMPACT_FRAME_LEN, decoded);
+            // Corrupting a sync byte makes it a different frame, not a valid one.
+            CHECK(!accepted);
+        }
+    }
+    // SEQ is not filtered: a duplicate, a jump and a wrap are all valid
+    // snapshots.  That matches the legacy receiver and is what makes a replayed
+    // frame idempotent rather than a reason to wait another timeout period.
+    {
+        CompactFrame decoded {};
+        uint8_t out[COMPACT_FRAME_LEN] {};
+        CHECK(encode_compact(7, FLAG_ARM, escbus_gen_compact_thr[1], out) == COMPACT_FRAME_LEN);
+        CHECK(decode_compact(out, COMPACT_FRAME_LEN, decoded) && decoded.seq == 7);
+        CHECK(decode_compact(out, COMPACT_FRAME_LEN, decoded) && decoded.seq == 7); // duplicate
+        CHECK(encode_compact(0xFF, FLAG_ARM, escbus_gen_compact_thr[1], out) == COMPACT_FRAME_LEN);
+        CHECK(decode_compact(out, COMPACT_FRAME_LEN, decoded) && decoded.seq == 0xFF);
+        CHECK(encode_compact(0x00, FLAG_ARM, escbus_gen_compact_thr[1], out) == COMPACT_FRAME_LEN);
+        CHECK(decode_compact(out, COMPACT_FRAME_LEN, decoded) && decoded.seq == 0x00); // wrap
+        CHECK(encode_compact(0x40, FLAG_ARM, escbus_gen_compact_thr[1], out) == COMPACT_FRAME_LEN);
+        CHECK(decode_compact(out, COMPACT_FRAME_LEN, decoded) && decoded.seq == 0x40); // jump
+    }
+    // Byte-stream splitter: arbitrary slicing, embedded SYNC, dropped and
+    // inserted bytes, and noise must all still find the real frame.
+    for (unsigned i = 0; i < ESCBUS_GEN_COMPACT_COUNT; i++) {
+        const uint8_t *frame_bytes = escbus_gen_compact[i];
+        for (unsigned split = 0; split <= COMPACT_FRAME_LEN; split++) {
+            CompactParser parser;
+            CompactFrame decoded {};
+            bool found = false;
+            for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+                found |= parser.feed(frame_bytes[b], decoded);
+                if (b + 1 == split) {
+                    parser.reset(); // models a resync boundary between slices
+                }
+            }
+            // Either the whole frame arrived in one slice, or the reset
+            // discarded a prefix and the frame is legitimately lost.
+            if (split == 0 || split == COMPACT_FRAME_LEN) {
+                CHECK(found);
+                CHECK(decoded.seq == escbus_gen_compact_seq[i]);
+            }
+        }
+    }
+    {
+        // A payload containing the sync bytes, a truncated candidate and a bad
+        // CRC ahead of a good frame.  Nothing may skip the real frame.
+        CompactParser parser;
+        CompactFrame decoded {};
+        const uint8_t noise[] = {0x00, 0xB5, 0xEC, 0xFF, 0x01, 0x02, 0xB5, 0xEC, 0x10};
+        bool found = false;
+        for (const uint8_t b : noise) {
+            found |= parser.feed(b, decoded);
+        }
+        CHECK(!found);
+        for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+            found |= parser.feed(escbus_gen_compact[0][b], decoded);
+        }
+        CHECK(found);
+        CHECK(decoded.seq == escbus_gen_compact_seq[0]);
+        CHECK(memcmp(decoded.thr, escbus_gen_compact_thr[0], NODE_COUNT) == 0);
+    }
+    {
+        // Two frames back to back with no gap must both be found, and a frame
+        // whose payload embeds a false header must not yield a phantom frame.
+        CompactParser parser;
+        CompactFrame decoded {};
+        unsigned found = 0;
+        for (unsigned i = 0; i < 2; i++) {
+            for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+                if (parser.feed(escbus_gen_compact[i][b], decoded)) {
+                    found++;
+                    CHECK(decoded.seq == escbus_gen_compact_seq[i]);
+                }
+            }
+        }
+        CHECK(found == 2);
+        // Insert a byte in the middle of a frame: the frame is lost, but the
+        // parser must recover on the next one.
+        CompactParser recovering;
+        found = 0;
+        for (unsigned b = 0; b < 5; b++) {
+            found += recovering.feed(escbus_gen_compact[0][b], decoded) ? 1 : 0;
+        }
+        found += recovering.feed(0xAA, decoded) ? 1 : 0;
+        for (unsigned b = 5; b < COMPACT_FRAME_LEN; b++) {
+            found += recovering.feed(escbus_gen_compact[0][b], decoded) ? 1 : 0;
+        }
+        CHECK(found == 0);
+        for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+            found += recovering.feed(escbus_gen_compact[1][b], decoded) ? 1 : 0;
+        }
+        CHECK(found == 1);
+        CHECK(decoded.seq == escbus_gen_compact_seq[1]);
+    }
+    {
+        // A dropped byte loses the frame but must not stall the parser.
+        CompactParser parser;
+        CompactFrame decoded {};
+        bool found = false;
+        for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+            if (b == 6) {
+                continue;
+            }
+            found |= parser.feed(escbus_gen_compact[2][b], decoded);
+        }
+        CHECK(!found);
+        found = false;
+        for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+            found |= parser.feed(escbus_gen_compact[2][b], decoded);
+        }
+        CHECK(found);
+        CHECK(decoded.seq == escbus_gen_compact_seq[2]);
+    }
+    // The legacy parser must be unaffected by the compact additions, and it
+    // must not accept a compact frame as a legacy one.
+    for (unsigned i = 0; i < ESCBUS_GEN_LEGACY_COUNT; i++) {
+        Parser legacy;
+        Frame legacy_frame {};
+        bool found = false;
+        for (unsigned b = 0; b < escbus_gen_legacy_len[i]; b++) {
+            found |= legacy.feed(escbus_gen_legacy[i][b], 100, legacy_frame);
+        }
+        // Only the ESC-sourced replies are accepted by the FC-side parser.
+        const uint8_t src = escbus_gen_legacy[i][3] >> 4;
+        CHECK(found == (src >= 1 && src <= NODE_COUNT));
+    }
+    {
+        Parser legacy;
+        Frame legacy_frame {};
+        bool found = false;
+        for (unsigned b = 0; b < COMPACT_FRAME_LEN; b++) {
+            found |= legacy.feed(escbus_gen_compact[0][b], 100, legacy_frame);
+        }
+        CHECK(!found);
+    }
     printf("%u production protocol/safety/timing/divider checks passed\n", checks);
 }
