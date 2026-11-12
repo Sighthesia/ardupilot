@@ -143,6 +143,30 @@ int main()
     frame.payload[13] = 0;
     CHECK(reply.accept(frame, 1900));
 
+    Snapshot bench;
+    bench.generation = 1;
+    bench.produced_us = 100;
+    bench.bench_until_us = 3000100;
+    memset(out, 255, sizeof(out));
+    bench_payload(bench, 101, false, false, out);
+    CHECK(out[6] == 1 && out[7] == 0);
+    for (unsigned i = 0; i < 6; i++) {
+        CHECK(out[i] == 0);
+    }
+    memset(out, 0, sizeof(out));
+    bench_payload(bench, 3000100, false, false, out);
+    CHECK(out[6] == 0);
+    bench_payload(bench, 102, true, false, out);
+    CHECK(out[6] == 0);
+    bench_payload(bench, 102, false, true, out);
+    CHECK(out[6] == 0);
+    bench_payload(bench, 100100, false, false, out);
+    CHECK(out[6] == 0);
+    bench.produced_us = UINT32_MAX - 100;
+    bench.bench_until_us = 2000;
+    bench_payload(bench, 100, false, false, out);
+    CHECK(out[6] == 1);
+
     CHECK(Infineon::uart_divider(100000000, 500000) == 24);
     CHECK(Infineon::uart_divider(160000000, 500000) == 39);
     CHECK(Infineon::uart_divider(100000000, 115200) == 108);

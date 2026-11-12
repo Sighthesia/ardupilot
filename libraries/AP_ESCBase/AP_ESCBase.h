@@ -23,6 +23,9 @@ private:
     void receive(const ESCBus::Snapshot &snapshot, uint32_t now);
     bool permitted() const;
 
+    AP_Int8 _test;
+    bool _test_initialised = false;
+    uint32_t _test_until_us = 0;
     AP_Int8 _poll;
     AP_Int8 _poles;
     AP_Int16 _caps;

@@ -138,10 +138,24 @@ struct Snapshot {
     uint8_t slots[NODE_COUNT] {};
     uint8_t channels[NODE_COUNT] {255, 255, 255, 255, 255, 255};
     bool permitted = false;
+    uint32_t bench_until_us = 0;
     bool poll = false;
     uint8_t poles = 0;
     uint8_t caps = 0;
 };
+
+// Bench override can only grant zero-throttle permission while the vehicle
+// remains disarmed, and cannot outlive either its deadline or its producer.
+inline void bench_payload(const Snapshot &s, uint32_t now, bool vehicle_armed,
+                          bool inhibit, uint8_t out[8])
+{
+    if (s.bench_until_us && int32_t(s.bench_until_us - now) > 0 &&
+        s.generation && uint32_t(now - s.produced_us) < OUTPUT_TIMEOUT_US &&
+        !vehicle_armed && !inhibit) {
+        memset(out, 0, 8);
+        out[6] = 1;
+    }
+}
 
 // Shared production safety policy, exercised by the host tests.
 class Safety {

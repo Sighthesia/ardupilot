@@ -22,6 +22,13 @@
   require a future per-node configuration extension. Parameters take effect
   while disarmed.
 
+A disarmed bench handshake can be requested by writing `SERVO_ESCB_TEST=1`.
+It sends three seconds of ARM permission with all six throttles forced to zero
+and polling off, then returns to ordinary disarmed output. The parameter resets
+to zero immediately, and a stored value is ignored on boot. Vehicle arming,
+E-stop, hardware safety or stale producer output inhibit the test. Use only
+a prop-free secured motor with a current-limited supply and a matching peer.
+
 ## Safety and timing
 
 A dedicated HAL thread targets absolute 1 ms control slots independently of
@@ -44,6 +51,31 @@ AP_ESC_Telem stale-data timeout to expire. Mechanical RPM is `erpm*200/poles`.
 Protocol fault bits remain in driver diagnostics and are not reinterpreted as
 ArduPilot generic ESC flags. The driver exposes counters/status in RAM for
 software diagnostics; no MAVLink parameter management channel is provided.
+
+## Board wiring and bias
+
+The FC netlist places R2 (4.7 kohm to 3.3 V) on A / P13.1 / TX, while
+B / P13.0 / RX has no dedicated pull-up. With U16 unpopulated, R30 (120 ohm)
+couples these independent TTL directions. Remove that bridge for independent
+TX/RX operation; a populated bridge causes echo and output contention.
+
+Connect FC connector pin 2 / TX to ESC CN3.2 / P1.6 / RX. Connect ESC
+CN3.1 / P1.7 / TX to FC connector pin 1 / RX. Check cable continuity against
+pin numbers rather than TX/RX labels, whose perspective differs across boards.
+P1.7 HDSEL input experiments do not establish reception on the standard cable.
+
+For diode-isolated ESC replies, verify the diode cathode marking on the actual
+board. The netlist puts D1.1 on CN3.1 and D1.2 toward P1.7. With the usual
+BAT54WS numbering (1 cathode, 2 anode), this is a high-level sourcing path,
+not a low-level sinking open drain. An RX pull-up alone cannot make it pull
+low. Use a verified sink-only output arrangement and a dedicated FC RX
+pull-up to 3.3 V (4.7 kohm is a starting value; validate rise time at 500 kbaud).
+Keep ESC 5 V outputs isolated from the FC input. A pull-up on push-pull FC TX
+is generally redundant and is not the cause of negative UART levels.
+
+The diode datasheet for the fitted BOM part is available at
+https://datasheet.lcsc.com/datasheet/pdf/7faa091588ad02f4716f52e384e3baab.pdf?productCode=C7502694
+(pin numbering still requires the footprint/assembly cross-check).
 
 ## Current peer and hardware limitations
 

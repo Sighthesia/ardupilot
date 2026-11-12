@@ -32,6 +32,12 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Bitmask: 4:Current,5:Voltage,6:Temperature
     // @User: Advanced
     AP_GROUPINFO("CAPS", 3, AP_ESCBase, _caps, 0),
+    // @Param: TEST
+    // @DisplayName: ESC Bus zero throttle arming test
+    // @Description: Write 1 while disarmed to send zero throttle ARM permission for three seconds, then disarm the ESCs. Does not arm the vehicle. Requires propellers removed and a current limited supply. Automatically resets to zero; ignored on boot.
+    // @Values: 0:Inactive,1:Start zero throttle handshake
+    // @User: Advanced
+    AP_GROUPINFO("TEST", 4, AP_ESCBase, _test, 0),
     AP_GROUPEND
 };
 
@@ -51,6 +57,8 @@ void AP_ESCBase::stop_outputs()
 {
     WITH_SEMAPHORE(_sem);
     _snapshot.permitted = false;
+    _snapshot.bench_until_us = 0;
+    _test_until_us = 0;
     memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
     _suppress_push = true;
 }
@@ -87,6 +95,26 @@ void AP_ESCBase::update()
         next.generation = ++_generation;
     }
     next.permitted = permitted();
+    if (_test_until_us && int32_t(_test_until_us - next.produced_us) <= 0) {
+        _test_until_us = 0;
+    }
+    if (!_test_initialised) {
+        _test_initialised = true;
+        _test.set(0); // Never execute a request restored from persistent storage.
+    } else if (_test.get() != 0) {
+        const bool requested = _test.get() == 1;
+        _test.set(0);
+        if (requested && !hal.util->get_soft_armed() && !SRV_Channels::get_emergency_stop() &&
+            hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED) {
+            _test_until_us = next.produced_us + 3000000U;
+            GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "ESC Bus: zero throttle handshake 3s");
+        }
+    }
+    if (hal.util->get_soft_armed() || SRV_Channels::get_emergency_stop() ||
+        hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED) {
+        _test_until_us = 0;
+    }
+    next.bench_until_us = _test_until_us;
     // Keep the configuration stable while armed; worker receives one coherent copy.
     {
         WITH_SEMAPHORE(_sem);
@@ -116,6 +144,7 @@ void AP_ESCBase::update()
         WITH_SEMAPHORE(_sem);
         if (_suppress_push) {
             next.permitted = false;
+            next.bench_until_us = 0;
             memset(next.slots, 0, sizeof(next.slots));
             _suppress_push = false;
         }
@@ -154,6 +183,9 @@ void AP_ESCBase::thread()
                 uint8_t payload[8];
                 const uint8_t poll = snapshot.poll ? _next_node : 0;
                 _safety.payload(snapshot, now, permitted(), poll, payload);
+                ESCBus::bench_payload(snapshot, now, hal.util->get_soft_armed(),
+                    SRV_Channels::get_emergency_stop() ||
+                    hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED, payload);
                 uint8_t frame[16];
                 ESCBus::encode(ESCBus::CTRL, 0, 15, _seq, payload, sizeof(payload), frame);
                 if (_uart->write(frame, sizeof(frame)) == sizeof(frame)) {
