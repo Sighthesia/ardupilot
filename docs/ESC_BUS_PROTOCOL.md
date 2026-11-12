@@ -325,6 +325,69 @@ t=1000  下一超帧，poll 轮转 +1
 > **为什么不用 16 位油门**：6 路 × 2 字节会让 CTRL 变成 22 字节（440 µs），
 > 超帧占用升到 880 µs。1 µs 的量化误差远小于电机本身的死区。
 
+### 4.2.1 紧凑 CTRL（可选格式，12 字节）
+
+16 字节的 CTRL 在 8-O-1 下占 352 µs，是 1 ms 超帧里最大的一笔固定开销。
+一个只接收、不回传的节点根本用不到 `poll`，也用不到 `node` 与 `len` 字段：
+它的地址是编译期常量，载荷长度是固定的。紧凑格式就是把这些字段去掉之后
+剩下的最小集合。
+
+```
+偏移  长度  字段
+  0     2   SYNC   = 0xB5 0xEC
+  2     1   SEQ    发送方自增序号，回绕 0xFF -> 0x00
+  3     1   FLAGS  与 §4.2 的 flags 同一位定义
+  4     6   THR[0..5]   节点 1..6 的油门，0..255
+ 10     2   CRC16  CRC-16/CCITT-FALSE 覆盖 SEQ..THR[5]（8 字节）
+```
+
+固定 12 字节，8-O-1 下 **264 µs**（8N1 下 240 µs），比 16 字节少 88 µs。
+
+设计约束，逐条都是刻意的：
+
+| 约束 | 原因 |
+|---|---|
+| `SYNC = 0xB5 0xEC`，与 legacy 的 `0xB5 0xEB` 不同 | 两个格式的帧长、字段位置全都不同，必须能在第一个字节之后立刻区分 |
+| 没有 `node` 字节 | 紧凑格式**只有广播**，源恒为飞控、目的恒为全部节点 |
+| 没有 `len` 字节 | 长度固定 12，没有第二种可能 |
+| 没有 `poll` 字段 | 紧凑格式**不允许轮询**。接收方不回传，因此不存在 `B` 线冲突 |
+| CRC 覆盖 `SEQ..THR[5]` | 每一个语义字节都在 CRC 内；`SYNC` 不覆盖，只用于重同步 |
+| `FLAGS` 保留位必须为 0 | 收到保留位非 0 的帧整帧丢弃，不按未来语义猜测执行 |
+
+**`0xB5 0xEC` 不是“绝不会误认”的保证。** 载荷里可以出现任意字节，包括
+`0xB5 0xEC` 本身，所以字节流里可能出现看起来像帧头的东西。安全性来自
+**帧长固定 + CRC + 状态机边界**这三件事的组合：
+
+- 状态机只在一帧结束（CRC 判定完成）之后回到找 `SYNC` 的状态，
+  不会在帧中间接受第二个 `SYNC`。
+- CRC 覆盖 8 个语义字节，误判概率是 1/65536 量级，而不是靠 SYNC 的
+  16 位“唯一性”。
+- 校验失败时**只丢 1 字节**再重新扫描（§7.1），所以一个假帧头不会吞掉
+  后面的真帧。
+
+真实帧的载荷里出现 `B5 EC` 只会让解析器多尝试一个候选起点，最终由 CRC
+否定它。这一点有专门的乱流测试覆盖（`test_escbus.c` 的 `test_compact_noise`）。
+
+**SEQ 语义与 legacy 相同：接收方不按 SEQ 过滤。** 重复帧、跳跃帧、回绕帧
+都会被当作一份完整的状态快照接受。理由：紧凑帧没有增量语义，重放同一帧
+是幂等的；而丢一帧不应该让节点多等一个超时周期。这与 legacy 的行为一致，
+不是新的宽松点。飞控侧仍可用 SEQ 做链路质量统计（§7.3）。
+
+**两种格式不能混用。** 一个节点的电机控制只认一种格式：
+
+- 用 legacy CTRL 的节点只解析 `B5 EB` 帧。
+- 用紧凑 CTRL 的节点只解析 `B5 EC` 帧。
+
+没有“自动识别两种格式”的模式。自动双格式会让一个噪声字节有机会把节点
+切到另一种解释上，而两种解释对同一段字节给出完全不同的油门——这正是
+`direct_app.c` 的安全闸门要避免的那类含糊。格式由编译期/重启期配置决定，
+运行期不切换。
+
+**管理通道仍然只用 legacy 格式。** PARAM_REQ/RSP、NODE_CMD/INFO/ACK、TEL
+都带地址与长度，紧凑格式表达不了，也不需要：它们不是 1 kHz 热路径。
+一个用紧凑 CTRL 的节点如果要参与管理事务，管理帧仍按 §3 的 legacy 格式
+收发。管理帧**不能**产生解锁效果——只有 CTRL（任一格式）能表达 `ARM`。
+
 ### 4.3 TEL 帧（`TYPE=0x02`）
 
 ```
@@ -616,6 +679,29 @@ SYNC，此时按 LEN 跳会跳过真正的帧头。
 | `SERIAL3_PROTOCOL` | `52` |
 | RX/TX buffer | RX 128 / TX 64（RX 要能放下一个超帧的所有 TEL） |
 
+### 8.1.1 控制帧格式选择
+
+参数 `SERVO_ESCB_FMT`（`AP_ESCBase` 的 `FMT`）：
+
+| 值 | 含义 |
+|---|---|
+| 0 | legacy 16 字节 CTRL（默认） |
+| 1 | compact 12 字节 CTRL |
+
+约束：
+
+- **重启生效。** 工作线程在第一次 `update()` 时把参数值锁存到自己的
+  格式字段，之后不再读参数。运行期改参数不会切换格式——否则一次
+  意外的参数写入就能在飞行中改变线格式。
+- **compact 强制 poll=0。** 紧凑帧没有 `poll` 字段，所以 `FMT=1` 时
+  `POLL` 参数被忽略；工作线程不发送 legacy CTRL，也就不存在
+  “用紧凑格式但要求回传”这种自相矛盾的组合。
+- **不混解码。** 工作线程只实例化一个解析器，只接受与自己发送格式
+  匹配的帧类型：compact 模式下不解析任何接收帧（节点不回传），
+  legacy 模式下只接受 §3 的 legacy 帧。上电或参数变更后 UART 里
+  可能残留上一个格式的字节，因此工作线程在 `begin()` 之后重置解析器
+  并丢弃一次接收缓冲，不把残留字节当作新格式的第一帧。
+
 ### 8.2 发送时机
 
 `AP_AM32Kiss` 现在挂在 `SRV_Channels::push()` 里，那是在**主环速率**
@@ -832,6 +918,40 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 每个语料帧都要能往返解码回原始字段（`parse_frame()` 已断言）。
 
+### 10.4 紧凑帧语料（12 字节）
+
+同样是 8-O-1、22.0 µs/字节。生成器与文档一致性由 `check_sync.py` 断言。
+
+| 帧 | 字节 | 长度 | 线上时间 |
+|---|---|---|---|
+| compact CTRL 50% node3, ARM | `B5 EC 10 01 00 00 80 00 00 00 69 D3` | 12 | 264 µs |
+| compact CTRL disarmed | `B5 EC 11 00 00 00 00 00 00 00 4B 59` | 12 | 264 µs |
+| compact CTRL all slots, ARM+BRAKE+DIR_REV | `B5 EC 12 07 FF FF FF FF FF FF 0D B7` | 12 | 264 µs |
+| compact CTRL slot edges, ARM, seq 0xFF | `B5 EC FF 01 01 02 03 04 05 06 C4 1C` | 12 | 264 µs |
+
+### 10.5 紧凑帧解码校验
+
+| 帧 | seq | flags | thr |
+|---|---|---|---|
+| compact CTRL 50% node3, ARM | `0x10` | `0x01` | `00 00 80 00 00 00` |
+| compact CTRL disarmed | `0x11` | `0x00` | `00 00 00 00 00 00` |
+| compact CTRL all slots, ARM+BRAKE+DIR_REV | `0x12` | `0x07` | `FF FF FF FF FF FF` |
+| compact CTRL slot edges, ARM, seq 0xFF | `0xFF` | `0x01` | `01 02 03 04 05 06` |
+
+### 10.6 跨实现测试的做法
+
+两侧的宿主机测试**不各自维护一份算法副本**。两边都用
+`tools/escbus/gen_vectors.py --emit-c` 生成同一个 C 头文件：
+
+```
+飞控：tools/escbus/test_fc.py     -> 编译 production ESCBase_Protocol.h + 生成的头
+电调：tools/escbus/run_host_tests.py -> 编译 production escbus.c + 生成的头
+```
+
+飞控侧的编码器把字段编成字节，断言等于生成器的字节；电调侧的解析器
+把同一批字节解回字段，断言等于生成器记下的字段。两边都通过，才说明
+“飞控真的能编出电调真的能解的东西”，而不是两边各自自洽。
+
 ---
 
 ## 11. 两侧实现清单
@@ -840,23 +960,20 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 | 项 | 文件 | 状态 |
 |---|---|---|
-| 帧编解码 + CRC | 新增 `libraries/AP_ESCBase/AP_ESCBase.cpp` | 待实现 |
-| 超帧调度（1 kHz 门限） | `AP_ESCBase::update()` | 待实现 |
-| 参数事务串行化 | `AP_ESCBase` | 待实现 |
-| 节点发现 / 地址分配 | `AP_ESCBase` | 待实现 |
-| `SerialProtocol_ESCBase = 52` | `libraries/AP_SerialManager/AP_SerialManager.h` | 待实现 |
-| 默认协议 + 500 kbaud | `hwdef/UluluDriveDayun/hwdef.dat` | 待实现 |
-| `AP_ESC_Telem` 接入 | `AP_ESCBase` → `update_telem_data()` | 待实现 |
-| 打开 `HAL_WITH_ESC_TELEM` | hwdef | 待实现 |
-| 发送点 | `SRV_Channels::push()` 里调用 `escbase.update()` | 待实现 |
-| 单元测试 | `libraries/AP_ESCBase/tests/test_escbase.cpp` | 待实现 |
+| 帧编解码 + CRC | `libraries/AP_ESCBase/ESCBase_Protocol.h` | ✅ 已实现 |
+| 超帧调度（1 kHz 门限） | `AP_ESCBase::thread()` 的 `Cadence` | ✅ 已实现 |
+| 控制帧格式选择 | `AP_ESCBase` 的 `SERVO_ESCB_FMT` | ✅ 已实现（§8.1.1） |
+| 参数事务串行化 | `AP_ESCBase` | ⬜ 待实现 |
+| 节点发现 / 地址分配 | `AP_ESCBase` | ⬜ 待实现 |
+| `SerialProtocol_ESCBase = 52` | `libraries/AP_SerialManager/AP_SerialManager.h` | ✅ 已实现 |
+| 默认协议 + 500 kbaud | `hwdef/UluluDriveDayun/hwdef.dat` | ✅ 已实现 |
+| `AP_ESC_Telem` 接入 | `AP_ESCBase` → `update_telem_data()` | ✅ 已实现 |
+| 打开 `HAL_WITH_ESC_TELEM` | hwdef | ✅ 已实现 |
+| 发送点 | `SRV_Channels::push()` 里调用 `escbase.update()` | ✅ 已实现 |
+| 单元测试 | `libraries/AP_ESCBase/tests/test_protocol.cpp` | ✅ 已实现 |
 
-**要改的既有代码只有一处**：`SRV_Channels::push()` 加 3 行（与现有
-`am32kiss.update()` 并列）。
-
-飞控侧**一行代码都还没写**：`libraries/AP_ESCBase/` 不存在，
-`SerialProtocol_ESCBase = 52` 未定义，`SERIAL3_PROTOCOL` 仍是
-`AM32Kiss` / 115200。当前能编译的固件是原有的 AM32 KISS 单向广播。
+要改的既有代码只有一处：`SRV_Channels::push()` 调用 `escbase.update()`，
+与现有 `am32kiss.update()` 并列。
 
 > **飞控侧的构建前提**：`./waf copter` 缺 `empy`/`pexpect` 会直接退出
 > （`Tools/AP_Periph/wscript` 在加载时硬性 import，即使只编 copter）。
@@ -877,6 +994,8 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | `signaltimeout` 接管 | `escbus_app.c` 的 `escbusAppEnterTimeout()` | ✅ 已实现 |
 | `ESC_BUS_ENABLED` 开关 | `firmware/Inc/targets.h` | ✅ 已实现（默认 0）|
 | 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 130 checks |
+| 紧凑 CTRL 解析 | `firmware/Inc/escbus.h` 的 `escbus_compact_*` | ✅ 已实现 |
+| 紧凑格式路由 | `ESC_BUS_COMPACT_CTRL`，见 `docs/ESC_BUS_EXTERNAL_RX.md` | ✅ 已实现 |
 | 静态校验 | `verify_direct_app.py` 的 `E-01..E-07` | ✅ 33 checks |
 | 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | ⬜ 待实现 |
 | NODE_CMD / NODE_INFO | 地址分配、识别、清故障 | ⬜ 待实现 |

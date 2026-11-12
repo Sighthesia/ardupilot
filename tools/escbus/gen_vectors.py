@@ -10,6 +10,12 @@ frame in the document changes with it.
 Usage:
     python3 tools/escbus/gen_vectors.py            # human readable
     python3 tools/escbus/gen_vectors.py --markdown # tables ready to paste
+    python3 tools/escbus/gen_vectors.py --json     # machine readable corpus
+    python3 tools/escbus/gen_vectors.py --emit-c   # C header for the host tests
+
+The `--json` and `--emit-c` outputs are what the flight-controller and ESC host
+tests both consume, so the two production implementations are checked against
+one generator rather than against each other's copies of the algorithm.
 
 The encoder below is deliberately independent of the firmware implementations.
 It is written from the field tables in the document, not from either C file,
@@ -19,9 +25,22 @@ so a shared bug has to be made twice before it can hide.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 SYNC = (0xB5, 0xEB)
+
+# The compact control frame is a separate, fixed 12-byte broadcast.  It shares
+# the CRC definition with the legacy frame but nothing else: no type/version
+# byte, no node byte, no length, no poll.  A distinct second sync byte keeps the
+# two formats from ever being mistaken for one another on the wire.
+COMPACT_SYNC = (0xB5, 0xEC)
+COMPACT_FRAME_LEN = 12
+COMPACT_CRC_SPAN = 8            # seq(1) flags(1) thr[6] -- every semantic byte
+COMPACT_FLAG_ARM = 0x01
+COMPACT_FLAG_BRAKE = 0x02
+COMPACT_FLAG_DIR_REV = 0x04
+COMPACT_FLAG_RESERVED = 0xF8
 
 # Message types.  The wire byte is 0x40 | type, i.e. version 1 in bits 7:6.
 TYPES = {
@@ -77,6 +96,36 @@ def build_frame(msg_type: str, src: int, dst: int, seq: int, payload: list[int])
     body = bytes([type_byte, node_byte, seq, len(payload)]) + bytes(payload)
     crc = crc16_ccitt_false(body)
     return bytes(SYNC) + body + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+
+def build_compact_frame(seq: int, flags: int, thr: list[int]) -> bytes:
+    """12-byte fixed control broadcast: SYNC2 SEQ FLAGS THR6 CRC2."""
+    if not 0 <= seq <= 0xFF:
+        raise ValueError("seq out of range")
+    if not 0 <= flags <= 0xFF:
+        raise ValueError("flags out of range")
+    if flags & COMPACT_FLAG_RESERVED:
+        raise ValueError("reserved flags must be zero")
+    if len(thr) != 6 or any(not 0 <= value <= 0xFF for value in thr):
+        raise ValueError("throttle slots must be six bytes")
+    body = bytes([seq, flags] + list(thr))
+    crc = crc16_ccitt_false(body)
+    return bytes(COMPACT_SYNC) + body + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+
+def parse_compact_frame(frame: bytes) -> tuple[int, int, bytes]:
+    """Strict compact decoder.  Raises on anything the firmware must reject."""
+    if len(frame) != COMPACT_FRAME_LEN:
+        raise ValueError("wrong compact length")
+    if (frame[0], frame[1]) != COMPACT_SYNC:
+        raise ValueError("bad compact sync")
+    if frame[3] & COMPACT_FLAG_RESERVED:
+        raise ValueError("reserved flags must be zero")
+    body = frame[2:2 + COMPACT_CRC_SPAN]
+    want = (frame[COMPACT_FRAME_LEN - 2] << 8) | frame[COMPACT_FRAME_LEN - 1]
+    if crc16_ccitt_false(body) != want:
+        raise ValueError("bad compact crc")
+    return frame[2], frame[3], bytes(frame[4:10])
 
 
 def parse_frame(frame: bytes) -> tuple[int, int, int, int, bytes]:
@@ -148,6 +197,17 @@ CORPUS = [
 
 BAUD = 500_000
 
+# label, seq, flags, thr[0..5].  Chosen to pin the boundaries the two
+# implementations can get wrong: a mid slot, all slots, the reserved-flag mask
+# and a sequence value one short of the wrap.
+COMPACT_CORPUS = [
+    ("compact CTRL 50% node3, ARM", 0x10, COMPACT_FLAG_ARM, [0, 0, 128, 0, 0, 0]),
+    ("compact CTRL disarmed", 0x11, 0x00, [0, 0, 0, 0, 0, 0]),
+    ("compact CTRL all slots, ARM+BRAKE+DIR_REV", 0x12,
+     COMPACT_FLAG_ARM | COMPACT_FLAG_BRAKE | COMPACT_FLAG_DIR_REV, [255] * 6),
+    ("compact CTRL slot edges, ARM, seq 0xFF", 0xFF, COMPACT_FLAG_ARM, [1, 2, 3, 4, 5, 6]),
+]
+
 # Wire bits per byte depends on the frame format, which is NOT 8N1 on this part
 # (see docs/ESC_BUS_PROTOCOL.md §2.1):
 #   mode 1 (SM0:SM1 = 01), USARTCR2 = 0x00 -> 1 start + 8 data + 1 stop = 10
@@ -196,6 +256,27 @@ def emit_markdown() -> None:
               % (label, t, s, d, q, len(p)))
     print()
 
+    print("### Compact frame corpus (baud %d, %d wire bits/byte = %.1f us per byte)\n"
+          % (BAUD, BITS_PER_BYTE, us))
+    print("| frame | bytes | len | wire time |")
+    print("|---|---|---|---|")
+    for label, seq, flags, thr in COMPACT_CORPUS:
+        frame = build_compact_frame(seq, flags, thr)
+        print("| %s | `%s` | %d | %.0f us |"
+              % (label, hex_bytes(frame), len(frame), len(frame) * us))
+    print()
+
+    print("### Compact round-trip decode\n")
+    print("| frame | seq | flags | thr |")
+    print("|---|---|---|---|")
+    for label, seq, flags, thr in COMPACT_CORPUS:
+        frame = build_compact_frame(seq, flags, thr)
+        got_seq, got_flags, got_thr = parse_compact_frame(frame)
+        assert got_seq == seq and got_flags == flags and list(got_thr) == thr
+        print("| %s | `0x%02X` | `0x%02X` | `%s` |"
+              % (label, got_seq, got_flags, hex_bytes(got_thr)))
+    print()
+
     print("### Timing budget\n")
     print("| format | bits/byte | us/byte | CTRL (16 B) | TEL (22 B) | total | of 1000 us |")
     print("|---|---|---|---|---|---|---|")
@@ -204,6 +285,15 @@ def emit_markdown() -> None:
         ctrl, tel = 16 * u, 22 * u
         print("| %s | %d | %.1f | %.0f us | %.0f us | %.0f us | %.1f%% |"
               % (label, bits, u, ctrl, tel, ctrl + tel, (ctrl + tel) / 10))
+    print()
+
+    print("### Compact control budget (broadcast only, no reply)\n")
+    print("| format | us/byte | compact CTRL (12 B) | legacy CTRL (16 B) | saving |")
+    print("|---|---|---|---|---|")
+    for bits, label in ((BITS_8N1, "8N1 (mode 1)"), (BITS_8O1, "8-O-1 (mode 3)")):
+        u = byte_us(bits)
+        print("| %s | %.1f | %.0f us | %.0f us | %.0f us |"
+              % (label, u, COMPACT_FRAME_LEN * u, 16 * u, (16 - COMPACT_FRAME_LEN) * u))
     print()
 
     print("### Throttle quantisation\n")
@@ -245,19 +335,107 @@ def emit_text() -> None:
         print("%-30s %2d B %5.0f us  %s"
               % (label, len(frame), len(frame) * us, hex_bytes(frame)))
     print()
+    for label, seq, flags, thr in COMPACT_CORPUS:
+        frame = build_compact_frame(seq, flags, thr)
+        parse_compact_frame(frame)
+        print("%-44s %2d B %5.0f us  %s"
+              % (label, len(frame), len(frame) * us, hex_bytes(frame)))
+    print()
     print("throttle quantisation (PWM -> byte -> PWM):")
     for pwm in (1000, 1100, 1250, 1500, 1750, 2000, 2100):
         byte = throttle_to_byte(pwm)
         print("  %4d -> %3d -> %4d us" % (pwm, byte, throttle_from_byte(byte)))
 
 
+def emit_json() -> None:
+    """Machine-readable corpus shared by both repositories' host tests."""
+    legacy = []
+    for label, msg_type, src, dst, seq, payload in CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        parse_frame(frame)
+        legacy.append({"label": label, "bytes": list(frame), "len": len(frame),
+                       "wire_us": round(len(frame) * byte_us())})
+    compact = []
+    for label, seq, flags, thr in COMPACT_CORPUS:
+        frame = build_compact_frame(seq, flags, thr)
+        parse_compact_frame(frame)
+        compact.append({"label": label, "bytes": list(frame), "len": len(frame),
+                        "seq": seq, "flags": flags, "thr": thr,
+                        "wire_us": round(len(frame) * byte_us())})
+    json.dump({
+        "crc_selftest": {"123456789": crc16_ccitt_false(b"123456789"),
+                         "0001020304050607": crc16_ccitt_false(bytes(range(8)))},
+        "baud": BAUD,
+        "bits_per_byte": BITS_PER_BYTE,
+        "legacy": legacy,
+        "compact": compact,
+    }, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+def emit_c() -> None:
+    """C header consumed by the flight-controller and ESC host tests.
+
+    Emitting C from the same generator both sides already use is what makes the
+    cross test real: neither test tree owns a copy of the wire format.
+    """
+    longest = max(len(build_frame(t, s, d, q, p)) for _, t, s, d, q, p in CORPUS)
+    print("/* generated by tools/escbus/gen_vectors.py --emit-c; do not edit */")
+    print("#ifndef ESCBUS_GENERATED_VECTORS_H")
+    print("#define ESCBUS_GENERATED_VECTORS_H")
+    print("#define ESCBUS_GEN_COMPACT_LEN %du" % COMPACT_FRAME_LEN)
+    print("#define ESCBUS_GEN_COMPACT_COUNT %du" % len(COMPACT_CORPUS))
+    print("#define ESCBUS_GEN_LEGACY_COUNT %du" % len(CORPUS))
+    print("#define ESCBUS_GEN_LEGACY_MAX_LEN %du" % longest)
+    print("#define ESCBUS_GEN_CRC_SELFTEST 0x%04Xu" % crc16_ccitt_false(b"123456789"))
+    print("#define ESCBUS_GEN_CRC_SELFTEST2 0x%04Xu" % crc16_ccitt_false(bytes(range(8))))
+    print()
+    print("static const unsigned char escbus_gen_compact[%d][%d] = {"
+          % (len(COMPACT_CORPUS), COMPACT_FRAME_LEN))
+    for _, seq, flags, thr in COMPACT_CORPUS:
+        frame = build_compact_frame(seq, flags, thr)
+        print("    { %s }," % ", ".join("0x%02X" % b for b in frame))
+    print("};")
+    print("static const unsigned char escbus_gen_compact_seq[%d] = { %s };"
+          % (len(COMPACT_CORPUS), ", ".join("0x%02X" % s for _, s, _, _ in COMPACT_CORPUS)))
+    print("static const unsigned char escbus_gen_compact_flags[%d] = { %s };"
+          % (len(COMPACT_CORPUS), ", ".join("0x%02X" % f for _, _, f, _ in COMPACT_CORPUS)))
+    print("static const unsigned char escbus_gen_compact_thr[%d][6] = {"
+          % len(COMPACT_CORPUS))
+    for _, _, _, thr in COMPACT_CORPUS:
+        print("    { %s }," % ", ".join("0x%02X" % b for b in thr))
+    print("};")
+    print()
+    print("static const unsigned char escbus_gen_legacy[%d][%d] = {"
+          % (len(CORPUS), longest))
+    for _, msg_type, src, dst, seq, payload in CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        padded = list(frame) + [0] * (longest - len(frame))
+        print("    { %s }," % ", ".join("0x%02X" % b for b in padded))
+    print("};")
+    print("static const unsigned char escbus_gen_legacy_len[%d] = { %s };"
+          % (len(CORPUS),
+             ", ".join(str(len(build_frame(t, s, d, q, p)))
+                       for _, t, s, d, q, p in CORPUS)))
+    print()
+    print("#endif /* ESCBUS_GENERATED_VECTORS_H */")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--markdown", action="store_true",
                         help="emit markdown tables instead of plain text")
+    parser.add_argument("--json", action="store_true",
+                        help="emit the machine-readable corpus")
+    parser.add_argument("--emit-c", action="store_true",
+                        help="emit a C header of the corpus for the host tests")
     args = parser.parse_args()
     if args.markdown:
         emit_markdown()
+    elif args.json:
+        emit_json()
+    elif args.emit_c:
+        emit_c()
     else:
         emit_text()
     return 0
