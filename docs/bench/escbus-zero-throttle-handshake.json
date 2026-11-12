@@ -1,0 +1,86 @@
+{
+  "verification": "zero-throttle ESC arming handshake",
+  "scope_identity": "Siglent Technologies,SDS824X HD,SDS08A0Q909185,4.8.12.1.1.6.5",
+  "channel_mapping": {
+    "C1": "TX, user supplied",
+    "C2": "RX, user supplied"
+  },
+  "transport": {
+    "baud": 500000,
+    "data_bits": 8,
+    "parity": "odd",
+    "stop_bits": 1
+  },
+  "fc": {
+    "source_commit": "435dcf208e",
+    "branch": "escbus-bench-verify",
+    "hex_sha256": "8055c9c7964267b3da2ee80067ecc61572804b29dc11b2fad082f31385e70d94",
+    "flash_full_readback_matched_bytes": 1141288
+  },
+  "esc": {
+    "source_commit": "3726ab2",
+    "archive_commit": "05fb5fd",
+    "variant": "escbus_p16_rx",
+    "hex_sha256": "0e32c987629dcf23e86c1e467b0f65ce7be67de5b6683a7456157f9b131e9b7b",
+    "flashing_confirmation": "operator reported completed; ESC flash was not independently read back"
+  },
+  "trigger": {
+    "parameter": "SERVO_ESCB_TEST",
+    "value": 1,
+    "duration_s": 3
+  },
+  "samples": {
+    "before": {
+      "valid_tx_frames": 11,
+      "valid_rx_frames": 11,
+      "arm_flags": [
+        0
+      ],
+      "all_throttle_zero": true,
+      "all_poll_zero": true,
+      "uart_error_rows": 4,
+      "tx_rx_bytes_identical": true
+    },
+    "during": {
+      "valid_tx_frames": 14,
+      "valid_rx_frames": 14,
+      "arm_flags": [
+        1
+      ],
+      "all_throttle_zero": true,
+      "all_poll_zero": true,
+      "uart_error_rows": 0,
+      "tx_rx_bytes_identical": true
+    },
+    "after": {
+      "valid_tx_frames": 13,
+      "valid_rx_frames": 13,
+      "arm_flags": [
+        0
+      ],
+      "all_throttle_zero": true,
+      "all_poll_zero": true,
+      "uart_error_rows": 0,
+      "tx_rx_bytes_identical": true
+    }
+  },
+  "operator_confirmation": "成功解锁",
+  "final_state": {
+    "fc_disarmed": true,
+    "SERVO_ESCB_TEST": 0,
+    "observed_wire_ARM": 0,
+    "all_throttle_zero": true
+  },
+  "limits": [
+    "Operator confirmation establishes the observed ESC response; no ESC internal armed variable was read.",
+    "Before-test decode contained four UART error rows; valid frames passed CRC. During and after had zero UART error rows.",
+    "TX/RX byte equality is echo/coupling evidence, not ESC telemetry.",
+    "No nonzero throttle, motor speed control, sustained-load or flight verification.",
+    "P1.7 input experiment is superseded for the standard CN3 wiring by P1.6 RX."
+  ],
+  "raw_decode_sha256": {
+    "handshake-before.txt": "2d9c81ca5057080ffb8034af245d8e8cd73b3296e09929828e15c8b08621ee86",
+    "handshake-during.txt": "48dfb82accc51a2905bb986d00a72aa0c32ea732d6cde12f0cb1011ca2039a89",
+    "handshake-after.txt": "e5d1f55ce7774a52cd6692aa818ab75e65c607b686714ea6c2cd2eba54936375"
+  }
+}

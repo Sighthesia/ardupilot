@@ -81,11 +81,14 @@ https://datasheet.lcsc.com/datasheet/pdf/7faa091588ad02f4716f52e384e3baab.pdf?pr
 
 **Keep polling disabled with the current AI8051U firmware and populated R30.**
 
-- The current ESC application polls a single UART receive register every 50 us,
-  while a 500000 baud 8-O-1 character takes 22 us. Continuous CTRL reception is
-  not established by the host codec tests.
-- The current ESC sends at most one TEL byte per 50 us application tick, so a
+- The original ESC application polls a single UART receive register every 50 us,
+  while a 500000 baud 8-O-1 character takes 22 us. Use the `escbus_p16_rx`
+  variant for the standard CN3.2/P1.6 input: it queues bytes in the UART ISR
+  and parses them in foreground. Its zero-throttle arming handshake has bench
+  evidence; that does not establish sustained load, motor speed control or flight.
+- The original TEL path sends at most one byte per 50 us application tick, so a
   22-byte TEL spans about 1.1 ms. It cannot meet the standard 1 ms superframe.
+  The `escbus_p16_rx` receiver deliberately disables TEL transmission.
 - R30 bridges A/TX and B/RX with 120 ohms. The FC UART keeps TX actively high
   while idle; scheduling replies after CTRL does not release that output.
   Remove the bridge or verify a suitable electrical release arrangement before
@@ -117,4 +120,7 @@ Sample the current time after copying a producer snapshot to prevent an unsigned
 age underflow when a concurrent producer publishes between those operations.
 Software tests and successful builds do not establish physical bus timing,
 actual baud rate, ESC reception, motor operation or electrical compatibility.
-No firmware was flashed as part of this implementation.
+Paired bench evidence, including firmware hashes and the distinction between
+instrument-observed frames and operator-confirmed ESC response, is archived in
+`docs/bench/escbus-zero-throttle-handshake.json`. A successful zero-throttle
+handshake does not verify telemetry or nonzero motor control.
