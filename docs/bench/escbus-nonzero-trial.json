@@ -1,0 +1,104 @@
+{
+  "test": "single-node nonzero throttle using MAV_CMD_DO_MOTOR_TEST",
+  "fc_source": "435dcf208e",
+  "esc_variant": "escbus_p16_rx",
+  "esc_hex_sha256": "0e32c987629dcf23e86c1e467b0f65ce7be67de5b6683a7456157f9b131e9b7b",
+  "requested": {
+    "zero_pwm_us": 1000,
+    "zero_hold_before_nonzero_s": 2.8,
+    "nonzero_pwm_us": 1100,
+    "nonzero_timeout_s": 1,
+    "motor_test_order": 1,
+    "logical_motor": 1
+  },
+  "wire_evidence": {
+    "before": {
+      "valid_frames": 12,
+      "arm_flags": [
+        0
+      ],
+      "throttle_slots": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "uart_error_rows": 0
+    },
+    "armed_zero": {
+      "valid_frames": 12,
+      "arm_flags": [
+        1
+      ],
+      "throttle_slots": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "uart_error_rows": 2
+    },
+    "nonzero": {
+      "valid_frames": 12,
+      "arm_flags": [
+        1
+      ],
+      "throttle_slots": [
+        [
+          26,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "uart_error_rows": 0
+    },
+    "after": {
+      "valid_frames": 12,
+      "arm_flags": [
+        0
+      ],
+      "throttle_slots": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "uart_error_rows": 2
+    }
+  },
+  "operator_report": "无动作",
+  "esc_armed_before_nonzero": "not directly observed or operator-confirmed in this trial",
+  "result": "command transmission and subsequent stop verified; motor response not verified",
+  "original_parameters_restored": true,
+  "original_frame_class": 0,
+  "original_frame_type": 1,
+  "final_fc_disarmed": true,
+  "confirmed_code_constraints": [
+    "External-RX bench ceiling remains 200/2000 (10 percent PWM duty).",
+    "startup_max_duty_cycle remains at its default because external-RX init returns before the optional bench increase.",
+    "DIRECT_APP_BENCH_SINE_START is zero for this image; sine-start remapping is not an established explanation."
+  ],
+  "unresolved": [
+    "Actual ESC armed state during the nonzero phase.",
+    "Whether duty, startup, power or another runtime state prevented motion."
+  ],
+  "not_inferred": [
+    "No assertion that 10 percent is a universal motor start threshold.",
+    "No ESC telemetry reception claim."
+  ]
+}
