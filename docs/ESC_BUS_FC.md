@@ -1,0 +1,88 @@
+# ESC Bus flight-controller driver
+
+`AP_ESCBase` implements the flight-controller CTRL/TEL link using the mirrored
+`ESC_BUS_PROTOCOL.md` contract. It does not change the ESC firmware.
+
+## Configuration
+
+- Select `SERIAL3_PROTOCOL=52` and `SERIAL3_BAUD=500` (500000 baud). New parameter
+  storage on UluluDriveDayun defaults to this protocol; existing saved parameters
+  must be changed explicitly. The worker sets 500000 baud, odd parity, one stop
+  bit and no flow control. The UART is owned by the worker.
+- Node addresses 1..6 receive logical Motor1..Motor6, regardless of physical
+  SERVO placement. Duplicate motor mappings select the first physical channel.
+  Missing mappings transmit zero. Throttle mapping uses the fixed
+  1000..2000 microsecond range; configure the motor output endpoints accordingly.
+- `SERVO_ESCB_POLL=0` is the default. Control transmission does not require
+  telemetry. `SERVO_ESCB_POLES=0` disables mechanical RPM publication;
+  configure an even pole count for matching motors before enabling RPM.
+- `SERVO_ESCB_CAPS` explicitly declares verified sensor capabilities shared by
+  all nodes: bit 4 current/consumption, bit 5 voltage, bit 6 temperature. It
+  defaults to zero. Different motor poles or sensor capabilities across nodes
+  require a future per-node configuration extension. Parameters take effect
+  while disarmed.
+
+## Safety and timing
+
+A dedicated HAL thread targets absolute 1 ms control slots independently of
+`SRV_Channels::push()`. It retransmits the latest output snapshot. Missed slots
+and busy UARTs are skipped; old commands are never queued for catch-up. A short
+write is counted as an error and the following slot waits for the UART to drain.
+The next valid frame resynchronizes the peer parser.
+
+ARM and all six throttle slots are cleared on disarm, hardware safety, E-stop,
+explicit zero-output push or a snapshot age of 100 ms. Restoring safety requires
+an output snapshot produced after the worker observed the inhibition. A zero
+output push suppresses that push's stale SRV cache. No valid output means no ARM.
+The ESC still owns its arming handshake; ARM is permission, not forced arming.
+
+With standard-peer polling explicitly enabled, one node is selected per slot in
+order 1..6. A single addressed TEL with the exact CTRL sequence must arrive
+within 950 microseconds of submission. Old, duplicate, unsolicited and echoed
+frames cannot refresh telemetry. Stopping publication allows the normal
+AP_ESC_Telem stale-data timeout to expire. Mechanical RPM is `erpm*200/poles`.
+Protocol fault bits remain in driver diagnostics and are not reinterpreted as
+ArduPilot generic ESC flags. The driver exposes counters/status in RAM for
+software diagnostics; no MAVLink parameter management channel is provided.
+
+## Current peer and hardware limitations
+
+**Keep polling disabled with the current AI8051U firmware and populated R30.**
+
+- The current ESC application polls a single UART receive register every 50 us,
+  while a 500000 baud 8-O-1 character takes 22 us. Continuous CTRL reception is
+  not established by the host codec tests.
+- The current ESC sends at most one TEL byte per 50 us application tick, so a
+  22-byte TEL spans about 1.1 ms. It cannot meet the standard 1 ms superframe.
+- R30 bridges A/TX and B/RX with 120 ohms. The FC UART keeps TX actively high
+  while idle; scheduling replies after CTRL does not release that output.
+  Remove the bridge or verify a suitable electrical release arrangement before
+  enabling any ESC replies. Self-source filtering handles echo, not contention.
+- `ESC_BUS_ENABLED` defaults to zero in the ESC repository. The ESC must be
+  built with the bus enabled, configured for `SERIAL_IN`, and assigned distinct
+  compile-time addresses. Its zero-throttle arming handshake remains mandatory.
+- The current ESC handles CTRL/TEL only. PARAM_REQ and NODE_* are ignored, so
+  automatic discovery, address changes and parameter writes are unavailable.
+- Payload integers are little endian; the actual ESC and shared golden vectors
+  encode the CRC trailer high byte first. This implementation follows those
+  verified bytes rather than the document's blanket endianness statement.
+
+The Infineon UART divider correction uses the PDL's `register + 1` semantics.
+For a 100 MHz peripheral clock and 8x oversampling, 500000 baud requires register
+24. Both initial setup and baud changes use the same rounded/clamped calculation.
+
+## Verification
+
+Run `python3 tools/escbus/test_fc.py` for the actual C++ codec, safety, scheduling
+and divider tests with address/undefined-behavior sanitizers. Run the mirrored
+contract check from the original checkout with `python3 tools/escbus/check_sync.py`.
+Reconfigure after hwdef edits, then build with the repo-local virtualenv.
+When changing a feature macro in hwdef, rebuild all dependent objects: an
+incremental build can mix enabled and disabled implementations and fail at link
+time. If cleaning removes generated hwdef.h, configure again before building.
+UART DMA receive positions must be refreshed through available() before read().
+Sample the current time after copying a producer snapshot to prevent an unsigned
+age underflow when a concurrent producer publishes between those operations.
+Software tests and successful builds do not establish physical bus timing,
+actual baud rate, ESC reception, motor operation or electrical compatibility.
+No firmware was flashed as part of this implementation.

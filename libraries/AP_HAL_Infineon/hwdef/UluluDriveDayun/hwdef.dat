@@ -14,8 +14,9 @@
     "HAL_SERIAL_USB" : "HAL_SERIAL_0",
     "NETLIST_SERIAL0" : "SERIAL0 is the DAPLink CDC console. It carries MAVLink2 as well as the boot banner so a ground station can connect over USB and write parameters without needing the WiFi link first",
     "DEFAULT_SERIAL0_PROTOCOL" : "SerialProtocol_MAVLink2",
-    "DEFAULT_SERIAL3_PROTOCOL" : "SerialProtocol_AM32Kiss",
-    "DEFAULT_SERIAL3_BAUD" : 115200,
+    "DEFAULT_SERIAL3_PROTOCOL" : "SerialProtocol_ESCBase",
+    "DEFAULT_SERIAL3_BAUD" : 500000,
+    "HAL_WITH_ESC_TELEM" : 1,
 
     "NETLIST_WIFI" : "SERIAL6 is the SeekFree high speed WIFI SPI module on SCB7, so it behaves like any other telemetry port: SERIAL6_PROTOCOL 2 is MAVLink2 and the ground station connects over UDP to WIFI_IP0..3:WIFI_PORT",
     "DEFAULT_SERIAL6_PROTOCOL" : "SerialProtocol_MAVLink2",
@@ -104,7 +105,7 @@
                 "SCB": 3,
                 "tx" : [13,1],
                 "rx" : [13,0],
-                "baudrate" : 115200,
+                "baudrate" : 500000,
                 "DIVIDER" : 4
             },
             {

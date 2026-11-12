@@ -23,6 +23,7 @@
 #include <AP_BLHeli/AP_BLHeli.h>
 #include <AP_FETtecOneWire/AP_FETtecOneWire.h>
 #include <AP_AM32Kiss/AP_AM32Kiss.h>
+#include <AP_ESCBase/AP_ESCBase.h>
 
 #include "SRV_Channel_config.h"
 
@@ -667,6 +668,9 @@ private:
 
 #if AP_AM32KISS_ENABLED
     AP_AM32Kiss am32kiss;
+#endif
+#if AP_ESCBASE_ENABLED
+    AP_ESCBase escbase;
 #endif
 
     // mask of disabled channels

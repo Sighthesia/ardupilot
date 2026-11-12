@@ -119,6 +119,7 @@ COMMON_VEHICLE_DEPENDENT_LIBRARIES = [
     'AP_VideoTX',
     'AP_FETtecOneWire',
     'AP_AM32Kiss',
+    'AP_ESCBase',
     'AP_TemperatureSensor',
     'AP_Torqeedo',
     'AP_CustomRotations',

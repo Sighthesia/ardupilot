@@ -204,6 +204,11 @@ const AP_Param::GroupInfo SRV_Channels::var_info[] = {
     // @Path: ../AP_AM32Kiss/AP_AM32Kiss.cpp
     AP_SUBGROUPINFO(am32kiss, "_AM32_",  45, SRV_Channels, AP_AM32Kiss),
 #endif
+#if AP_ESCBASE_ENABLED
+    // @Group: _ESCB_
+    // @Path: ../AP_ESCBase/AP_ESCBase.cpp
+    AP_SUBGROUPINFO(escbase, "_ESCB_", 46, SRV_Channels, AP_ESCBase),
+#endif
 
     // @Param: _DSHOT_RATE
     // @DisplayName: Servo DShot output rate
@@ -496,6 +501,9 @@ void SRV_Channels::push()
 #if AP_AM32KISS_ENABLED
     am32kiss.update();
 #endif
+#if AP_ESCBASE_ENABLED
+    escbase.update();
+#endif
 
 #if AP_VOLZ_ENABLED
     // give volz library a chance to update
@@ -566,6 +574,9 @@ void SRV_Channels::zero_rc_outputs()
      * undesired/unexpected behavior
      */
     auto &srv = AP::srv();
+#if AP_ESCBASE_ENABLED
+    srv.escbase.stop_outputs();
+#endif
     srv.cork();
     for (uint8_t i=0; i<NUM_SERVO_CHANNELS; i++) {
         hal.rcout->write(i, 0);
