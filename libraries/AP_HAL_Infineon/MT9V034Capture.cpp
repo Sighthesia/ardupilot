@@ -4,6 +4,7 @@
 
 #include "MT9V034CaptureCopy.h"
 #include "MT9V034CaptureLifecycle.h"
+#include "MT9V034CaptureSequence.h"
 
 #include "infineon.h"
 #include "Scheduler.h"
@@ -618,6 +619,10 @@ cy_stc_tcpwm_counter_config_t counter_config(uint32_t period, uint32_t count_sel
 /*
   Counter 7: one tr_out1 pulse per frame valid edge, used only to start
   counter 6. Period 0 makes every count input edge overflow.
+
+  Split in two on purpose: configure leaves it stopped, and the arm sequence
+  starts it last, after the P-DMA channel is enabled and the PCLK counter is
+  already waiting for its start input.
  */
 void configure_vsy_counter()
 {
@@ -625,6 +630,10 @@ void configure_vsy_counter()
     cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW;
     Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
     (void)Cy_TCPWM_Counter_Init(TCPWM0, VSY_COUNTER, &cfg);
+}
+
+void start_vsy_counter()
+{
     Cy_TCPWM_Counter_Enable(TCPWM0, VSY_COUNTER);
     Cy_TCPWM_TriggerStart_Single(TCPWM0, VSY_COUNTER);
 }
@@ -940,19 +949,16 @@ bool init_capture_path()
 }
 
 /*
-  Acquire the per-capture resources: both trigger mux routes, the P-DMA
-  channel interrupt mask and the two NVIC lines, then clear any pending state
-  an earlier capture or a stray edge left behind.
+  Hardware policy for the capture sequence in MT9V034CaptureSequence.h.
 
-  The work is driven by the bits the lifecycle returns, so the rule "a capture
-  re-establishes what the previous stop released" lives in one testable place
-  rather than in the order of a few register writes.
+  Every hardware call the prepare/arm/stop sequence makes lives here, one
+  method per step, so the sequence itself is ordinary code that the host test
+  can run against a recording mock. Nothing in this struct decides the order;
+  it only maps a step onto the PDL.
  */
-bool prepare_capture_path()
-{
-    const uint32_t ops = mt9v034_lifecycle_begin(g_lifecycle);
-
-    if (ops & MT9V034_OP_CONNECT_ROUTES) {
+struct PdlHw {
+    bool connect_routes()
+    {
         /*
           Both connections are exclusive to this driver (group 1 output 0 and
           group 6 output 0), so connecting or releasing them cannot disturb
@@ -962,16 +968,28 @@ bool prepare_capture_path()
             TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
         g_trigmux_start_status = uint32_t(Cy_TrigMux_Connect(
             TRIG_IN_FV, TRIG_OUT_FV, false, TRIGGER_TYPE_EDGE));
-
-        if (g_trigmux_dma_status != 0 || g_trigmux_start_status != 0) {
-            /* A route that did not connect can never deliver a trigger, so
-               fail closed and release whatever was just taken. */
-            stop_capture_path();
-            return false;
-        }
+        return g_trigmux_dma_status == 0 && g_trigmux_start_status == 0;
     }
 
-    if (ops & MT9V034_OP_ENABLE_IRQ) {
+    void release_routes()
+    {
+        /*
+          TR_SEL 0 selects no input (the datasheet trigger tables number their
+          inputs from 1), so this hands both mixers back.
+         */
+        CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
+        CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
+    }
+
+    void clear_pending()
+    {
+        Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
+        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
+    }
+
+    void enable_irq()
+    {
         /*
           The NVIC line is not enough: the P-DMA channel has its own interrupt
           mask, and with it clear the terminal descriptor raises nothing, so a
@@ -982,31 +1000,71 @@ bool prepare_capture_path()
         start_fv_watch();
     }
 
-    if (ops & MT9V034_OP_CLEAR_PENDING) {
+    void disable_irq()
+    {
+        Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, 0);
         Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+        NVIC_DisableIRQ(NVIC_MUX_CAM_DMA);
         NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
-        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
+        stop_fv_watch();
     }
 
-    return true;
+    void configure_counters()
+    {
+        /*
+          The frame source is configured but left stopped; the PCLK counter is
+          enabled and waits for its hardware start input, which arrives on the
+          frame valid edge once the frame source is started below.
+         */
+        configure_vsy_counter();
+        configure_pclk_counter();
+    }
+
+    void set_descriptor()
+    {
+        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+    }
+
+    void enable_channel()
+    {
+        /*
+          Without this the counters produce a trigger per PCLK edge that no
+          channel consumes: nothing is written, no descriptor runs, and the
+          capture can only time out.
+         */
+        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+    }
+
+    void start_frame_source()
+    {
+        start_vsy_counter();
+    }
+
+    void stop_event_sources()
+    {
+        /* With both counters stopped nothing can produce a pulse, so no route
+           can deliver one. */
+        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+        Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
+    }
+
+    void disable_channel()
+    {
+        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    }
+};
+
+PdlHw g_hw;
+
+bool prepare_capture_path()
+{
+    return mt9v034_capture_prepare(g_lifecycle, g_hw);
 }
 
-/*
-  Arm the counters. The PCLK counter waits for the frame valid edge, which is
-  now a hardware start input, so this only has to place the descriptor and let
-  the counters run.
- */
 bool arm_capture()
 {
-    if (!mt9v034_lifecycle_arm(g_lifecycle)) {
-        return false;
-    }
-
-    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
-    configure_vsy_counter();
-    configure_pclk_counter();
-    return true;
+    return mt9v034_capture_arm(g_lifecycle, g_hw);
 }
 
 /*
@@ -1020,30 +1078,7 @@ bool arm_capture()
  */
 void stop_capture_path()
 {
-    const uint32_t ops = mt9v034_lifecycle_end(g_lifecycle);
-
-    /* Stop the event sources first: with both counters stopped nothing can
-       produce a pulse, so no route can deliver one. */
-    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-    Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
-    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-
-    if (ops & MT9V034_OP_MASK_IRQ) {
-        Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, 0);
-        Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
-        NVIC_DisableIRQ(NVIC_MUX_CAM_DMA);
-        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
-        stop_fv_watch();
-    }
-
-    if (ops & MT9V034_OP_RELEASE_ROUTES) {
-        /*
-          TR_SEL 0 selects no input (the datasheet trigger tables number their
-          inputs from 1), so this hands both mixers back.
-         */
-        CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
-        CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
-    }
+    mt9v034_capture_stop(g_lifecycle, g_hw);
 }
 
 /* ---------------------------------------------------------------- control */
