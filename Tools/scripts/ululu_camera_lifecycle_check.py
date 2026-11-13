@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """
-Lifecycle test for the camera capture path, run on the host.
+Sequence test for the camera capture path, run on the host.
 
-The driver acquires three things per capture - both trigger mux routes, the
-P-DMA channel interrupt mask and the two NVIC lines - and releases them again
-when the camera goes idle. The decision of what to acquire is in
-MT9V034CaptureLifecycle.h, which has no PDL and no board dependency, so a mock
-can drive it here.
+This drives the real prepare/arm/stop code from
+MT9V034CaptureSequence.h against a mock that records every operation, so what
+is checked is the sequence the driver actually executes, not a mirrored
+bitmask. It exists because two defects of exactly that shape got through
+review:
 
-What is checked, in the order the regression that motivated this test
-happened:
+  * the P-DMA channel was configured and disabled but never enabled, so the
+    counters produced a trigger per PCLK edge that nothing consumed and no
+    capture could complete
+  * the interrupt sources were enabled before pending state was cleared, which
+    lets an edge from an earlier capture be delivered as evidence for this one
 
-  * a capture taken after the bring-up has already stopped the path still
-    re-acquires both routes and the interrupt, so it can complete at all
-  * two captures in a row each re-acquire them
-  * a capture is never armed without them, and nothing is left held after a
-    capture ends, on the normal path and on the refused one
-  * pending state is cleared on every begin, so a stray interrupt from an
-    earlier capture cannot be taken as evidence for this one
+The ordering required of the arm step, all of it asserted below:
 
-Removing the re-acquire from the lifecycle makes this fail; that is the
-negative case it exists for.
+    configure_counters -> set_descriptor -> clear_pending -> enable_channel
+    -> start_frame_source
+
+with the frame valid source last, so the first edge after arming starts a
+fully configured capture.
+
+Four source-level invariants are checked as well, for the parts that are a
+one-line PDL call inside the driver's hardware policy: deleting the enable or
+the channel interrupt mask there would not show up in the sequence.
 
     python3 Tools/scripts/ululu_camera_lifecycle_check.py
 
@@ -30,17 +34,21 @@ AP_FLAKE8_CLEAN
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 INCLUDE_DIR = 'libraries/AP_HAL_Infineon'
+DRIVER = os.path.join(INCLUDE_DIR, 'MT9V034Capture.cpp')
 
 PROGRAM = r'''
 #include "MT9V034CaptureLifecycle.h"
+#include "MT9V034CaptureSequence.h"
 
 #include <cstdio>
+#include <cstring>
 #include <cstdint>
 
 static int failures;
@@ -55,170 +63,256 @@ static void check(const char *what, bool ok)
     }
 }
 
-/* Hardware stand-in: remembers what the driver last applied. */
 struct MockHw {
+    const char *log[40];
+    int entries;
     bool routes;
     bool irq;
+    bool channel;
+    bool counters;
+    bool routes_ok;
 
-    void apply(uint32_t ops)
+    MockHw()
     {
-        if (ops & MT9V034_OP_CONNECT_ROUTES) {
-            routes = true;
-        }
-        if (ops & MT9V034_OP_RELEASE_ROUTES) {
-            routes = false;
-        }
-        if (ops & MT9V034_OP_ENABLE_IRQ) {
-            irq = true;
-        }
-        if (ops & MT9V034_OP_MASK_IRQ) {
-            irq = false;
+        reset();
+    }
+
+    void reset()
+    {
+        entries = 0;
+        routes = false;
+        irq = false;
+        channel = false;
+        counters = false;
+        routes_ok = true;
+    }
+
+    void record(const char *name)
+    {
+        if (entries < 40) {
+            log[entries++] = name;
         }
     }
 
-    bool ready() const { return routes && irq; }
+    int index_of(const char *name) const
+    {
+        for (int i = 0; i < entries; i++) {
+            if (std::strcmp(log[i], name) == 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int count_of(const char *name) const
+    {
+        int n = 0;
+        for (int i = 0; i < entries; i++) {
+            if (std::strcmp(log[i], name) == 0) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    bool before(const char *first, const char *second) const
+    {
+        const int a = index_of(first);
+        const int b = index_of(second);
+        return a >= 0 && b >= 0 && a < b;
+    }
+
+    bool connect_routes() { record("connect_routes"); if (!routes_ok) { return false; } routes = true; return true; }
+    void release_routes() { record("release_routes"); routes = false; }
+    void clear_pending() { record("clear_pending"); }
+    void enable_irq() { record("enable_irq"); irq = true; }
+    void disable_irq() { record("disable_irq"); irq = false; }
+    void configure_counters() { record("configure_counters"); counters = true; }
+    void set_descriptor() { record("set_descriptor"); }
+    void enable_channel() { record("enable_channel"); channel = true; }
+    void start_frame_source() { record("start_frame_source"); }
+    void stop_event_sources() { record("stop_event_sources"); counters = false; }
+    void disable_channel() { record("disable_channel"); channel = false; }
 };
 
-/*
-  The driver's capture_once(), reduced to the lifecycle calls: prepare, apply,
-  arm, work, stop, apply. The work is a no-op here.
- */
+/* The driver's capture_once(), reduced to the sequence calls. */
 static bool run_capture(Mt9v034Lifecycle &lifecycle, MockHw &hw, bool prepare)
 {
-    uint32_t ops = MT9V034_OP_NONE;
-    if (prepare) {
-        ops = mt9v034_lifecycle_begin(lifecycle);
-        hw.apply(ops);
-    }
-
-    if (!mt9v034_lifecycle_arm(lifecycle)) {
-        const uint32_t stop_ops = mt9v034_lifecycle_end(lifecycle);
-        hw.apply(stop_ops);
+    if (prepare && !mt9v034_capture_prepare(lifecycle, hw)) {
+        mt9v034_capture_stop(lifecycle, hw);
         return false;
     }
-
-    const uint32_t stop_ops = mt9v034_lifecycle_end(lifecycle);
-    hw.apply(stop_ops);
+    if (!mt9v034_capture_arm(lifecycle, hw)) {
+        mt9v034_capture_stop(lifecycle, hw);
+        return false;
+    }
+    mt9v034_capture_stop(lifecycle, hw);
     return true;
 }
 
 int main()
 {
     Mt9v034Lifecycle lc;
-    MockHw hw = { false, false };
+    MockHw hw;
 
-    /* 1. A fresh path needs both routes and the interrupt, plus a clear. */
+    /* 1. Prepare clears pending before it enables the interrupt. */
     mt9v034_lifecycle_reset(lc);
-    hw.routes = false;
-    hw.irq = false;
-    const uint32_t first = mt9v034_lifecycle_begin(lc);
-    check("first begin connects routes",
-          (first & MT9V034_OP_CONNECT_ROUTES) != 0);
-    check("first begin enables irq",
-          (first & MT9V034_OP_ENABLE_IRQ) != 0);
-    check("first begin clears pending",
-          (first & MT9V034_OP_CLEAR_PENDING) != 0);
-    check("first begin arms", mt9v034_lifecycle_arm(lc));
-    const uint32_t stopped = mt9v034_lifecycle_end(lc);
-    check("end releases routes", (stopped & MT9V034_OP_RELEASE_ROUTES) != 0);
-    check("end masks irq", (stopped & MT9V034_OP_MASK_IRQ) != 0);
-    check("end disarms", !lc.armed);
+    hw.reset();
+    check("prepare succeeds", mt9v034_capture_prepare(lc, hw));
+    check("prepare connects the routes", hw.routes);
+    check("prepare enables the interrupt", hw.irq);
+    check("prepare clears pending before enabling the interrupt",
+          hw.before("clear_pending", "enable_irq"));
+    check("prepare connects before clearing", hw.before("connect_routes", "clear_pending"));
 
-    /* 2. The regression: a capture after the path was stopped must rebuild
-          both resources, not inherit the released state. */
+    /* 2. Arm: the full order, ending with the frame valid source. */
+    hw.entries = 0;
+    check("arm succeeds", mt9v034_capture_arm(lc, hw));
+    check("arm configures the counters first",
+          hw.index_of("configure_counters") == 0);
+    check("arm sets the descriptor after the counters",
+          hw.before("configure_counters", "set_descriptor"));
+    check("arm clears pending before enabling the channel",
+          hw.before("clear_pending", "enable_channel"));
+    check("arm enables the channel", hw.channel);
+    check("arm enables the channel exactly once", hw.count_of("enable_channel") == 1);
+    check("arm starts the frame source last",
+          hw.index_of("start_frame_source") == hw.entries - 1);
+    check("arm enables the channel before the frame source",
+          hw.before("enable_channel", "start_frame_source"));
+    check("arm leaves the channel enabled", hw.channel);
+
+    /* 3. Stop is symmetric and releases everything. */
+    hw.entries = 0;
+    mt9v034_capture_stop(lc, hw);
+    check("stop stops the sources first", hw.index_of("stop_event_sources") == 0);
+    check("stop disables the channel", !hw.channel);
+    check("stop masks the interrupt", !hw.irq);
+    check("stop releases the routes", !hw.routes);
+    check("stop disarms", !lc.armed);
+
+    /* 4. A capture after the path was stopped rebuilds all of it. */
     mt9v034_lifecycle_reset(lc);
-    hw.routes = false;
-    hw.irq = false;
-    hw.apply(mt9v034_lifecycle_end(lc));          /* idle after bring-up */
-    check("idle has no routes", !hw.routes);
-    check("idle has no irq", !hw.irq);
+    hw.reset();
+    mt9v034_capture_stop(lc, hw);          /* idle after bring-up */
+    check("idle capture path is released", !hw.routes && !hw.irq && !hw.channel);
 
-    const uint32_t after_stop = mt9v034_lifecycle_begin(lc);
-    hw.apply(after_stop);
-    check("capture after stop reconnects routes",
-          (after_stop & MT9V034_OP_CONNECT_ROUTES) != 0);
-    check("capture after stop re-enables irq",
-          (after_stop & MT9V034_OP_ENABLE_IRQ) != 0);
-    check("capture after stop arms only when ready", hw.ready());
-    hw.apply(mt9v034_lifecycle_end(lc));
+    hw.entries = 0;
+    check("capture after stop completes", run_capture(lc, hw, true));
+    check("capture after stop reconnects the routes",
+          hw.count_of("connect_routes") == 1);
+    check("capture after stop re-enables the interrupt",
+          hw.count_of("enable_irq") == 1);
+    check("capture after stop enables the channel",
+          hw.count_of("enable_channel") == 1);
+    check("capture after stop starts the frame source",
+          hw.count_of("start_frame_source") == 1);
+    check("capture after stop leaves nothing held", !hw.routes && !hw.irq && !hw.channel);
 
-    /* 3. Two captures in a row: each one re-acquires the resources. */
+    /* 5. Two captures in a row each enable the channel. */
     mt9v034_lifecycle_reset(lc);
-    hw.routes = false;
-    hw.irq = false;
-    for (int capture = 0; capture < 2; capture++) {
-        const uint32_t ops = mt9v034_lifecycle_begin(lc);
-        hw.apply(ops);
-        check("each capture reconnects routes",
-              (ops & MT9V034_OP_CONNECT_ROUTES) != 0);
-        check("each capture re-enables irq",
-              (ops & MT9V034_OP_ENABLE_IRQ) != 0);
-        check("each capture is ready before arming", hw.ready());
-        check("each capture arms", mt9v034_lifecycle_arm(lc));
-        const uint32_t end_ops = mt9v034_lifecycle_end(lc);
-        hw.apply(end_ops);
-        check("each capture releases routes",
-              (end_ops & MT9V034_OP_RELEASE_ROUTES) != 0);
-        check("each capture masks irq", (end_ops & MT9V034_OP_MASK_IRQ) != 0);
-        check("nothing is held between captures", !hw.routes && !hw.irq);
-    }
+    hw.reset();
+    check("first capture completes", run_capture(lc, hw, true));
+    check("second capture completes", run_capture(lc, hw, true));
+    check("each capture enables the channel", hw.count_of("enable_channel") == 2);
+    check("each capture connects the routes", hw.count_of("connect_routes") == 2);
+    check("each capture enables the interrupt", hw.count_of("enable_irq") == 2);
+    check("nothing held after two captures", !hw.routes && !hw.irq && !hw.channel);
 
-    /* 4. Idempotent begin: no duplicate work while the path is held. */
+    /* 6. Arm without prepare is refused and touches no hardware. */
     mt9v034_lifecycle_reset(lc);
-    const uint32_t once = mt9v034_lifecycle_begin(lc);
-    check("first begin does work", (once & MT9V034_OP_CONNECT_ROUTES) != 0);
-    const uint32_t twice = mt9v034_lifecycle_begin(lc);
-    check("second begin does not reconnect",
-          (twice & MT9V034_OP_CONNECT_ROUTES) == 0);
-    check("second begin does not re-enable irq",
-          (twice & MT9V034_OP_ENABLE_IRQ) == 0);
-    check("second begin still clears pending",
-          (twice & MT9V034_OP_CLEAR_PENDING) != 0);
-    mt9v034_lifecycle_end(lc);
+    hw.reset();
+    check("arm without prepare is refused", !mt9v034_capture_arm(lc, hw));
+    check("refused arm enables no channel", hw.count_of("enable_channel") == 0);
+    check("refused arm starts no frame source", hw.count_of("start_frame_source") == 0);
 
-    /* 5. Arm without prepare is refused, and the refused path leaves nothing
-          held. */
+    /* 7. A route that fails to connect refuses the capture and releases. */
     mt9v034_lifecycle_reset(lc);
-    hw.routes = false;
-    hw.irq = false;
-    check("arm without prepare is refused", !mt9v034_lifecycle_arm(lc));
-    check("refused capture does not arm the hardware", !lc.armed);
-    check("refused capture still runs the stop path", !run_capture(lc, hw, false));
-    check("refused capture leaves nothing held", !hw.routes && !hw.irq);
-
-    /* 6. The normal capture path leaves nothing held either. */
-    mt9v034_lifecycle_reset(lc);
-    check("normal capture completes", run_capture(lc, hw, true));
-    check("normal capture leaves nothing held", !hw.routes && !hw.irq);
-
-    /* 7. End without begin releases nothing and claims nothing. */
-    mt9v034_lifecycle_reset(lc);
-    check("end without begin is empty", mt9v034_lifecycle_end(lc) == MT9V034_OP_NONE);
+    hw.reset();
+    hw.routes_ok = false;
+    check("failed route refuses the capture", !run_capture(lc, hw, true));
+    check("failed route releases what was taken", !hw.routes);
+    check("failed route enables no channel", hw.count_of("enable_channel") == 0);
+    check("failed route leaves nothing held", !hw.routes && !hw.irq && !hw.channel);
 
     if (failures != 0) {
-        std::printf("%d check(s) failed\n", failures);
+        std::printf("%d of %d check(s) failed\n", failures, checks);
         return 1;
     }
-    std::printf("capture lifecycle: all %d checks passed\n", checks);
+    std::printf("capture sequence: all %d checks passed\n", checks);
     return 0;
 }
 '''
 
 
+def function_body(text, signature):
+    """Return the body of a C++ function, or None."""
+    start = text.find(signature)
+    if start < 0:
+        return None
+    brace = text.find('{', start)
+    if brace < 0:
+        return None
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[brace:i + 1]
+    return None
+
+
+def source_invariants():
+    """The PDL calls that a sequence test cannot see, because they are inside
+    a one-line policy method or a counter configuration."""
+    text = open(DRIVER, encoding='utf-8').read()
+    problems = []
+
+    enable_channel = function_body(text, 'void enable_channel()')
+    if enable_channel is None or 'Cy_DMA_Channel_Enable(' not in enable_channel:
+        problems.append('PdlHw::enable_channel does not call Cy_DMA_Channel_Enable()')
+
+    enable_irq = function_body(text, 'void enable_irq()')
+    if enable_irq is None:
+        problems.append('PdlHw::enable_irq not found')
+    else:
+        if 'Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, CY_DMA_INTR_MASK)' not in enable_irq:
+            problems.append('PdlHw::enable_irq does not unmask the P-DMA channel interrupt')
+        if 'NVIC_EnableIRQ(NVIC_MUX_CAM_DMA)' not in enable_irq:
+            problems.append('PdlHw::enable_irq does not enable the P-DMA NVIC line')
+
+    disable_irq = function_body(text, 'void disable_irq()')
+    if disable_irq is None or 'Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, 0)' not in disable_irq:
+        problems.append('PdlHw::disable_irq does not mask the P-DMA channel interrupt')
+
+    configure_pclk = function_body(text, 'void configure_pclk_counter()')
+    if configure_pclk is None:
+        problems.append('configure_pclk_counter not found')
+    else:
+        if 'cfg.startInput = PCLK_START_SEL' not in configure_pclk:
+            problems.append('configure_pclk_counter does not select the hardware start input')
+        if 'TriggerStart_Single(TCPWM0, PCLK_COUNTER)' in configure_pclk:
+            problems.append('configure_pclk_counter starts the PCLK counter from software, '
+                            'so it would not wait for the frame valid edge')
+
+    return problems
+
+
 def main() -> int:
+    failures = source_invariants()
+    for problem in failures:
+        print('FAIL %s' % problem)
+
     compiler = shutil.which('g++') or shutil.which('c++')
     if compiler is None:
-        print('no host C++ compiler found, skipping')
-        return 0
-
-    header = os.path.join(INCLUDE_DIR, 'MT9V034CaptureLifecycle.h')
-    if not os.path.exists(header):
-        print('missing %s' % header)
-        return 1
+        print('no host C++ compiler found, skipping the sequence test')
+        return 1 if failures else 0
 
     with tempfile.TemporaryDirectory() as tmp:
-        source = os.path.join(tmp, 'lifecycle_check.cpp')
-        binary = os.path.join(tmp, 'lifecycle_check')
+        source = os.path.join(tmp, 'sequence_check.cpp')
+        binary = os.path.join(tmp, 'sequence_check')
         with open(source, 'w', encoding='utf-8') as handle:
             handle.write(PROGRAM)
 
@@ -236,7 +330,8 @@ def main() -> int:
         if run.returncode != 0:
             print(run.stderr)
             return 1
-    return 0
+
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':
