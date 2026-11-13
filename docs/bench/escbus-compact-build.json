@@ -1,0 +1,78 @@
+{
+  "record": "paired FC/ESC build provenance for the 12 byte compact CTRL",
+  "note": "Build artifacts only. Nothing in this record was flashed, powered, throttled or observed on hardware; both sides record hardware_verified=false. A successful build is not a bench result.",
+  "fc": {
+    "repo": "/home/Sighthesia/0_Files/Producing/Hardware/MCU/Infineon/ardupilot",
+    "branch": "escbus-bench-verify",
+    "source_commit": "6bdb3f13dfca3f2d9e9437343092545f7bea277f",
+    "source_subject": "feat(escbus): encode the 12 byte compact CTRL behind SERVO_ESCB_FMT",
+    "build_command": "./build-copter.sh (incremental; no --configure, no clean; hwdef.dat unchanged)",
+    "board": "UluluDriveDayun",
+    "elf": "build/UluluDriveDayun/bin/arducopter",
+    "elf_sha256": "5ab64d3f3326e3139bd2c30e9fe33883629dccf54d17f18a5f6d2e30d346a0cb",
+    "hex": "build/UluluDriveDayun/bin/arducopter.hex",
+    "hex_sha256": "591da59d2b433cf6da4347bb7f9256dc418e0fe2c0807439cb12a1cf0d22c04c",
+    "size_bytes": {
+      "text": 1133288,
+      "data": 8424,
+      "bss": 561380,
+      "flash_used": 1141712
+    },
+    "format_parameter": {
+      "name": "SERVO_ESCB_FMT",
+      "group": "SRV_Channels._ESCB_",
+      "group_index": 5,
+      "default": 0,
+      "values": "0 legacy 16 byte, 1 compact 12 byte",
+      "reboot_effective": "the worker latches the value once, immediately after it takes the UART, so a stored value takes effect on the next boot; @RebootRequired documents this because AP_Param carries no reboot-enforcing flag",
+      "runtime_switching": false
+    },
+    "symbol_evidence": {
+      "AP_ESCBase::var_info": "0x1018b808; the FMT entry is the sixth record (index 5, type AP_PARAM_INT8, default 0)",
+      "AP_ESCBase::thread": "0x101231b0; materialises the compact sync pair with movw r2,#0xecb5 at 0x1012352e",
+      "codec_placement": "encode_compact/decode_compact/CompactParser are header-inline, so the compact codec has no standalone symbol; only one out-of-line ESCBus:: symbol exists in the ELF"
+    }
+  },
+  "esc": {
+    "repo": "/home/Sighthesia/0_Files/Producing/Hardware/MCU/STC32/AI8051U_AM32_ESC",
+    "branch": "am32-221-upgrade",
+    "source_commit": "cd98c4f31683cbfd0a832f99429e9042fd42bd1d",
+    "archive_commit": "ffb7014ded8db42d89afe96436fca250d6c10210",
+    "variant": "escbus_p16_rx_v3_compact",
+    "hex": "firmware/DirectApp/bench-variants/escbus_p16_rx_v3_compact/AI8051U_BenchRun_escbus_p16_rx_v3_compact.hex",
+    "hex_sha256": "433b7800137f7924eba01114f544712df25828fe53d97f322baa9297eca29e80",
+    "hex_bytes": 60265,
+    "code_size": 18670,
+    "keil_result": "0 Error(s), 168 Warning(s)",
+    "defines": "DIRECT_APP_BENCH_RUN=1,DIRECT_APP_MOTOR_ENABLE_ACK=1,DIRECT_APP_B2_CLOCK_CLOSED=1,DIRECT_APP_B3_INPUT_CLOSED=1,DIRECT_APP_B4_CURRENT_CLOSED=1,DIRECT_APP_B5_CN3_CLOSED=1,ESC_BUS_ENABLED=1,ESC_BUS_P16_RX=1,ESC_BUS_COMPACT_CTRL=1,ESC_BUS_NODE_ADDRESS=1",
+    "protocol_header_sha256": "e9c0b5317b59f576b1e670104a8d11a248f9c44987494d35ea3580f2393d052b",
+    "map_evidence": "escbusAppProcess, escbusAppHandleCompact, escbus_compact_feed and escbus_compact_for_node are linked and called; the legacy decoder chain (escbus_feed, escbus_decode_ctrl, escbus_ctrl_for_node) and the TEL transmitter (escbus_tx_tick, escbus_build_tel) are only WARNING L16 uncalled segments",
+    "bench_duty_ceiling": 200,
+    "sine_start_default_unchanged": true,
+    "transmits": false,
+    "paired_with_fc_format": 1
+  },
+  "shared_contract": {
+    "protocol_document": "docs/ESC_BUS_PROTOCOL.md",
+    "protocol_document_sha256": "5c653e6e83e1f03f028a3f046b2caa5c5cd90751dfdb47e821c39511a716f613",
+    "vector_generator_sha256": "c35c5fd5d500a025dd0b3be12ef18ea9a9d9dd3aa690fcf75f0fa237bc3b67ef",
+    "check_sync_sha256_fc": "c54c2af5c590b301f3acdb173fd4a22b41ab21e315ff06a5de273cc2a11e5303",
+    "check_sync_sha256_esc": "84d5842ea99c64cce5767348295498fcc563cc1c8433e256a9ef7ada3424292d",
+    "check_sync_result": "PASS from both checkouts; document and generator byte-identical; document matches generator output over 16 frames"
+  },
+  "tests": {
+    "fc_test_fc_py": "896 production protocol/safety/timing/divider checks passed",
+    "fc_feature_off_compile": "syntax-only compile of AP_ESCBase.cpp and SRV_Channels.cpp with -DAP_ESCBASE_ENABLED=0 returns 0; this is not a full feature-off build",
+    "esc_run_host_tests_strict": "592 checks, 0 failure(s); UART ring and production setInput/startMotor checks passed",
+    "esc_verify_direct_app": "227 checks, 0 failure(s), 9 warning(s)",
+    "esc_test_motor_state": "startup/restart/cap and tone boundary/cancel checks passed"
+  },
+  "unverified": [
+    "Nothing was flashed: the FC ELF/HEX and the ESC HEX are build outputs, not images known to be on the boards.",
+    "No hardware verification of the compact frame: no scope capture, no CRC-valid compact decode on the wire, no ESC arming from a compact CTRL, no motor motion.",
+    "Cross-format isolation is established by inspection and host tests, not by a paired hardware run: no test has fed a legacy stream to the compact image or the reverse.",
+    "escbusAppProcess still holds ET4=0 across escbusAppHandleCompact; the window is retained and has not been measured, so no receive-path jitter claim is made.",
+    "Sustained 500 kbaud throughput, worst-case interrupt latency and the 264 us on-wire frame time are unmeasured.",
+    "Existing archives (escbus_p16_rx 0e32c987629dcf23e86c1e467b0f65ce7be67de5b6683a7456157f9b131e9b7b, escbus_p16_rx_v2 a0be43789649f1c69bd9d0ab9bf8710443cf7503aff8c67b366617f9041d636e, ss15hold, escbus_p17_rx) were left unchanged."
+  ]
+}

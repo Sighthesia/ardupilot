@@ -22,6 +22,23 @@
   require a future per-node configuration extension. Parameters take effect
   while disarmed.
 
+### Control frame format (`SERVO_ESCB_FMT`)
+
+`SERVO_ESCB_FMT=0` (default) sends the 16 byte legacy CTRL; `SERVO_ESCB_FMT=1`
+sends the 12 byte fixed compact CTRL (sync `B5 EC`, no node, length or poll
+byte, 264 microseconds at 8-O-1). The choice is a paired-upgrade decision: the
+ESC image must be built for the same format, because neither side auto-detects
+the other and the two interpretations disagree about what the same bytes mean.
+
+It takes effect after a reboot. The worker latches the parameter once, right
+after it takes the UART, and discards whatever bytes the port already holds, so
+a parameter write cannot change the wire format in flight and a stream produced
+for the other format is never handed to the parser. Compact mode forces the
+poll node to zero, since the frame has no poll field, and parses no receive at
+all, because a compact peer never replies. Both formats are encoded from the
+same safety snapshot, so they cannot disagree about whether output was
+permitted.
+
 A disarmed bench handshake can be requested by writing `SERVO_ESCB_TEST=1`.
 It sends three seconds of ARM permission with all six throttles forced to zero
 and polling off, then returns to ordinary disarmed output. The parameter resets
@@ -124,3 +141,8 @@ Paired bench evidence, including firmware hashes and the distinction between
 instrument-observed frames and operator-confirmed ESC response, is archived in
 `docs/bench/escbus-zero-throttle-handshake.json`. A successful zero-throttle
 handshake does not verify telemetry or nonzero motor control.
+
+Build provenance for the compact format, paired with the ESC image built for the
+same format, is recorded in `docs/bench/escbus-compact-build.json`. It holds
+source commits and ELF/HEX hashes only: neither image is known to be flashed and
+no compact frame has been observed on the wire.
