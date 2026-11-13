@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "MT9V034CaptureCopy.h"
+#include "MT9V034CaptureLifecycle.h"
 
 #include "infineon.h"
 #include "Scheduler.h"
@@ -286,6 +287,7 @@ Infineon::MT9V034Capture::ControlError g_control_error;
 uint32_t g_bytes_moved;
 uint32_t g_seq;
 bool g_bringup_ok;
+Mt9v034Lifecycle g_lifecycle;
 
 /*
   Image buffer, written by the DMA chain. 32-byte aligned and exactly 705
@@ -303,6 +305,8 @@ cy_stc_dma_descriptor_config_t g_descriptor_cfg;
 Infineon::MT9V034Capture::Model g_model;
 
 /* --------------------------------------------------------------- utilities */
+
+void stop_capture_path();
 
 uint32_t gpio_in(uint32_t prt)
 {
@@ -886,26 +890,21 @@ void init_dma_interrupt()
                   cpuss_interrupts_dw0_8_IRQn;
     irq.intrPriority = BSP_PRIORITY_CAMERA;
     Cy_SysInt_Init(&irq, dma_isr);
-    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
-    NVIC_EnableIRQ(NVIC_MUX_CAM_DMA);
+    /*
+      Only the handler is installed here. Enabling the line belongs to the
+      per-capture prepare, because idle means released; and the NVIC line alone
+      does not unmask the channel's own interrupt, which is why
+      prepare_capture_path() also has to set the P-DMA channel mask.
+     */
 }
 
 /*
-  Bring the trigger routes and counters up. Both trigger mux connections are
-  exclusive to this driver (group 1 output 0 and group 6 output 0), so nothing
-  else is disturbed by connecting or later disconnecting them.
+  One time setup: clock dividers, descriptor chain, P-DMA channel, interrupt
+  handlers. Nothing here starts a capture, connects a route or enables a line:
+  those belong to prepare_capture_path(), which runs for every capture.
  */
 bool init_capture_path()
 {
-    g_trigmux_dma_status = uint32_t(Cy_TrigMux_Connect(
-        TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
-    g_trigmux_start_status = uint32_t(Cy_TrigMux_Connect(
-        TRIG_IN_FV, TRIG_OUT_FV, false, TRIGGER_TYPE_EDGE));
-
-    if (g_trigmux_dma_status != 0 || g_trigmux_start_status != 0) {
-        return false;
-    }
-
     /*
       Each counter gets its own divider: a divider feeds one peripheral, so
       sharing an index with the other counter would silently give one of them
@@ -915,9 +914,6 @@ bool init_capture_path()
                               CAM_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
     (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS7, CY_SYSCLK_DIV_16_BIT,
                               CAM_VSY_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
-
-    configure_vsy_counter();
-    configure_pclk_counter();
 
     if (!build_chain()) {
         return false;
@@ -932,37 +928,122 @@ bool init_capture_path()
         return false;
     }
     Cy_DMA_Enable(DW0);
+    Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, 0);
+
     init_dma_interrupt();
     init_vsy_interrupt();
+
+    /* Nothing is held after a bring-up; every capture acquires it itself. */
+    mt9v034_lifecycle_reset(g_lifecycle);
+    stop_capture_path();
+    return true;
+}
+
+/*
+  Acquire the per-capture resources: both trigger mux routes, the P-DMA
+  channel interrupt mask and the two NVIC lines, then clear any pending state
+  an earlier capture or a stray edge left behind.
+
+  The work is driven by the bits the lifecycle returns, so the rule "a capture
+  re-establishes what the previous stop released" lives in one testable place
+  rather than in the order of a few register writes.
+ */
+bool prepare_capture_path()
+{
+    const uint32_t ops = mt9v034_lifecycle_begin(g_lifecycle);
+
+    if (ops & MT9V034_OP_CONNECT_ROUTES) {
+        /*
+          Both connections are exclusive to this driver (group 1 output 0 and
+          group 6 output 0), so connecting or releasing them cannot disturb
+          another peripheral.
+         */
+        g_trigmux_dma_status = uint32_t(Cy_TrigMux_Connect(
+            TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
+        g_trigmux_start_status = uint32_t(Cy_TrigMux_Connect(
+            TRIG_IN_FV, TRIG_OUT_FV, false, TRIGGER_TYPE_EDGE));
+
+        if (g_trigmux_dma_status != 0 || g_trigmux_start_status != 0) {
+            /* A route that did not connect can never deliver a trigger, so
+               fail closed and release whatever was just taken. */
+            stop_capture_path();
+            return false;
+        }
+    }
+
+    if (ops & MT9V034_OP_ENABLE_IRQ) {
+        /*
+          The NVIC line is not enough: the P-DMA channel has its own interrupt
+          mask, and with it clear the terminal descriptor raises nothing, so a
+          capture would run to the end and still have no completion evidence.
+         */
+        Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, CY_DMA_INTR_MASK);
+        NVIC_EnableIRQ(NVIC_MUX_CAM_DMA);
+        start_fv_watch();
+    }
+
+    if (ops & MT9V034_OP_CLEAR_PENDING) {
+        Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
+        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
+    }
+
+    return true;
+}
+
+/*
+  Arm the counters. The PCLK counter waits for the frame valid edge, which is
+  now a hardware start input, so this only has to place the descriptor and let
+  the counters run.
+ */
+bool arm_capture()
+{
+    if (!mt9v034_lifecycle_arm(g_lifecycle)) {
+        return false;
+    }
+
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+    configure_vsy_counter();
+    configure_pclk_counter();
     return true;
 }
 
 /*
   Leave the hardware quiet: no edge stream, no trigger route, no interrupt.
-  The counters and the divider stay assigned to this driver, but nothing runs,
-  so an idle camera costs nothing in flight and nothing else on the board is
+  Safe to call on any exit path, including one where prepare failed, because
+  the lifecycle only reports resources that are actually held.
+
+  The counters and the dividers stay assigned to this driver; nothing runs, so
+  an idle camera costs nothing in flight and nothing else on the board is
   touched.
  */
 void stop_capture_path()
 {
+    const uint32_t ops = mt9v034_lifecycle_end(g_lifecycle);
+
     /* Stop the event sources first: with both counters stopped nothing can
        produce a pulse, so no route can deliver one. */
     Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
     Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
     Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
-    NVIC_DisableIRQ(NVIC_MUX_CAM_DMA);
-    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
-    stop_fv_watch();
 
-    /*
-      Release both routes. TR_SEL 0 selects no input (the datasheet trigger
-      tables number their inputs from 1), so this hands the two mixers back
-      without disturbing anything else: group 1 output 0 and group 6 output 0
-      are only ever driven by this driver.
-     */
-    CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
-    CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
+    if (ops & MT9V034_OP_MASK_IRQ) {
+        Cy_DMA_Channel_SetInterruptMask(DW0, DW_CHANNEL, 0);
+        Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+        NVIC_DisableIRQ(NVIC_MUX_CAM_DMA);
+        NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
+        stop_fv_watch();
+    }
+
+    if (ops & MT9V034_OP_RELEASE_ROUTES) {
+        /*
+          TR_SEL 0 selects no input (the datasheet trigger tables number their
+          inputs from 1), so this hands both mixers back.
+         */
+        CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
+        CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
+    }
 }
 
 /* ---------------------------------------------------------------- control */
@@ -1120,13 +1201,22 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
         return Infineon::MT9V034Capture::Status::NO_CONTROL;
     }
 
-    /* Fresh chain, fresh stream: the counter restarts on the next frame edge. */
+    /* Fresh chain, fresh evidence: nothing from an earlier capture counts. */
     g_dma_done = false;
     g_dma_irq_count = 0;
     g_bytes_moved = 0;
-    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
-    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+
+    /*
+      Every capture acquires the resources the previous stop released - both
+      trigger mux routes, the P-DMA channel interrupt mask and the NVIC lines -
+      and releases them again on every exit path below. Without the acquire a
+      capture cannot complete at all; without the mask it completes and still
+      has no evidence, because the terminal descriptor raises nothing.
+     */
+    if (!prepare_capture_path()) {
+        stop_capture_path();
+        return Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
+    }
 
     /*
       Timestamp before arming: the frame valid handler can fire as soon as the
@@ -1134,9 +1224,10 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
      */
     g_capture_start_cycles = cycles_now();
 
-    start_fv_watch();
-    configure_vsy_counter();
-    configure_pclk_counter();
+    if (!arm_capture()) {
+        stop_capture_path();
+        return Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
+    }
 
     const uint32_t limit = timeout_us * (SystemCoreClock / 1000000UL);
 
