@@ -58,7 +58,15 @@
     "vector_generator_sha256": "c35c5fd5d500a025dd0b3be12ef18ea9a9d9dd3aa690fcf75f0fa237bc3b67ef",
     "check_sync_sha256_fc": "c54c2af5c590b301f3acdb173fd4a22b41ab21e315ff06a5de273cc2a11e5303",
     "check_sync_sha256_esc": "84d5842ea99c64cce5767348295498fcc563cc1c8433e256a9ef7ada3424292d",
-    "check_sync_result": "PASS from both checkouts; document and generator byte-identical; document matches generator output over 16 frames"
+    "check_sync_result": "PASS from both checkouts; document and generator byte-identical; document matches generator output over 16 frames",
+    "post_build_document_revision": {
+      "note": "A later documentation-and-host-test commit clarified the mixed-format boundary (single parser is not frame-origin authentication; mixed-format sending is unsupported). It changed no production source, so the recorded ELF/HEX hashes and the archive still stand. The parent-level protocol_document_sha256 above stays the build-time value; the fields here are the current ones.",
+      "fc_commit": "ef41927351",
+      "esc_commit": "73bc498",
+      "protocol_document_sha256_now": "fc672baebe5953726700048e4c43d9ae0ff8b330a365334b65ea79099738dd01",
+      "vector_generator_sha256_now": "c35c5fd5d500a025dd0b3be12ef18ea9a9d9dd3aa690fcf75f0fa237bc3b67ef",
+      "check_sync_result": "PASS from both checkouts after the revision"
+    }
   },
   "tests": {
     "note": "The counts below are what was observed for the recorded source commits above; later test-only and documentation commits add regression checks (chiefly the mixed-format PARAM_RSP case) without changing the encoded production source, so the built artifacts and their hashes above are unaffected.",
