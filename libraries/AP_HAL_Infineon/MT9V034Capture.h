@@ -10,45 +10,52 @@
     - SeekFree CYT4BB7_Library, E8_camera example
       https://gitee.com/seekfree/CYT4BB7_Library.git
       libraries/zf_device/zf_device_mt9v03x.{c,h}: module command set, SCCB
-      byte protocol, 188x120 window, TCPWM0 counter 59/60 usage.
-      libraries/zf_driver/zf_driver_dma.c: the DMA path is entirely commented
-      out; only the historical call shape survives, so nothing was taken from
-      it except the knowledge that the vendor's own capture path is missing.
+      byte protocol and window sizes. libraries/zf_driver/zf_driver_dma.c has
+      the whole DMA path commented out, so only the call shape survives.
     - CYT4BB7_Air https://github.com/ZhangStudyLife/CYT4BB7_Air.git
-      libraries/zf_device/zf_device_mt9v03x.c: same driver plus a frame
-      callback that only invalidates the cache and memcpy's a buffer that no
-      code fills.
-    - Infineon AN228104, "Triggering P-DMA transfer by TCPWM timer": the group
-      trigger route (TCPWM tr_out0 -> PERI TR_GR -> P-DMA trigger input) and
-      the Cy_TrigMux_Connect() usage.
-    - CYT4BB7 datasheet (Traveo II body high), Table 17-1/18-1: which trigger
-      mux group and index carries a TCPWM tr_out0 to a P-DMA trigger input.
-    - MT9V034 datasheet, Table 4: row and frame timing in pixel clocks.
+      Same driver plus a frame callback that invalidates the cache and copies
+      a buffer no code fills.
+    - Infineon AN228104, "Triggering P-DMA transfer by TCPWM timer", for the
+      group trigger route and the Cy_TrigMux_Connect() usage.
+    - CYT4BB7 datasheet Table 17-1/18-1: which trigger mux group and index
+      carries a TCPWM tr_out0/tr_out1 to a P-DMA trigger or a counter input.
+    - MT9V034 datasheet Table 4: row and frame time in *master clocks*, plus
+      Figure 32 for what column binning does to the readout.
 
   Board mapping, from docs/ref/Netlist_2026-10-11.txt and the V1.2.1 schematic:
 
     D0..D7  P18.0..P18.7   one byte per pixel, read as GPIO_PRT18.IN
     PCLK    P6.5           HSIOM select 10 = tcpwm[0].tr_one_cnt_in[6]
-    VSY     P6.6           HSIOM select  0 = GPIO input, port 6 interrupt
+    VSY     P6.6           HSIOM select 11 = tcpwm[0].tr_one_cnt_in[7]
     HREF    not routed on this connector, so there is no line valid signal
     P17.1/P17.2            SCCB SCL/SDA, bit-banged, never reassigned
 
-  Capture chain (see MT9V034Capture.cpp for the register-level detail):
+  Capture chain:
 
-    P6.5 -> TCPWM0 counter 6 count input (trig 0, COUNT_SEL 2)
-    counter 6 period 0 -> one overflow, hence one tr_out0 pulse, per PCLK edge
-    tr_out0[6] -> PERI TR_GR[1].TR_CTL[0] -> PDMA0_TR_IN[8]
-    DW0 channel 8, one byte per trigger, source GPIO_PRT18.IN
-    descriptor chain discards the blanking edges so only active pixels land in
-    the image buffer
+    P6.5 -> counter 6 count input (slot 0), period 0: one tr_out0 pulse per
+            PCLK edge
+    P6.6 -> counter 7 count input (slot 0), period 0: one tr_out1 pulse per
+            frame valid edge
+    counter 7 tr_out1[7] -> trigger mux group 6 -> tr_all_cnt_in[12]
+            -> counter 6 start input, so the edge stream begins on the frame
+            valid edge in hardware instead of in an interrupt
+    counter 6 tr_out0[6] -> trigger mux group 1 -> PDMA0_TR_IN[8]
+            -> DW0 channel 8, one byte per edge
 
-  The blanking discard is the reason the image can be reconstructed without a
-  line valid signal: Table 4 of the MT9V034 datasheet gives the row period in
-  pixel clocks as R0x04 + R0x05, and the frame start blanking as R0x05 - 23,
-  both of which are fixed once the window registers are programmed. Those
-  numbers are only assumed to hold while the measured frame period agrees with
-  them, which is what Status::READY requires; otherwise the DMA buffer is
-  published as raw, unverified samples.
+  What this driver does *not* claim:
+
+  The MT9V034 has no line valid signal on this connector, so nothing
+  hardware-observable marks the first pixel of a row. The row period is
+  exactly R0x04+R0x05 master clocks, which is a whole number of PIXCLK
+  periods, so rows cannot drift relative to each other; but the frame start
+  blanking P1 = R0x05-23 master clocks is generally *not* a whole number of
+  PIXCLK periods, so how many PIXCLK edges elapse between the frame valid
+  edge and the first valid pixel is known only to within one edge. That one
+  edge cannot be resolved from the datasheet or from the registers, so no
+  capture can be declared a valid image: every capture is raw sample data and
+  Status::READY is unreachable until someone calibrates that offset on the
+  bench. The API reflects that - there is no "give me the image" accessor,
+  only raw access with an explicit completeness result.
 
   Enable with HAL_MT9V034_CAPTURE_ENABLED=1 in the board hwdef.
  */
@@ -57,146 +64,191 @@
 #define HAL_MT9V034_CAPTURE_ENABLED 0
 #endif
 
+/*
+  One bounded capture at boot, so a bring-up build leaves a report behind
+  without a console. Default off: bring-up itself always runs, but a flight
+  build should not block the main task for a frame. The UluluDriveDayun hwdef
+  turns it on for bench work, where that is the whole point.
+ */
+#ifndef HAL_MT9V034_BOOT_CAPTURE
+#define HAL_MT9V034_BOOT_CAPTURE 0
+#endif
+
 class Infineon::MT9V034Capture {
 public:
     enum class Status : uint8_t {
         DISABLED = 0,        // compiled out
         NO_CONTROL,          // SCCB or sensor provisioning failed
         NO_SYNC,             // sensor configured, no frame valid edge seen
-        CAPTURE_TIMEOUT,     // armed, but the descriptor chain did not finish
-        RAW_UNVERIFIED,      // chain finished, row model not confirmed
-        READY,               // complete frame, row model matched the measurement
+        CAPTURE_TIMEOUT,     // armed, but the chain did not finish
+        RAW_UNVERIFIED,      // raw samples captured; the row origin is unproven
     };
 
     /*
-      Sensor timing model. Every number is derived from the window registers
-      this driver writes, using MT9V034 datasheet Table 4:
+      Why the control path stopped. Reported so a failure does not need a
+      disassembly: the register byte in report.control_failed_reg says which
+      access failed.
+     */
+    enum class ControlError : uint8_t {
+        NONE = 0,
+        NO_ACK,              // no acknowledge on an SCCB byte
+        BUS_STUCK,           // SDA or SCL did not idle high
+        CHIP_ID,             // the 16-bit chip ID is not an MT9V034 value
+        READBACK_MISMATCH,   // a window register read back as something else
+    };
 
-        A  = R0x04            active data time, in PIXCLK periods
-        Q  = R0x05            horizontal blanking, in PIXCLK periods
-        P1 = R0x05 - 23       frame start blanking
-        P2 = 23               frame end blanking (fixed)
-        V  = R0x06 * (A + Q) + 4
-        F  = V + R0x03 * (A + Q)   total frame time
+    /*
+      Sensor timing model, derived from MT9V034 datasheet Table 4 and
+      Figure 32. All datasheet timing is in master clocks; PIXCLK is the
+      master clock divided by the column binning factor, so every number below
+      is in PIXCLK periods except the ones suffixed _master.
 
-      row_pclk is one row period, lead_pclk the blanking between the frame
-      valid edge and the first active pixel, chain_pclk the number of PCLK
-      edges the descriptor chain consumes, and frame_pclk the number of edges
-      between two frame valid edges. chain_pclk + P2 + V == frame_pclk.
+      A = R0x04 is the window width in *sensor* columns. With column bin 4
+      eight sensor columns become two output pixels (Figure 32), so the output
+      is 188 columns wide for a 752 column window; treating R0x04 as the
+      output width and capturing 188 edges would take one quarter of a row.
      */
     struct Model {
-        uint16_t col_size;    // R0x04, active columns
-        uint16_t row_size;    // R0x03, sensor rows
-        uint16_t hblank;      // R0x05, PIXCLK periods
-        uint16_t vblank;      // R0x06, row periods
-        uint16_t read_mode;   // R0x0D
-        uint16_t row_pclk;    // col_size + hblank
-        uint16_t lead_pclk;   // hblank - 23
-        uint32_t chain_pclk;  // edges consumed by the descriptor chain
-        uint32_t frame_pclk;  // edges between two frame valid edges
+        uint16_t window_cols;       // R0x04, sensor columns
+        uint16_t window_rows;       // R0x03, rows (row binning off)
+        uint16_t hblank_master;     // R0x05, master clocks
+        uint16_t vblank_rows;       // R0x06, row periods
+        uint16_t read_mode;         // R0x0D
+        uint8_t column_bin;         // 2 or 4, from R0x0D
+
+        uint16_t output_cols;       // window_cols / column_bin
+        uint16_t output_rows;       // window_rows
+        uint16_t row_pclk;          // (R0x04 + R0x05) / column_bin
+        uint16_t lead_pclk;         // floor((R0x05 - 23) / column_bin)
+        uint8_t lead_uncertainty;   // 1: the lead is known only to +-1 edge
+        uint32_t chain_pclk;        // PCLK edges the descriptor chain consumes
+        uint32_t frame_pclk;        // PCLK edges in one frame period
     };
 
     static Model model();
 
     /*
-      Result of run_probe(), kept in RAM so it can be read over SWD without a
-      console. Field order is mirrored by Tools/scripts/ululu_camera_probe.py
-      and checked by Tools/scripts/ululu_camera_report_check.py.
+      One capture attempt, kept in RAM for read-back over SWD. Field order is
+      mirrored by Tools/scripts/ululu_camera_probe.py and checked by
+      Tools/scripts/ululu_camera_report_check.py.
      */
     struct Report {
-        uint32_t version;             // report_version
-        uint32_t status;              // Status
-        uint32_t capture_attempts;
-        uint32_t frames_completed;
-        uint32_t frames_valid;
-        uint32_t timeouts;
+        uint32_t version;              // report_version
+        uint32_t status;               // Status
+        uint32_t control_error;        // ControlError
+        uint32_t control_failed_reg;   // register byte of the failing access
 
         // control path
-        uint32_t sccb_addr_acked;
-        uint32_t sccb_chip_id;
-        uint32_t sccb_writes_attempted;
-        uint32_t sccb_writes_failed;
-        uint32_t sccb_readback_mismatch;
+        uint32_t sccb_attempts;
+        uint32_t sccb_failures;
+        uint32_t chip_id;
         uint32_t sensor_configured;
 
-        // timing model as programmed
-        uint32_t model_col_size;
-        uint32_t model_row_size;
-        uint32_t model_hblank;
-        uint32_t model_vblank;
-        uint32_t model_read_mode;
-        uint32_t model_row_pclk;
-        uint32_t model_lead_pclk;
-        uint32_t model_chain_pclk;
-        uint32_t model_frame_pclk;
+        // sensor window as programmed and as read back
+        uint32_t window_cols;
+        uint32_t window_rows;
+        uint32_t hblank;
+        uint32_t vblank;
+        uint32_t read_mode;
+        uint32_t chip_control;
+        uint32_t readback_cols;
+        uint32_t readback_rows;
+        uint32_t readback_hblank;
+        uint32_t readback_vblank;
+        uint32_t readback_read_mode;
+
+        // derived timing, in PIXCLK periods
+        uint32_t output_cols;
+        uint32_t output_rows;
+        uint32_t row_pclk;
+        uint32_t lead_pclk;
+        uint32_t lead_uncertainty;
+        uint32_t chain_pclk;
+        uint32_t frame_pclk;
 
         // measurements
-        uint32_t pclk_hz;             // measured PCLK frequency
-        uint32_t pclk_sample_count;   // counter 6 value used for pclk_hz
-        uint32_t count_sel;           // COUNT_SEL written for the PCLK input
-        uint32_t divider_index;       // 16-bit PERI divider used by counter 6
-        uint32_t fv_edges;            // frame valid edges seen
-        uint32_t fv_period_cycles;    // DWT cycles between the last two FV edges
-        uint32_t measured_frame_pclk; // pclk_hz * fv period
-        uint32_t frame_period_error_ppm; // signed, relative to model_frame_pclk
+        uint32_t pclk_hz;
+        uint32_t pclk_counts;
+        uint32_t count_sel;
+        uint32_t divider_index;
+        uint32_t fv_edges;
+        uint32_t fv_period_cycles;
+        uint32_t measured_frame_pclk;   // diagnostic only, see below
+        uint32_t frame_period_ppm;      // signed; proves nothing about alignment
 
-        // DMA
+        // capture
+        uint32_t seq;                  // completed captures since boot
         uint32_t descriptors_built;
-        uint32_t descriptors_completed;
-        uint32_t dma_bytes_moved;
-        uint32_t dma_cause;             // cy_en_dma_intr_cause_t; ACTIVE_CH_DISABLED (7)
-                                        // is the normal completion signature here,
-                                        // because the last descriptor disables the channel
-        uint32_t chain_started_by_fv;   // 1 when a frame valid edge armed the chain
+        uint32_t dma_irq_count;
+        uint32_t dma_cause;
+        uint32_t dma_curr_ptr;
+        uint32_t dma_ch_ctl;
+        uint32_t dma_bytes_moved;      // 0 while completeness is unproven
+        uint32_t dma_complete;         // 1 only with terminal-descriptor evidence
+        uint32_t capture_cycles;       // counter enable to terminal descriptor
 
-        // registers, for post-mortem without a disassembly
+        // registers, for a post-mortem without a disassembly
         uint32_t tcpwm_ctrl;
         uint32_t tcpwm_period;
-        uint32_t dw0_ch_ctl;
-        uint32_t dw0_ch_status;
-        uint32_t trigmux_status;        // Cy_TrigMux_Connect() return value
+        uint32_t trigmux_status;       // low byte: PCLK->P-DMA route,
+                                       // bits 8..15: frame valid->start route
         uint32_t hsiom_prt6_sel1;
         uint32_t gpio_prt6_cfg;
         uint32_t gpio_prt18_cfg;
 
-        // first bytes of the buffer the chain wrote, for a quick sanity check
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 2;
+    static constexpr uint32_t report_version = 3;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;
 
-    // 188x120 8-bit grayscale, from the reference driver's window.
+    // Output frame size: 188x120 8-bit grayscale.
     static constexpr uint16_t frame_width = 188;
     static constexpr uint16_t frame_height = 120;
     static constexpr uint32_t frame_buffer_size = uint32_t(frame_width) * frame_height;
 
     /*
-      Bounded bring-up: configure the pins, the sensor and the capture chain,
-      then attempt one frame. Never blocks for longer than capture_timeout_ms
-      plus the sensor setup. Called once from HAL_Infineon::init().
+      Bring-up only: pins, SCCB, sensor window, pixel clock measurement, the
+      capture chain and the trigger routes. Leaves the DMA idle. With
+      HAL_MT9V034_BOOT_CAPTURE it is followed by one bounded capture.
+
+      Called once from HAL_Infineon::init(), before vTaskStartScheduler(), so
+      it must not block on anything the scheduler owns; its longest wait is
+      the sensor settle timeout.
      */
     static void run_probe();
+
+    /*
+      Explicit capture. Arms the chain, waits for a frame valid edge to start
+      it in hardware, and waits for the terminal descriptor, all bounded by
+      timeout_us. Returns RAW_UNVERIFIED when a full buffer of samples was
+      moved but the row origin is unproven (always, see the file comment),
+      CAPTURE_TIMEOUT when either wait expired, NO_SYNC when no frame valid
+      edge arrived, and NO_CONTROL when bring-up never succeeded.
+
+      Safe to call repeatedly; only the call itself starts a capture.
+     */
+    static Status capture(uint32_t timeout_us);
 
     static const Report &report();
     static Status status();
 
     /*
-      The captured image. Returns nullptr unless the last attempt produced a
-      complete frame whose row model the measurement confirmed
-      (status() == READY). The pointer stays valid for the life of the
-      program; the buffer is owned by this driver and must not be freed.
-     */
-    static const uint8_t *frame_data();
-    static uint32_t frame_size();
+      Raw DMA samples from the last completed capture.
 
-    /*
-      The same buffer as written by the DMA chain, without the row model
-      check. It is only meaningful when status() is RAW_UNVERIFIED or READY,
-      and bytes_moved tells how much of it the chain actually filled. Bytes
-      past bytes_moved are stale. This is raw sample data, not an image.
+      raw_size() is the number of bytes the chain demonstrably wrote: it is
+      frame_buffer_size only when the terminal descriptor fired and the
+      channel status agrees, and 0 otherwise. Bytes past that are stale and
+      copy_raw() will not hand them out.
      */
     static const uint8_t *raw_data(uint32_t &bytes_moved);
+
+    /*
+      Bounded copy of the raw samples. Returns the number of bytes copied,
+      which is min(raw_size(), max_len) and never more than the frame buffer.
+      Returns 0 for a null destination or a zero length.
+     */
+    static uint32_t copy_raw(uint8_t *dest, uint32_t max_len);
 };

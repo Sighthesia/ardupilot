@@ -1,5 +1,9 @@
 #include "MT9V034Capture.h"
 
+#include <string.h>
+
+#include "MT9V034CaptureCopy.h"
+
 #include "infineon.h"
 #include "Scheduler.h"
 
@@ -42,36 +46,48 @@ constexpr uint32_t PCLK_PIN = 5;   // P6.5
 constexpr uint32_t VSY_PIN = 6;    // P6.6
 
 /*
-  P6.5 -> tcpwm[0].tr_one_cnt_in[6]:0 is HSIOM select 10, and P6.6 ->
+  P6.5 -> tcpwm[0].tr_one_cnt_in[6]:0 is HSIOM select 10, P6.6 ->
   tr_one_cnt_in[7]:0 is select 11 (gpio_xmc7100_144_teqfp.h:1195 and :1211).
-  They are not interchangeable: select 10 on P6.6 is tr_one_cnt_in[777],
-  which belongs to none of the counters used here.
+  They are not interchangeable: select 10 on P6.6 is tr_one_cnt_in[777].
  */
 constexpr uint32_t HSIOM_P6_5_TCPWM_IN6 = 10;
-
-/*
-  VSY is a plain GPIO input, not a counter input. The frame start has to
-  re-arm the DMA chain, which is a CPU action: the trigger mux only delivers
-  tr_out0 to the P-DMA, and a counter's capture or overflow event cannot
-  write a descriptor pointer.
- */
-constexpr uint32_t HSIOM_P6_6_GPIO = 0;
+constexpr uint32_t HSIOM_P6_6_TCPWM_IN7 = 11;
 
 /* ------------------------------------------------------- capture resources */
 
-constexpr uint32_t PCLK_COUNTER = 6;    // TCPWM0 group 0, counter 6
+constexpr uint32_t PCLK_COUNTER = 6;    // TCPWM0 group 0 counter 6
+constexpr uint32_t VSY_COUNTER = 7;     // TCPWM0 group 0 counter 7
 constexpr uint32_t DW_CHANNEL = 8;      // PDMA0_TR_IN[8]
 
 /*
   COUNT_SEL for the pin's dedicated one-to-one count input.
 
   cy_tcpwm.h documents CY_TCPWM_INPUT_TRIG(n) = n + TCPWM_TR_ONE_CNT_NR + 2,
-  but that is the encoding of the *all purpose* triggers (COUNT_SEL 5 and
-  up). The dedicated one-to-one inputs are CY_TCPWM_INPUT_TRIG_0..2 = 2..4,
-  one slot per counter, and the ":0" suffix on the pin function name selects
-  slot 0. The value for P6.5 is therefore 2, not 11.
+  which is the encoding of the all-purpose triggers (COUNT_SEL 5 and up). The
+  dedicated one-to-one inputs are CY_TCPWM_INPUT_TRIG_0..2 = 2..4, one slot
+  per counter, and the ":0" suffix on the pin function selects slot 0. The
+  value for P6.5 and P6.6 is therefore 2, not 11.
  */
 constexpr uint32_t PCLK_COUNT_SEL = CY_TCPWM_INPUT_TRIG_0;
+constexpr uint32_t VSY_COUNT_SEL = CY_TCPWM_INPUT_TRIG_0;
+
+/*
+  Counter 6 must start on the frame valid edge in hardware, not in an
+  interrupt, otherwise the first sample lands wherever the ISR happened to
+  run. The start input is one of the 27 all-purpose counter inputs:
+  tr_all_cnt_in[0..11] come from trigger mux group 5, [12..26] from group 6,
+  and group 6 is the only one that accepts a TCPWM tr_out1, which is what a
+  counter event produces. Counter 7's tr_out1[7] is therefore routed through
+  group 6 to tr_all_cnt_in[12] and counter 6 selects all-purpose input 12.
+ */
+constexpr uint32_t START_ALL_CNT_INDEX = 12;
+constexpr uint32_t PCLK_START_SEL = CY_TCPWM_INPUT_TRIG(START_ALL_CNT_INDEX);
+constexpr uint32_t TRIG_IN_FV = TRIG_IN_MUX_6_TCPWM_16_TR_OUT17;      // tr_out1[7]
+constexpr uint32_t TRIG_OUT_FV = TRIG_OUT_MUX_6_TCPWM_ALL_CNT_TR_IN12;
+
+/* Trigger mux: TCPWM0 tr_out0[6] -> PERI TR_GR[1] output 0 = PDMA0_TR_IN[8]. */
+constexpr uint32_t TRIG_IN_PCLK = TRIG_IN_MUX_1_TCPWM_16_TR_OUT06;
+constexpr uint32_t TRIG_OUT_PCLK = TRIG_OUT_MUX_1_PDMA0_TR_IN8;
 
 /*
   A 16-bit PERI divider, separate from the eight 8-bit ones this board already
@@ -79,19 +95,15 @@ constexpr uint32_t PCLK_COUNT_SEL = CY_TCPWM_INPUT_TRIG_0;
   entries and nothing else in this HAL uses it (every SPI/UART/I2C entry in
   hwdef.dat selects the 8-bit pool), so index 0 belongs to the camera.
 
-  The divider value has to keep the counter clock well above twice the pixel
-  clock: the counter samples its count input on its own clock, so a counter
-  clock near 6.67 MHz would miss or double-count PCLK edges. Value 1 gives at
-  least 50 MHz from the 100 MHz peripheral clock, which is the largest step
-  that still leaves the divider in its exclusive slot meaningful; the corner is
-  the *smallest* legal divisor, not the largest.
+  The divider value keeps the counter clock well above twice the pixel clock:
+  the counter samples its count input on its own clock, so a counter clock
+  near 6.67 MHz would miss or double-count PCLK edges. Value 1 gives at least
+  50 MHz from the 100 MHz peripheral clock, so the *smallest* legal divisor is
+  what matters here, not the largest.
  */
 constexpr uint8_t CAM_DIVIDER_INDEX = 0;
+constexpr uint8_t CAM_VSY_DIVIDER_INDEX = 1;
 constexpr uint32_t CAM_DIVIDER_VALUE = 1;
-
-/* Trigger mux: TCPWM0 tr_out0[6] -> PERI TR_GR[1] output 0 = PDMA0_TR_IN[8]. */
-constexpr uint32_t TRIG_IN_PCLK = TRIG_IN_MUX_1_TCPWM_16_TR_OUT06;
-constexpr uint32_t TRIG_OUT_PCLK = TRIG_OUT_MUX_1_PDMA0_TR_IN8;
 
 /* ---------------------------------------------------------------- sensor */
 
@@ -116,11 +128,8 @@ constexpr uint8_t REG_COL_SIZE = 0x04;
 constexpr uint8_t REG_HORIZ_BLANK = 0x05;
 constexpr uint8_t REG_VERT_BLANK = 0x06;
 constexpr uint8_t REG_CHIP_CONTROL = 0x07;
-constexpr uint8_t REG_COARSE_SHUTTER_1 = 0x08;
-constexpr uint8_t REG_COARSE_SHUTTER_2 = 0x09;
 constexpr uint8_t REG_SOFT_RESET = 0x0C;
 constexpr uint8_t REG_READ_MODE = 0x0D;
-constexpr uint8_t REG_GLOBAL_GAIN = 0x35;
 constexpr uint8_t REG_LOW_BYTE = 0xF0;   // module's second data byte register
 constexpr uint8_t REG_UNLOCK = 0xFE;     // module unlock command
 
@@ -128,114 +137,155 @@ constexpr uint16_t UNLOCK_KEY = 0xBEEF;
 constexpr uint16_t LOCK_KEY = 0xDEAF;
 
 /*
-  Window and timing. 188x120 is the reference driver's window; the values
-  below are the ones that make it agree with MT9V034 datasheet Table 4.
+  Window and timing.
 
-  R0x0D = 0x0008 is column bin 4 only:
-    bit2 = column bin 2, bit3 = column bin 4 -> PIXCLK = master / 4 = 6.67 MHz
-    bit0/bit1 (row bin 2 / 4) stay 0 so R0x03 is the number of rows read out
+  R0x04 is the window width in *sensor* columns, not output pixels. Datasheet
+  Figure 32 shows eight sensor columns producing two output pixels in column
+  bin 4, and the datasheet says the row set read out is R0x03 divided by the
+  row binning factor. The 188x120 the reference driver asks for is therefore
+  an output size: 188 output columns need a 752 column window at bin 4, and
+  with row binning off R0x03 *is* the output row count.
 
-  Row binning is deliberately off. The datasheet says that with row binning
-  "the number of rows read out is half or one-fourth of the value set in
-  R0x03", so the previous revision's 0x000B gave 30 output rows for a 120-row
-  window while the rest of the driver assumed 120.
+  R0x0D = 0x0008 is column bin 4 only: bit2 column bin 2, bit3 column bin 4,
+  bit0/bit1 row bin 2/4 stay 0, bits 4..7 (flips, dark rows/columns) stay 0.
 
-  Column bin 4 is kept because it is what brings the pixel clock down to
-  6.67 MHz, and 6.67 M transfers/s is already close to the ~8.33 M/s a P-DMA
-  channel manages here. Unbinned, every pixel of a 26.66 MHz clock would be a
-  separate P-DMA transfer. Lowering the frame rate would not help: the
-  trigger rate is the pixel clock, not the frame rate.
+  Column bin 4 is kept because it is what brings PIXCLK down to 6.67 MHz, and
+  6.67 M transfers/s is already close to the ~8.33 M/s a P-DMA channel manages
+  here. Lowering the frame rate would not help: the P-DMA trigger rate is the
+  pixel clock, not the frame rate.
 
-  Blanking: datasheet note 1 under Table 5 gives a minimum row time of 704
-  pixel clocks in binning mode and a minimum horizontal blanking of 91 for
-  column bin 4. R0x05 = 516 with 188 active columns makes the row exactly 704
-  pixel clocks, the smallest legal value, and a whole number of master clock
-  periods, so every row is the same number of PCLK edges.
+  Timing is in master clocks in datasheet Table 4 and in PIXCLK periods in
+  hardware; PIXCLK is the master clock divided by the binning factor. With
+  752 + 512 master clocks per row and bin 4 that is 316 PIXCLK periods, a whole
+  number, so rows cannot drift relative to one another. R0x05 = 512 also meets
+  the datasheet minimum of 91 for column bin 4. R0x06 = 4 is the datasheet
+  recommendation for vertical blanking.
  */
-constexpr uint16_t FRAME_COL_SIZE = 188;
-constexpr uint16_t FRAME_ROW_SIZE = 120;
-constexpr uint16_t FRAME_HBLANK = 516;
-constexpr uint16_t FRAME_VBLANK = 4;
-constexpr uint16_t FRAME_READ_MODE = 0x0008;
-constexpr uint16_t FRAME_PIXCLK_DIV = 4;         // column bin 4
-constexpr uint16_t FRAME_ROW_PCLK_MIN = 704;     // datasheet note 1
-constexpr uint16_t FRAME_HBLANK_MIN_BIN4 = 91;   // datasheet note 1
+constexpr uint16_t WINDOW_COLS = 752;      // R0x04, sensor columns
+constexpr uint16_t WINDOW_ROWS = 120;      // R0x03, rows read out
+constexpr uint16_t HBLANK_MASTER = 512;    // R0x05
+constexpr uint16_t VBLANK_ROWS = 4;        // R0x06
+constexpr uint16_t READ_MODE = 0x0008;     // R0x0D, column bin 4
+constexpr uint8_t COLUMN_BIN = 4;
+constexpr uint16_t HBLANK_MIN_BIN4 = 91;   // datasheet note 1, Table 5
 constexpr uint16_t FRAME_START_BLANK_BIAS = 23;  // P1 = R0x05 - 23, P2 = 23
-constexpr uint16_t FRAME_COARSE_SHUTTER = 112;   // R0x08, below the row count
-constexpr uint16_t FRAME_GLOBAL_GAIN = 32;       // R0x35, reference default
+constexpr uint16_t CHIP_CONTROL_MODE_MASK = 0x0007;  // R0x07[2:0]: 0 progressive
 
 /*
-  Bounded waits. One frame is about 13 ms at 6.67 MHz, so a 60 ms capture
-  timeout covers four frame starts and still bounds the boot delay.
+  Bounded waits. One frame is about 5.9 ms at 6.67 MHz with this window, so a
+  40 ms capture timeout covers several frame starts and still bounds the boot
+  delay.
  */
-constexpr uint32_t SENSOR_SETTLE_US = 20000;
-constexpr uint8_t SENSOR_SETTLE_POLLS = 20;
+constexpr uint32_t SENSOR_SETTLE_US = 15000;
+constexpr uint8_t SENSOR_SETTLE_POLLS = 12;
 constexpr uint32_t SENSOR_SETTLE_POLL_US = 5000;
-constexpr uint32_t CAPTURE_TIMEOUT_US = 60000;
+constexpr uint32_t CAPTURE_TIMEOUT_US = 40000;
 constexpr uint32_t PCLK_MEASURE_US = 2000;
 
-/* Frame period tolerance for accepting the row model: 2 percent. */
-constexpr int32_t FRAME_MODEL_TOLERANCE_PPM = 20000;
-
-/* Descriptor chain: 256 elements per X loop, so at most a few per segment. */
+/* One descriptor per segment plus one terminal sentinel, with margin. */
 constexpr uint32_t MAX_DESCRIPTORS = 256;
 
-static_assert(FRAME_COL_SIZE + FRAME_HBLANK >= FRAME_ROW_PCLK_MIN,
-              "row time below the datasheet minimum");
-static_assert(FRAME_HBLANK >= FRAME_HBLANK_MIN_BIN4,
-              "horizontal blanking below the datasheet minimum for column bin 4");
-static_assert(FRAME_HBLANK > FRAME_START_BLANK_BIAS,
-              "frame start blanking would not be positive");
-static_assert((FRAME_COL_SIZE + FRAME_HBLANK) % FRAME_PIXCLK_DIV == 0,
-              "row period is not a whole number of master clock periods");
-static_assert(FRAME_ROW_SIZE > 0 && FRAME_ROW_SIZE <= 256,
-              "row count does not fit in one descriptor segment");
-static_assert(Infineon::MT9V034Capture::frame_buffer_size % 32 == 0,
-              "frame buffer is not a whole number of cache lines");
+/* ----------------------------------------------------------------- model */
+
+constexpr uint16_t row_master_clocks()
+{
+    return uint16_t(WINDOW_COLS + HBLANK_MASTER);
+}
+
+constexpr uint16_t output_cols()
+{
+    return uint16_t(WINDOW_COLS / COLUMN_BIN);
+}
+
+constexpr uint16_t row_pclk()
+{
+    return uint16_t((WINDOW_COLS + HBLANK_MASTER) / COLUMN_BIN);
+}
+
+constexpr uint16_t hblank_pclk()
+{
+    return uint16_t(HBLANK_MASTER / COLUMN_BIN);
+}
+
+constexpr uint16_t lead_pclk()
+{
+    return uint16_t((HBLANK_MASTER - FRAME_START_BLANK_BIAS) / COLUMN_BIN);
+}
+
+constexpr uint32_t chain_pclk()
+{
+    return uint32_t(lead_pclk())
+         + uint32_t(WINDOW_ROWS) * output_cols()
+         + uint32_t(WINDOW_ROWS - 1) * hblank_pclk();
+}
 
 /*
-  The timing model has to close: what the descriptor chain consumes plus the
-  frame end blanking and the vertical blanking is exactly one frame period.
-  If it does not, either the chain would run into the next frame or the model
-  check would compare against the wrong number, so it is a compile-time
-  condition rather than a comment.
+  Frame time is (R0x03 + R0x06) row periods plus four master clocks, so in
+  PIXCLK periods it is (rows + vblank) * row_pclk plus one, because the four
+  extra master clocks are exactly one PIXCLK period at bin 4.
  */
-constexpr uint32_t model_row_pclk()
+constexpr uint32_t frame_pclk()
 {
-    return FRAME_COL_SIZE + FRAME_HBLANK;
+    return uint32_t(WINDOW_ROWS + VBLANK_ROWS) * row_pclk() + 1;
 }
 
-constexpr uint32_t model_chain_pclk()
-{
-    return (FRAME_HBLANK - FRAME_START_BLANK_BIAS)
-         + uint32_t(FRAME_ROW_SIZE) * FRAME_COL_SIZE
-         + uint32_t(FRAME_ROW_SIZE - 1) * FRAME_HBLANK;
-}
-
-constexpr uint32_t model_frame_pclk()
-{
-    return (uint32_t(FRAME_ROW_SIZE) + FRAME_VBLANK) * model_row_pclk() + 4;
-}
-
-static_assert(model_frame_pclk() - model_chain_pclk()
-              == FRAME_START_BLANK_BIAS + uint32_t(FRAME_VBLANK) * model_row_pclk() + 4,
-              "capture chain plus blanking does not add up to one frame period");
-static_assert(model_chain_pclk() < model_frame_pclk(),
+static_assert(WINDOW_COLS % COLUMN_BIN == 0,
+              "window width is not a whole number of output columns");
+static_assert(row_master_clocks() % COLUMN_BIN == 0,
+              "row period is not a whole number of PIXCLK periods, so rows would drift");
+static_assert(HBLANK_MASTER >= HBLANK_MIN_BIN4,
+              "horizontal blanking below the datasheet minimum for column bin 4");
+static_assert(HBLANK_MASTER > FRAME_START_BLANK_BIAS,
+              "frame start blanking would not be positive");
+static_assert(WINDOW_ROWS > 0 && WINDOW_ROWS <= 256,
+              "row count does not fit one descriptor segment");
+static_assert(chain_pclk() < frame_pclk(),
               "capture chain is longer than the frame period");
+static_assert(Infineon::MT9V034Capture::frame_buffer_size % 32 == 0,
+              "frame buffer is not a whole number of cache lines");
+static_assert(uint32_t(Infineon::MT9V034Capture::frame_width) == output_cols(),
+              "frame width constant does not match the window and binning");
+static_assert(uint32_t(Infineon::MT9V034Capture::frame_height) == WINDOW_ROWS,
+              "frame height constant does not match the window");
 
 /* ------------------------------------------------------------------- state */
 
 uint32_t g_descriptor_count;
-bool g_capture_armed;
-bool g_chain_started;
-uint32_t g_fv_edges;
-uint32_t g_fv_last_cycles;
-uint32_t g_fv_period_cycles;
+uint32_t g_sentinel_index;
+
+/*
+  State shared with the two interrupt handlers.
+
+  g_dma_done and g_dma_irq_count are written by the P-DMA handler and polled
+  by capture_once(); g_fv_edges, g_fv_last_cycles and g_fv_period_cycles are
+  written by the frame valid handler and read by the same polled path;
+  g_capture_cycles is written by the P-DMA handler and read afterwards. Every
+  one of them is volatile so the compiler cannot hoist the load out of the
+  wait loop or cache the value in a register across the poll, which would
+  turn a bounded wait into an infinite one. They are all naturally aligned
+  32-bit accesses, and the interrupt is the only writer, so no lock is needed;
+  the data the DMA wrote is made visible separately, by the cache invalidate
+  in capture_once().
+ */
+volatile bool g_dma_done;
+volatile uint32_t g_dma_irq_count;
+volatile uint32_t g_capture_cycles;
+volatile uint32_t g_fv_edges;
+volatile uint32_t g_fv_last_cycles;
+volatile uint32_t g_fv_period_cycles;
+
+volatile uint32_t g_capture_start_cycles;   // set before the capture path is armed, read by the P-DMA handler
 uint32_t g_pclk_hz;
 uint32_t g_pclk_sample_count;
-uint32_t g_trigmux_status;
+uint32_t g_trigmux_dma_status;
+uint32_t g_trigmux_start_status;
 uint32_t g_sccb_attempts;
 uint32_t g_sccb_failures;
+uint32_t g_control_failed_reg;
+Infineon::MT9V034Capture::ControlError g_control_error;
+uint32_t g_bytes_moved;
+uint32_t g_seq;
+bool g_bringup_ok;
 
 /*
   Image buffer, written by the DMA chain. 32-byte aligned and exactly 705
@@ -243,7 +293,7 @@ uint32_t g_sccb_failures;
  */
 __attribute__((aligned(32))) uint8_t g_image[Infineon::MT9V034Capture::frame_buffer_size];
 
-/* Discard target for the blanking segments. */
+/* Discard target for the blanking and sentinel segments. */
 __attribute__((aligned(32))) uint8_t g_scratch[4];
 
 /* Descriptor chain and the template it is built from, both read by the DW. */
@@ -406,12 +456,17 @@ uint8_t sccb_read_byte()
     return value;
 }
 
-bool sccb_write_reg(uint8_t reg, uint8_t value)
+/*
+  Every SCCB access reports whether it succeeded. Nothing here is fire and
+  forget: a write that was not acknowledged, or a read whose bus did not come
+  back to idle, aborts the configuration with the failing register recorded.
+ */
+Infineon::MT9V034Capture::ControlError sccb_write_reg(uint8_t reg, uint8_t value)
 {
     g_sccb_attempts++;
     if (!sccb_bus_ready()) {
         g_sccb_failures++;
-        return false;
+        return Infineon::MT9V034Capture::ControlError::BUS_STUCK;
     }
 
     sccb_start();
@@ -420,19 +475,23 @@ bool sccb_write_reg(uint8_t reg, uint8_t value)
     sccb_write_byte(value);
     sccb_stop();
 
-    (void)sccb_bus_ready();
+    if (!sccb_bus_ready()) {
+        g_sccb_failures++;
+        return Infineon::MT9V034Capture::ControlError::BUS_STUCK;
+    }
     if (!acked) {
         g_sccb_failures++;
+        return Infineon::MT9V034Capture::ControlError::NO_ACK;
     }
-    return acked;
+    return Infineon::MT9V034Capture::ControlError::NONE;
 }
 
-bool sccb_read_reg(uint8_t reg, uint8_t &value)
+Infineon::MT9V034Capture::ControlError sccb_read_reg(uint8_t reg, uint8_t &value)
 {
     g_sccb_attempts++;
     if (!sccb_bus_ready()) {
         g_sccb_failures++;
-        return false;
+        return Infineon::MT9V034Capture::ControlError::BUS_STUCK;
     }
 
     sccb_start();
@@ -442,43 +501,51 @@ bool sccb_read_reg(uint8_t reg, uint8_t &value)
 
     if (!sccb_bus_ready()) {
         g_sccb_failures++;
-        return false;
+        return Infineon::MT9V034Capture::ControlError::BUS_STUCK;
     }
 
     sccb_start();
-    sccb_write_byte((uint8_t)((SCCB_ADDR_7BIT << 1) | 1U));
+    const bool read_acked = sccb_write_byte((uint8_t)((SCCB_ADDR_7BIT << 1) | 1U));
     value = sccb_read_byte();
     sccb_stop();
 
-    (void)sccb_bus_ready();
-    if (!acked) {
+    if (!sccb_bus_ready()) {
         g_sccb_failures++;
+        return Infineon::MT9V034Capture::ControlError::BUS_STUCK;
     }
-    return acked;
+    if (!acked || !read_acked) {
+        g_sccb_failures++;
+        return Infineon::MT9V034Capture::ControlError::NO_ACK;
+    }
+    return Infineon::MT9V034Capture::ControlError::NONE;
 }
 
 /*
   MT9V034 registers are 16 bits wide while SCCB moves one byte per transfer.
   The module takes the high byte at the register address and the low byte at
   its companion register 0xF0, which is what the reference driver's
-  write_and_check_word_sccb() does. Sending both bytes to the same address is
-  acknowledged and ignored.
+  write_and_check_word_sccb() does.
  */
-bool sccb_write_reg16(uint8_t reg, uint16_t value)
+Infineon::MT9V034Capture::ControlError sccb_write_reg16(uint8_t reg, uint16_t value)
 {
-    const bool hi = sccb_write_reg(reg, (uint8_t)(value >> 8));
-    const bool lo = sccb_write_reg(REG_LOW_BYTE, (uint8_t)(value & 0xFF));
-    return hi && lo;
+    const auto err = sccb_write_reg(reg, (uint8_t)(value >> 8));
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        return err;
+    }
+    return sccb_write_reg(REG_LOW_BYTE, (uint8_t)(value & 0xFF));
 }
 
-bool sccb_read_reg16(uint8_t reg, uint16_t &value)
+Infineon::MT9V034Capture::ControlError sccb_read_reg16(uint8_t reg, uint16_t &value)
 {
     uint8_t hi = 0;
     uint8_t lo = 0;
-    const bool hi_ok = sccb_read_reg(reg, hi);
-    const bool lo_ok = sccb_read_reg(REG_LOW_BYTE, lo);
+    const auto err = sccb_read_reg(reg, hi);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        return err;
+    }
+    const auto err_lo = sccb_read_reg(REG_LOW_BYTE, lo);
     value = ((uint16_t)hi << 8) | lo;
-    return hi_ok && lo_ok;
+    return err_lo;
 }
 
 bool sensor_id_valid(uint16_t id)
@@ -502,30 +569,20 @@ void configure_pins()
         gpio_cfg_set(PRT18, pin, CY_GPIO_DM_HIGHZ);
     }
 
-    /* PCLK: digital input routed to the counter's one-to-one input 6. */
+    /* PCLK: digital input routed to counter 6's one-to-one input 6. */
     gpio_cfg_set(PRT6, PCLK_PIN, CY_GPIO_DM_HIGHZ);
     volatile uint32_t *const hsiom = (volatile uint32_t *)HSIOM_PRT6_SEL1;
     const uint32_t pclk_shift = 8 * (PCLK_PIN - 4);
     *hsiom = (*hsiom & ~(0x1FUL << pclk_shift)) | (HSIOM_P6_5_TCPWM_IN6 << pclk_shift);
 
-    /* VSY: digital input on plain GPIO so the port interrupt can see it. */
+    /* VSY: digital input routed to counter 7's one-to-one input 7. */
     gpio_cfg_set(PRT6, VSY_PIN, CY_GPIO_DM_HIGHZ);
     const uint32_t vsy_shift = 8 * (VSY_PIN - 4);
-    *hsiom = (*hsiom & ~(0x1FUL << vsy_shift)) | (HSIOM_P6_6_GPIO << vsy_shift);
+    *hsiom = (*hsiom & ~(0x1FUL << vsy_shift)) | (HSIOM_P6_6_TCPWM_IN7 << vsy_shift);
 }
 
 /* ---------------------------------------------------------------- counter */
 
-/*
-  Common counter shape: clocked from the dedicated 16-bit divider, compare
-  mode, count input from the pin's one-to-one slot, rising edge.
-
-  With period zero the counter overflows on every count input edge, which
-  turns it into an event generator: one tr_out0 pulse per PCLK edge. That is
-  the same trick the reference driver uses (period 0 with overflow on
-  tr_out0), and it is the only option here because the trigger mux accepts
-  tr_out0 and not a counter's capture event.
- */
 cy_stc_tcpwm_counter_config_t counter_config(uint32_t period, uint32_t count_sel,
                                              uint32_t trigger0_event)
 {
@@ -554,20 +611,48 @@ cy_stc_tcpwm_counter_config_t counter_config(uint32_t period, uint32_t count_sel
     return cfg;
 }
 
-void counter_apply(uint32_t counter, uint32_t count_sel, uint32_t period, uint32_t trigger0_event)
+/*
+  Counter 7: one tr_out1 pulse per frame valid edge, used only to start
+  counter 6. Period 0 makes every count input edge overflow.
+ */
+void configure_vsy_counter()
 {
-    cy_stc_tcpwm_counter_config_t cfg = counter_config(period, count_sel, trigger0_event);
-    Cy_TCPWM_Counter_Disable(TCPWM0, counter);
-    (void)Cy_TCPWM_Counter_Init(TCPWM0, counter, &cfg);
-    Cy_TCPWM_Counter_Enable(TCPWM0, counter);
-    Cy_TCPWM_TriggerStart_Single(TCPWM0, counter);
+    cy_stc_tcpwm_counter_config_t cfg = counter_config(0, VSY_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
+    cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW;
+    Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
+    (void)Cy_TCPWM_Counter_Init(TCPWM0, VSY_COUNTER, &cfg);
+    Cy_TCPWM_Counter_Enable(TCPWM0, VSY_COUNTER);
+    Cy_TCPWM_TriggerStart_Single(TCPWM0, VSY_COUNTER);
+}
+
+/*
+  Counter 6: one tr_out0 pulse per PCLK edge. Period 0 so every edge
+  overflows, and a start input from the frame valid event so the pulse stream
+  begins on the frame boundary in hardware. The counter is deliberately *not*
+  started from software: with a start input configured it waits for the edge,
+  which is the whole point.
+ */
+void configure_pclk_counter()
+{
+    cy_stc_tcpwm_counter_config_t cfg = counter_config(
+        0, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW);
+    cfg.startInput = PCLK_START_SEL;
+    cfg.startInputMode = CY_TCPWM_INPUT_RISINGEDGE;
+    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+    (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
+    Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
 }
 
 /* Measure the pixel clock once, in count mode, over a bounded window. */
 uint32_t measure_pclk_hz()
 {
-    counter_apply(PCLK_COUNTER, PCLK_COUNT_SEL, 0xFFFF, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
+    cy_stc_tcpwm_counter_config_t cfg = counter_config(
+        0xFFFF, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
+    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+    (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
+    Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
     Cy_TCPWM_Counter_SetCounter(TCPWM0, PCLK_COUNTER, 0);
+    Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
 
     wait_us(PCLK_MEASURE_US);
     const uint32_t counts = Cy_TCPWM_Counter_GetCounter(TCPWM0, PCLK_COUNTER);
@@ -582,25 +667,25 @@ uint32_t measure_pclk_hz()
 Infineon::MT9V034Capture::Model build_model()
 {
     Infineon::MT9V034Capture::Model m = {};
-    m.col_size = FRAME_COL_SIZE;
-    m.row_size = FRAME_ROW_SIZE;
-    m.hblank = FRAME_HBLANK;
-    m.vblank = FRAME_VBLANK;
-    m.read_mode = FRAME_READ_MODE;
-    m.row_pclk = FRAME_COL_SIZE + FRAME_HBLANK;
-    m.lead_pclk = FRAME_HBLANK - FRAME_START_BLANK_BIAS;
-
+    m.window_cols = WINDOW_COLS;
+    m.window_rows = WINDOW_ROWS;
+    m.hblank_master = HBLANK_MASTER;
+    m.vblank_rows = VBLANK_ROWS;
+    m.read_mode = READ_MODE;
+    m.column_bin = COLUMN_BIN;
+    m.output_cols = output_cols();
+    m.output_rows = WINDOW_ROWS;
+    m.row_pclk = row_pclk();
+    m.lead_pclk = lead_pclk();
     /*
-      The chain consumes the frame start blanking, then each active row, with
-      one horizontal blanking gap between consecutive rows. The frame end
-      blanking and the vertical blanking follow the last active pixel and are
-      not captured; they are part of frame_pclk, which is why
-      chain_pclk + 23 + R0x06 * row_pclk + 4 == frame_pclk.
+      P1 is R0x05-23 master clocks. With bin 4 that is 122.25 PIXCLK periods,
+      so the real edge count to the first valid pixel is 122 or 123 depending
+      on the PIXCLK phase, which neither the datasheet nor the registers
+      expose.
      */
-    m.chain_pclk = m.lead_pclk
-                 + uint32_t(FRAME_ROW_SIZE) * FRAME_COL_SIZE
-                 + uint32_t(FRAME_ROW_SIZE - 1) * FRAME_HBLANK;
-    m.frame_pclk = (uint32_t(FRAME_ROW_SIZE) + FRAME_VBLANK) * m.row_pclk + 4;
+    m.lead_uncertainty = ((HBLANK_MASTER - FRAME_START_BLANK_BIAS) % COLUMN_BIN) ? 1 : 0;
+    m.chain_pclk = chain_pclk();
+    m.frame_pclk = frame_pclk();
     return m;
 }
 
@@ -636,8 +721,7 @@ bool descriptor_emit(uint32_t x_count, uint32_t y_count, uint8_t *dst, uint32_t 
   Emit one segment of `count` PCLK edges. A descriptor's X and Y loops hold at
   most 256 elements each, so a segment is emitted as one 1D descriptor when it
   fits and as one 2D descriptor when a factorisation keeps it inside a single
-  descriptor (516 = 172 x 3, 493 = 29 x 17); anything else is split across
-  chained descriptors.
+  descriptor; anything else is split across chained descriptors.
 
   A segment either writes to the image (dst_step 1) or discards into the
   scratch byte (dst_step 0). Nothing else differs, so a discard costs one
@@ -674,6 +758,12 @@ bool segment_emit(uint32_t count, uint8_t *dst, uint32_t dst_step)
     return true;
 }
 
+/*
+  Build the chain. The last descriptor is a one element sentinel whose
+  completion raises the channel interrupt and disables the channel: that
+  interrupt is the only evidence that every earlier descriptor ran, which is
+  why no byte count is reported without it.
+ */
 bool build_chain()
 {
     g_descriptor_count = 0;
@@ -681,16 +771,21 @@ bool build_chain()
     g_descriptor_cfg.retrigger = CY_DMA_RETRIG_IM;
     /*
       Every descriptor's completion event is the end of the whole chain, so
-      the channel interrupt (which this driver does not use) can only assert
-      once per frame rather than once per element. Completion is detected
-      through the channel's enabled bit instead; see capture_once().
+      no per-element or per-descriptor interrupt can fire; only the sentinel
+      overrides this with its own descriptor completion.
      */
     g_descriptor_cfg.interruptType = CY_DMA_DESCR_CHAIN;
     g_descriptor_cfg.triggerOutType = CY_DMA_1ELEMENT;
     g_descriptor_cfg.channelState = CY_DMA_CHANNEL_ENABLED;
     g_descriptor_cfg.triggerInType = CY_DMA_1ELEMENT;
     g_descriptor_cfg.dataSize = CY_DMA_BYTE;
-    g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
+    /*
+      GPIO_PRT18.IN is a 32-bit register, so the source side is read as a
+      word and cast down to the byte that dataSize asks for; asking the bus
+      for a byte access to a word register is what the DW would otherwise do
+      and is not what the register is documented for.
+     */
+    g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_WORD;
     g_descriptor_cfg.dstTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
     g_descriptor_cfg.descriptorType = CY_DMA_1D_TRANSFER;
     g_descriptor_cfg.srcAddress = (void *)(PRT18 + PRT_IN_OFS);
@@ -704,23 +799,22 @@ bool build_chain()
     if (!segment_emit(g_model.lead_pclk, g_scratch, 0)) {
         return false;
     }
-    for (uint16_t row = 0; row < FRAME_ROW_SIZE; row++) {
-        if (!segment_emit(FRAME_COL_SIZE, &g_image[uint32_t(row) * FRAME_COL_SIZE], 1)) {
+    for (uint16_t row = 0; row < g_model.output_rows; row++) {
+        if (!segment_emit(g_model.output_cols, &g_image[uint32_t(row) * g_model.output_cols], 1)) {
             return false;
         }
-        if (row + 1 < FRAME_ROW_SIZE && !segment_emit(FRAME_HBLANK, g_scratch, 0)) {
+        if (row + 1 < g_model.output_rows && !segment_emit(hblank_pclk(), g_scratch, 0)) {
             return false;
         }
     }
 
-    /*
-      The last descriptor turns the channel off when the chain finishes, which
-      is the completion flag capture_once() polls. No interrupt is used: an
-      interrupt per element would be useless and one per descriptor would be
-      240 per frame.
-     */
-    Cy_DMA_Descriptor_SetChannelState(&g_descriptors[g_descriptor_count - 1],
-                                      CY_DMA_CHANNEL_DISABLED);
+    g_sentinel_index = g_descriptor_count;
+    if (!descriptor_emit(1, 1, g_scratch, 0)) {
+        return false;
+    }
+    cy_stc_dma_descriptor_t *const sentinel = &g_descriptors[g_sentinel_index];
+    Cy_DMA_Descriptor_SetInterruptType(sentinel, CY_DMA_DESCR);
+    Cy_DMA_Descriptor_SetChannelState(sentinel, CY_DMA_CHANNEL_DISABLED);
 
     /* The DW reads the descriptors from SRAM, bypassing the CPU cache. */
     SCB_CleanDCache_by_Addr((void *)g_descriptors,
@@ -728,16 +822,20 @@ bool build_chain()
     return true;
 }
 
-bool channel_enabled()
+void dma_isr()
 {
-    return (DW0->CH_STRUCT[DW_CHANNEL].CH_CTL & DW_CH_STRUCT_CH_CTL_ENABLED_Msk) != 0;
+    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+    g_dma_irq_count++;
+    g_dma_done = true;
+    g_capture_cycles = cycles_now() - g_capture_start_cycles;
 }
 
 /*
-  Frame valid rising edge. The only per-frame work that has to happen in an
-  interrupt is pointing the chain at its head right after the frame starts,
-  otherwise the leading blanking count would be measured from an arbitrary
-  point in the frame.
+  Frame valid edge watch. Counter 7 already turns the edge into a hardware
+  start pulse; this interrupt exists only to count the edges and to timestamp
+  them, so the report can tell "no frame valid at all" from "frame valid
+  present but the capture never started". It is masked except while a capture
+  is in progress.
  */
 void vsy_isr()
 {
@@ -749,33 +847,77 @@ void vsy_isr()
     }
     g_fv_last_cycles = now;
     g_fv_edges++;
+}
 
-    if (g_capture_armed && !g_chain_started) {
-        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
-        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
-        g_chain_started = true;
-    }
+void init_vsy_interrupt()
+{
+    volatile uint32_t *const intr_cfg = (volatile uint32_t *)(PRT6 + PRT_INTR_CFG_OFS);
+    const uint32_t shift = 2 * VSY_PIN;
+    *intr_cfg = (*intr_cfg & ~(0x3UL << shift)) | (uint32_t(CY_GPIO_INTR_RISING) << shift);
+
+    cy_stc_sysint_t irq = {};
+    irq.intrSrc = (NVIC_MUX_CAM_VSY << CY_SYSINT_INTRSRC_MUXIRQ_SHIFT) |
+                  ioss_interrupts_gpio_6_IRQn;
+    irq.intrPriority = BSP_PRIORITY_CAMERA;
+    Cy_SysInt_Init(&irq, vsy_isr);
+}
+
+void start_fv_watch()
+{
+    g_fv_edges = 0;
+    g_fv_period_cycles = 0;
+    *(volatile uint32_t *)(PRT6 + PRT_INTR_OFS) = (1UL << VSY_PIN);
+    *(volatile uint32_t *)(PRT6 + PRT_INTR_MASK_OFS) = (1UL << VSY_PIN);
+    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
+    NVIC_EnableIRQ(NVIC_MUX_CAM_VSY);
+}
+
+void stop_fv_watch()
+{
+    *(volatile uint32_t *)(PRT6 + PRT_INTR_MASK_OFS) = 0;
+    NVIC_DisableIRQ(NVIC_MUX_CAM_VSY);
+    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
+}
+
+void init_dma_interrupt()
+{
+    cy_stc_sysint_t irq = {};
+    irq.intrSrc = (NVIC_MUX_CAM_DMA << CY_SYSINT_INTRSRC_MUXIRQ_SHIFT) |
+                  cpuss_interrupts_dw0_8_IRQn;
+    irq.intrPriority = BSP_PRIORITY_CAMERA;
+    Cy_SysInt_Init(&irq, dma_isr);
+    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
+    NVIC_EnableIRQ(NVIC_MUX_CAM_DMA);
 }
 
 /*
-  Give counter 6 its own clock before anything measures with it. A counter
-  whose peripheral clock divider is not assigned never advances, and the pixel
-  clock measurement would then read zero and be indistinguishable from a
-  camera that is not streaming.
+  Bring the trigger routes and counters up. Both trigger mux connections are
+  exclusive to this driver (group 1 output 0 and group 6 output 0), so nothing
+  else is disturbed by connecting or later disconnecting them.
  */
-void configure_counter_clock()
+bool init_capture_path()
 {
+    g_trigmux_dma_status = uint32_t(Cy_TrigMux_Connect(
+        TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
+    g_trigmux_start_status = uint32_t(Cy_TrigMux_Connect(
+        TRIG_IN_FV, TRIG_OUT_FV, false, TRIGGER_TYPE_EDGE));
+
+    if (g_trigmux_dma_status != 0 || g_trigmux_start_status != 0) {
+        return false;
+    }
+
+    /*
+      Each counter gets its own divider: a divider feeds one peripheral, so
+      sharing an index with the other counter would silently give one of them
+      the other's rate.
+     */
     (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS6, CY_SYSCLK_DIV_16_BIT,
                               CAM_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
-}
+    (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS7, CY_SYSCLK_DIV_16_BIT,
+                              CAM_VSY_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
 
-bool init_capture()
-{
-    g_trigmux_status = uint32_t(Cy_TrigMux_Connect(
-        TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
-
-    /* Counter 6: one tr_out0 pulse per PCLK edge. */
-    counter_apply(PCLK_COUNTER, PCLK_COUNT_SEL, 0, CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW);
+    configure_vsy_counter();
+    configure_pclk_counter();
 
     if (!build_chain()) {
         return false;
@@ -790,178 +932,284 @@ bool init_capture()
         return false;
     }
     Cy_DMA_Enable(DW0);
+    init_dma_interrupt();
+    init_vsy_interrupt();
     return true;
 }
 
-void init_vsy_interrupt()
+/*
+  Leave the hardware quiet: no edge stream, no trigger route, no interrupt.
+  The counters and the divider stay assigned to this driver, but nothing runs,
+  so an idle camera costs nothing in flight and nothing else on the board is
+  touched.
+ */
+void stop_capture_path()
 {
-    /* Rising edge on P6.6, port interrupt masked to that one pin. */
-    volatile uint32_t *const intr_cfg = (volatile uint32_t *)(PRT6 + PRT_INTR_CFG_OFS);
-    const uint32_t shift = 2 * VSY_PIN;
-    *intr_cfg = (*intr_cfg & ~(0x3UL << shift)) | (uint32_t(CY_GPIO_INTR_RISING) << shift);
-    *(volatile uint32_t *)(PRT6 + PRT_INTR_OFS) = (1UL << VSY_PIN);
-    *(volatile uint32_t *)(PRT6 + PRT_INTR_MASK_OFS) = (1UL << VSY_PIN);
+    /* Stop the event sources first: with both counters stopped nothing can
+       produce a pulse, so no route can deliver one. */
+    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+    Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+    NVIC_DisableIRQ(NVIC_MUX_CAM_DMA);
+    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_DMA);
+    stop_fv_watch();
 
-    cy_stc_sysint_t vsy_irq = {};
-    vsy_irq.intrSrc = (NVIC_MUX_CAM_VSY << CY_SYSINT_INTRSRC_MUXIRQ_SHIFT) |
-                      ioss_interrupts_gpio_6_IRQn;
-    vsy_irq.intrPriority = BSP_PRIORITY_CAMERA;
-    Cy_SysInt_Init(&vsy_irq, vsy_isr);
-    NVIC_ClearPendingIRQ(NVIC_MUX_CAM_VSY);
-    NVIC_EnableIRQ(NVIC_MUX_CAM_VSY);
+    /*
+      Release both routes. TR_SEL 0 selects no input (the datasheet trigger
+      tables number their inputs from 1), so this hands the two mixers back
+      without disturbing anything else: group 1 output 0 and group 6 output 0
+      are only ever driven by this driver.
+     */
+    CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
+    CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
 }
 
 /* ---------------------------------------------------------------- control */
 
 /*
-  Sensor provisioning.
+  Sensor provisioning. Every access is checked and the first failure aborts
+  with its register recorded; the window registers that decide mode and
+  timing are read back and compared before the driver will use the sensor.
 
-  The module speaks the reference driver's command set (MT9V03X_INIT,
-  SET_COL, SET_ROW, ... in zf_device_mt9v03x.h) layered on plain MT9V034
-  register access, with 0xFE as the unlock key register. That header's
-  command enumeration is *not* the SCCB register map: the addresses below come
-  from the MT9V034 datasheet register table, and the unlock/lock keys and the
-  0xF0 companion byte come from the module behaviour the previous revision
-  established by reading the chip ID back.
+  R0x07 (chip control) is read, its mode field cleared to 0 and written back.
+  Writing a literal 1 there, as an earlier revision did, selects interlaced
+  readout (R0x07[2:0] = 1: even field, field blanking, odd field), which
+  halves the rows per field and breaks the row model outright. Clearing the
+  field keeps every other control bit as the sensor set it.
  */
-bool sensor_configure(Infineon::MT9V034Capture::Report &r)
+Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture::Report &r)
 {
     uint16_t chip_id = 0;
-    if (!sccb_read_reg16(REG_CHIP_VERSION, chip_id) || !sensor_id_valid(chip_id)) {
-        r.sccb_chip_id = chip_id;
-        return false;
+    auto err = sccb_read_reg16(REG_CHIP_VERSION, chip_id);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_CHIP_VERSION;
+        return err;
     }
-    r.sccb_chip_id = chip_id;
-    r.sccb_addr_acked = 1;
+    r.chip_id = chip_id;
+    if (!sensor_id_valid(chip_id)) {
+        g_control_failed_reg = REG_CHIP_VERSION;
+        return Infineon::MT9V034Capture::ControlError::CHIP_ID;
+    }
 
-    const uint32_t attempts_before = g_sccb_attempts;
-    const uint32_t failures_before = g_sccb_failures;
-
-    (void)sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
-    (void)sccb_write_reg16(REG_SOFT_RESET, 0x0001);
+    err = sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_UNLOCK;
+        return err;
+    }
+    err = sccb_write_reg16(REG_SOFT_RESET, 0x0001);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_SOFT_RESET;
+        return err;
+    }
     Cy_SysLib_DelayUs(1000);
-    (void)sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+    err = sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_UNLOCK;
+        return err;
+    }
 
-    (void)sccb_write_reg16(REG_COL_START, 1);
-    (void)sccb_write_reg16(REG_ROW_START, 1);
-    (void)sccb_write_reg16(REG_COL_SIZE, FRAME_COL_SIZE);
-    (void)sccb_write_reg16(REG_ROW_SIZE, FRAME_ROW_SIZE);
-    (void)sccb_write_reg16(REG_HORIZ_BLANK, FRAME_HBLANK);
-    (void)sccb_write_reg16(REG_VERT_BLANK, FRAME_VBLANK);
-    (void)sccb_write_reg16(REG_COARSE_SHUTTER_1, FRAME_COARSE_SHUTTER);
-    (void)sccb_write_reg16(REG_COARSE_SHUTTER_2, FRAME_COARSE_SHUTTER + 1);
-    (void)sccb_write_reg16(REG_GLOBAL_GAIN, FRAME_GLOBAL_GAIN);
-    (void)sccb_write_reg16(REG_CHIP_CONTROL, 0x0001);
-    /* Read mode last: it changes the pixel clock and the row count. */
-    (void)sccb_write_reg16(REG_READ_MODE, FRAME_READ_MODE);
-    (void)sccb_write_reg16(REG_UNLOCK, LOCK_KEY);
+    /* Chip control first: progressive readout, everything else preserved. */
+    uint16_t chip_control = 0;
+    err = sccb_read_reg16(REG_CHIP_CONTROL, chip_control);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_CHIP_CONTROL;
+        return err;
+    }
+    chip_control = uint16_t(chip_control & ~CHIP_CONTROL_MODE_MASK);
+    err = sccb_write_reg16(REG_CHIP_CONTROL, chip_control);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_CHIP_CONTROL;
+        return err;
+    }
+    r.chip_control = chip_control;
 
-    r.sccb_writes_attempted = g_sccb_attempts - attempts_before;
-    r.sccb_writes_failed = g_sccb_failures - failures_before;
+    const struct {
+        uint8_t reg;
+        uint16_t value;
+    } writes[] = {
+        { REG_COL_START, 1 },
+        { REG_ROW_START, 1 },
+        { REG_COL_SIZE, WINDOW_COLS },
+        { REG_ROW_SIZE, WINDOW_ROWS },
+        { REG_HORIZ_BLANK, HBLANK_MASTER },
+        { REG_VERT_BLANK, VBLANK_ROWS },
+        /* Read mode last: it changes the pixel clock and the readout. */
+        { REG_READ_MODE, READ_MODE },
+    };
+    for (const auto &w : writes) {
+        err = sccb_write_reg16(w.reg, w.value);
+        if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+            g_control_failed_reg = w.reg;
+            return err;
+        }
+    }
 
-    /*
-      Read back the three registers the timing model depends on. A module that
-      acknowledges writes and ignores them shows up here, and then the model is
-      worthless however the DMA behaves.
-     */
-    uint16_t col_size = 0;
-    uint16_t row_size = 0;
+    err = sccb_write_reg16(REG_UNLOCK, LOCK_KEY);
+    if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_UNLOCK;
+        return err;
+    }
+
+    /* Read back everything that decides mode or timing. */
+    uint16_t cols = 0;
+    uint16_t rows = 0;
+    uint16_t hblank = 0;
+    uint16_t vblank = 0;
     uint16_t read_mode = 0;
-    (void)sccb_read_reg16(REG_COL_SIZE, col_size);
-    (void)sccb_read_reg16(REG_ROW_SIZE, row_size);
-    (void)sccb_read_reg16(REG_READ_MODE, read_mode);
+    uint16_t control = 0;
+    const struct {
+        uint8_t reg;
+        uint16_t *value;
+    } reads[] = {
+        { REG_COL_SIZE, &cols },
+        { REG_ROW_SIZE, &rows },
+        { REG_HORIZ_BLANK, &hblank },
+        { REG_VERT_BLANK, &vblank },
+        { REG_READ_MODE, &read_mode },
+        { REG_CHIP_CONTROL, &control },
+    };
+    for (const auto &rd : reads) {
+        err = sccb_read_reg16(rd.reg, *rd.value);
+        if (err != Infineon::MT9V034Capture::ControlError::NONE) {
+            g_control_failed_reg = rd.reg;
+            return err;
+        }
+    }
+    r.readback_cols = cols;
+    r.readback_rows = rows;
+    r.readback_hblank = hblank;
+    r.readback_vblank = vblank;
+    r.readback_read_mode = read_mode;
 
-    if (col_size != FRAME_COL_SIZE || row_size != FRAME_ROW_SIZE ||
-        read_mode != FRAME_READ_MODE) {
-        r.sccb_readback_mismatch = 1;
-        return false;
+    if (cols != WINDOW_COLS || rows != WINDOW_ROWS || hblank != HBLANK_MASTER ||
+        vblank != VBLANK_ROWS || read_mode != READ_MODE ||
+        (control & CHIP_CONTROL_MODE_MASK) != 0) {
+        g_control_failed_reg = REG_READ_MODE;
+        return Infineon::MT9V034Capture::ControlError::READBACK_MISMATCH;
     }
 
     r.sensor_configured = 1;
-    return true;
+    return Infineon::MT9V034Capture::ControlError::NONE;
 }
 
 /* --------------------------------------------------------------- capture */
 
 /*
-  Accept the frame only when the DMA moved a whole image and the measured
-  frame period, converted to PCLK edges, matches the datasheet model within
-  two percent. The DWT cycle counter and the PCLK measurement are both far
-  better than that, so a larger error means the sensor is not running the
-  window this driver programmed and the row cropping is unproven.
+  Prove the chain ran to its end. The channel interrupt comes from the
+  terminal descriptor and from nowhere else, so it alone says every earlier
+  descriptor executed; the status register is cross-checked against it. A
+  disabled channel on its own proves nothing - a channel can be disabled by a
+  bus error, by software, or by the descriptor it choked on.
  */
-bool model_confirmed(uint32_t period_cycles, Infineon::MT9V034Capture::Report &r)
+bool dma_complete_verified(uint32_t &cause, uint32_t &curr_ptr, uint32_t &ch_ctl, bool &enabled)
 {
-    if (period_cycles == 0 || g_pclk_hz == 0 || g_model.frame_pclk == 0) {
-        return false;
-    }
+    ch_ctl = DW0->CH_STRUCT[DW_CHANNEL].CH_CTL;
+    enabled = (ch_ctl & DW_CH_STRUCT_CH_CTL_ENABLED_Msk) != 0;
+    curr_ptr = DW0->CH_STRUCT[DW_CHANNEL].CH_CURR_PTR;
+    cause = uint32_t(Cy_DMA_Channel_GetStatus(DW0, DW_CHANNEL));
 
-    const uint64_t edges = (uint64_t(period_cycles) * g_pclk_hz) / SystemCoreClock;
-    r.measured_frame_pclk = uint32_t(edges);
-
-    const int64_t expected = int64_t(g_model.frame_pclk);
-    const int64_t error_ppm = ((int64_t(edges) - expected) * 1000000LL) / expected;
-    r.frame_period_error_ppm = uint32_t(int32_t(error_ppm));
-
-    return error_ppm < FRAME_MODEL_TOLERANCE_PPM && error_ppm > -FRAME_MODEL_TOLERANCE_PPM;
+    const bool cause_ok = (cause == uint32_t(CY_DMA_INTR_CAUSE_COMPLETION)) ||
+                          (cause == uint32_t(CY_DMA_INTR_CAUSE_ACTIVE_CH_DISABLED));
+    return g_dma_irq_count > 0 && !enabled && cause_ok;
 }
 
-Infineon::MT9V034Capture::Status capture_once(Infineon::MT9V034Capture::Report &r)
+Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
 {
+    if (!g_bringup_ok) {
+        return Infineon::MT9V034Capture::Status::NO_CONTROL;
+    }
+
+    /* Fresh chain, fresh stream: the counter restarts on the next frame edge. */
+    g_dma_done = false;
+    g_dma_irq_count = 0;
+    g_bytes_moved = 0;
     Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
     Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
     Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
 
-    g_chain_started = false;
-    g_capture_armed = true;
+    /*
+      Timestamp before arming: the frame valid handler can fire as soon as the
+      counters run, and it reads this value to report the capture duration.
+     */
+    g_capture_start_cycles = cycles_now();
 
-    const uint32_t start = cycles_now();
-    const uint32_t limit = CAPTURE_TIMEOUT_US * (SystemCoreClock / 1000000UL);
+    start_fv_watch();
+    configure_vsy_counter();
+    configure_pclk_counter();
 
-    /* Wait for a frame valid edge to start the chain. */
-    while (!g_chain_started) {
-        if ((cycles_now() - start) > limit) {
-            g_capture_armed = false;
-            r.timeouts++;
-            return Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
+    const uint32_t limit = timeout_us * (SystemCoreClock / 1000000UL);
+
+    while (!g_dma_done) {
+        const uint32_t elapsed = cycles_now() - g_capture_start_cycles;
+        if (elapsed > limit) {
+            uint32_t cause = 0;
+            uint32_t curr_ptr = 0;
+            uint32_t ch_ctl = 0;
+            bool enabled = false;
+            (void)dma_complete_verified(cause, curr_ptr, ch_ctl, enabled);
+            stop_capture_path();
+            return g_fv_edges > 0
+                 ? Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT
+                 : Infineon::MT9V034Capture::Status::NO_SYNC;
         }
     }
-    g_capture_armed = false;
-    r.chain_started_by_fv = 1;
 
-    /* Wait for the last descriptor to turn the channel off. */
-    while (channel_enabled()) {
-        if ((cycles_now() - start) > limit) {
-            Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-            r.timeouts++;
-            r.dma_cause = uint32_t(Cy_DMA_Channel_GetStatus(DW0, DW_CHANNEL));
-            return Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
-        }
+    uint32_t cause = 0;
+    uint32_t curr_ptr = 0;
+    uint32_t ch_ctl = 0;
+    bool enabled = false;
+    const bool complete = dma_complete_verified(cause, curr_ptr, ch_ctl, enabled);
+
+    if (complete) {
+        /*
+          The DW wrote straight into g_image; without this the CPU could read
+          stale lines from the previous capture out of its cache.
+         */
+        SCB_InvalidateDCache_by_Addr(
+            (void *)g_image, int32_t(Infineon::MT9V034Capture::frame_buffer_size));
+        g_bytes_moved = Infineon::MT9V034Capture::frame_buffer_size;
+        g_seq++;
     }
-    r.dma_cause = uint32_t(Cy_DMA_Channel_GetStatus(DW0, DW_CHANNEL));
 
     /*
-      The DW wrote straight into g_image; without this the CPU could read
-      stale lines from the previous frame out of its cache.
+      Record the evidence in the report. A capture that cannot be shown to
+      have reached its terminal descriptor reports zero bytes rather than a
+      hopeful frame size.
      */
-    SCB_InvalidateDCache_by_Addr((void *)g_image,
-                                 int32_t(Infineon::MT9V034Capture::frame_buffer_size));
+    Infineon::MT9V034Capture::Report &r = Infineon::MT9V034Capture::_report;
+    r.seq = g_seq;
+    r.dma_irq_count = g_dma_irq_count;
+    r.dma_cause = cause;
+    r.dma_curr_ptr = curr_ptr;
+    r.dma_ch_ctl = ch_ctl;
+    r.dma_complete = complete ? 1 : 0;
+    r.dma_bytes_moved = g_bytes_moved;
+    r.capture_cycles = g_capture_cycles;
+    r.fv_edges = g_fv_edges;
+    r.fv_period_cycles = g_fv_period_cycles;
 
-    r.frames_completed++;
-    r.descriptors_completed = g_descriptor_count;
-    r.dma_bytes_moved = Infineon::MT9V034Capture::frame_buffer_size;
-
-    for (uint32_t i = 0; i < 4; i++) {
-        r.raw_head[i] = (uint32_t(g_image[4 * i]) << 24) |
-                        (uint32_t(g_image[4 * i + 1]) << 16) |
-                        (uint32_t(g_image[4 * i + 2]) << 8) |
-                        uint32_t(g_image[4 * i + 3]);
+    /*
+      Frame period, expressed in PCLK edges, against the model. This is a
+      diagnostic only: it can say the sensor is not running the programmed
+      window, but it cannot say whether the DMA dropped a trigger or whether
+      the first sample really is the first pixel, so it never promotes a
+      capture to a valid image.
+     */
+    if (g_fv_period_cycles != 0 && g_pclk_hz != 0) {
+        const uint64_t edges = (uint64_t(g_fv_period_cycles) * g_pclk_hz) / SystemCoreClock;
+        r.measured_frame_pclk = uint32_t(edges);
+        if (g_model.frame_pclk != 0) {
+            const int64_t error_ppm = ((int64_t(edges) - int64_t(g_model.frame_pclk)) * 1000000LL)
+                                    / int64_t(g_model.frame_pclk);
+            r.frame_period_ppm = uint32_t(int32_t(error_ppm));
+        }
     }
 
-    if (model_confirmed(g_fv_period_cycles, r)) {
-        return Infineon::MT9V034Capture::Status::READY;
-    }
-    return Infineon::MT9V034Capture::Status::RAW_UNVERIFIED;
+    stop_capture_path();
+
+    return complete ? Infineon::MT9V034Capture::Status::RAW_UNVERIFIED
+                    : Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
 }
 
 }  // namespace
@@ -985,25 +1233,30 @@ Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::status()
     return Status(_report.status);
 }
 
-const uint8_t *Infineon::MT9V034Capture::frame_data()
+Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::capture(uint32_t timeout_us)
 {
-    return status() == Status::READY ? g_image : nullptr;
-}
-
-uint32_t Infineon::MT9V034Capture::frame_size()
-{
-    return status() == Status::READY ? frame_buffer_size : 0;
+    const Status s = capture_once(timeout_us);
+    _report.status = uint32_t(s);
+    return s;
 }
 
 const uint8_t *Infineon::MT9V034Capture::raw_data(uint32_t &bytes_moved)
 {
-    const Status s = status();
-    if (s == Status::READY || s == Status::RAW_UNVERIFIED) {
-        bytes_moved = frame_buffer_size;
-        return g_image;
+    bytes_moved = g_bytes_moved;
+    return g_bytes_moved > 0 ? g_image : nullptr;
+}
+
+uint32_t Infineon::MT9V034Capture::copy_raw(uint8_t *dest, uint32_t max_len)
+{
+    if (dest == nullptr) {
+        return 0;
     }
-    bytes_moved = 0;
-    return nullptr;
+    const uint32_t len = mt9v034_copy_len(g_bytes_moved, max_len);
+    if (len == 0) {
+        return 0;
+    }
+    memcpy(dest, g_image, len);
+    return len;
 }
 
 void Infineon::MT9V034Capture::run_probe()
@@ -1020,73 +1273,126 @@ void Infineon::MT9V034Capture::run_probe()
     g_fv_last_cycles = 0;
     g_fv_period_cycles = 0;
     g_descriptor_count = 0;
-    g_trigmux_status = 0;
+    g_sentinel_index = 0;
+    g_trigmux_dma_status = 0;
+    g_trigmux_start_status = 0;
     g_sccb_attempts = 0;
     g_sccb_failures = 0;
-    g_capture_armed = false;
-    g_chain_started = false;
+    g_control_failed_reg = 0;
+    g_control_error = ControlError::NONE;
+    g_bytes_moved = 0;
+    g_seq = 0;
+    g_bringup_ok = false;
+    g_dma_irq_count = 0;
+    g_capture_cycles = 0;
 
-    r.model_col_size = g_model.col_size;
-    r.model_row_size = g_model.row_size;
-    r.model_hblank = g_model.hblank;
-    r.model_vblank = g_model.vblank;
-    r.model_read_mode = g_model.read_mode;
-    r.model_row_pclk = g_model.row_pclk;
-    r.model_lead_pclk = g_model.lead_pclk;
-    r.model_chain_pclk = g_model.chain_pclk;
-    r.model_frame_pclk = g_model.frame_pclk;
+    r.window_cols = g_model.window_cols;
+    r.window_rows = g_model.window_rows;
+    r.hblank = g_model.hblank_master;
+    r.vblank = g_model.vblank_rows;
+    r.read_mode = g_model.read_mode;
+    r.output_cols = g_model.output_cols;
+    r.output_rows = g_model.output_rows;
+    r.row_pclk = g_model.row_pclk;
+    r.lead_pclk = g_model.lead_pclk;
+    r.lead_uncertainty = g_model.lead_uncertainty;
+    r.chain_pclk = g_model.chain_pclk;
+    r.frame_pclk = g_model.frame_pclk;
     r.count_sel = PCLK_COUNT_SEL;
     r.divider_index = CAM_DIVIDER_INDEX;
 
     configure_pins();
-    configure_counter_clock();
 
-    if (sensor_configure(r)) {
+    g_control_error = sensor_configure(r);
+    r.control_error = uint32_t(g_control_error);
+    r.control_failed_reg = g_control_failed_reg;
+
+    if (g_control_error == ControlError::NONE) {
         r.pclk_hz = measure_pclk_hz();
         g_pclk_hz = r.pclk_hz;
+
+        if (init_capture_path()) {
+            g_bringup_ok = true;
+            r.descriptors_built = g_descriptor_count;
+            r.trigmux_status = g_trigmux_dma_status | (g_trigmux_start_status << 8);
+        }
+        stop_capture_path();
     }
 
-    if (r.sensor_configured != 0 && init_capture()) {
-        r.descriptors_built = g_descriptor_count;
-        r.trigmux_status = g_trigmux_status;
-        init_vsy_interrupt();
+    r.sccb_attempts = g_sccb_attempts;
+    r.sccb_failures = g_sccb_failures;
 
-        /*
-          Let the sensor produce frame valid edges with the new window before
-          arming anything, then require two edges so a frame period exists.
-         */
-        wait_us(SENSOR_SETTLE_US);
-        for (uint8_t i = 0; i < SENSOR_SETTLE_POLLS && g_fv_edges < 2; i++) {
-            wait_us(SENSOR_SETTLE_POLL_US);
-        }
-
-        if (g_fv_edges >= 2) {
-            r.capture_attempts = 1;
-            r.status = uint32_t(capture_once(r));
-        } else {
-            r.status = uint32_t(Status::NO_SYNC);
-        }
+    if (!g_bringup_ok) {
+        r.status = uint32_t(Status::NO_CONTROL);
+    } else {
+#if HAL_MT9V034_BOOT_CAPTURE
+        r.status = uint32_t(capture_once(CAPTURE_TIMEOUT_US));
+#else
+        r.status = uint32_t(Status::NO_SYNC);
+#endif
     }
 
     r.fv_edges = g_fv_edges;
     r.fv_period_cycles = g_fv_period_cycles;
-
-    /*
-      Stop taking frame valid interrupts once the attempt is over. Leaving the
-      port interrupt armed would cost an interrupt per frame for the rest of
-      the flight with nobody consuming it, and with no camera fitted P6.6 can
-      float and fire far faster than that. Segment 2 re-arms it per capture.
-     */
-    *(volatile uint32_t *)(PRT6 + PRT_INTR_MASK_OFS) = 0;
-    NVIC_DisableIRQ(NVIC_MUX_CAM_VSY);
-
     r.tcpwm_ctrl = TCPWM_GRP_CNT_CTRL(TCPWM0, 0, PCLK_COUNTER);
     r.tcpwm_period = TCPWM_GRP_CNT_PERIOD(TCPWM0, 0, PCLK_COUNTER);
-    r.dw0_ch_ctl = DW0->CH_STRUCT[DW_CHANNEL].CH_CTL;
-    r.dw0_ch_status = DW0->CH_STRUCT[DW_CHANNEL].CH_STATUS;
     r.hsiom_prt6_sel1 = *(volatile uint32_t *)HSIOM_PRT6_SEL1;
     r.gpio_prt6_cfg = *(volatile uint32_t *)(PRT6 + PRT_CFG_OFS);
     r.gpio_prt18_cfg = *(volatile uint32_t *)(PRT18 + PRT_CFG_OFS);
+}
+
+#else  // HAL_MT9V034_CAPTURE_ENABLED
+
+/*
+  Stubs for a build with the camera compiled out.
+
+  HAL_Infineon::init() calls run_probe() unconditionally, so the class has to
+  resolve to something in every build; without these the copter would fail to
+  link on any board that does not set HAL_MT9V034_CAPTURE_ENABLED. Every entry
+  point reports DISABLED and hands out nothing, so a caller that ignores the
+  macro still cannot mistake an absent driver for a working one.
+ */
+Infineon::MT9V034Capture::Report Infineon::MT9V034Capture::_report;
+
+Infineon::MT9V034Capture::Model Infineon::MT9V034Capture::model()
+{
+    return Infineon::MT9V034Capture::Model();
+}
+
+const Infineon::MT9V034Capture::Report &Infineon::MT9V034Capture::report()
+{
+    return _report;
+}
+
+Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::status()
+{
+    return Status::DISABLED;
+}
+
+Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::capture(uint32_t timeout_us)
+{
+    (void)timeout_us;
+    return Status::DISABLED;
+}
+
+const uint8_t *Infineon::MT9V034Capture::raw_data(uint32_t &bytes_moved)
+{
+    bytes_moved = 0;
+    return nullptr;
+}
+
+uint32_t Infineon::MT9V034Capture::copy_raw(uint8_t *dest, uint32_t max_len)
+{
+    (void)dest;
+    (void)max_len;
+    return 0;
+}
+
+void Infineon::MT9V034Capture::run_probe()
+{
+    memset(&_report, 0, sizeof(_report));
+    _report.version = report_version;
+    _report.status = uint32_t(Status::DISABLED);
 }
 
 #endif  // HAL_MT9V034_CAPTURE_ENABLED

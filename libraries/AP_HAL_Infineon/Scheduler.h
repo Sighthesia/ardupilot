@@ -42,6 +42,7 @@
 #define NVIC_MUX_DELAYTIMER NvicMux6_IRQn
 #define NVIC_MUX_I2C_INT NvicMux4_IRQn
 #define NVIC_MUX_SPI_INT NvicMux4_IRQn
+#define NVIC_MUX_CAM_DMA NvicMux3_IRQn
 #define NVIC_MUX_CAM_VSY NvicMux7_IRQn
 
 /* here set the stack size for each process */

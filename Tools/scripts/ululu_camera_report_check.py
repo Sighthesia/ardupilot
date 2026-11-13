@@ -2,16 +2,19 @@
 """
 Check that the camera driver, its report and the SWD reader agree.
 
-Three things are compared, all from source, none from a build:
+Everything here is derived from source, nothing from a build:
 
   1. the word order of MT9V034Capture::Report against the FIELDS list in
      ululu_camera_probe.py, so a new field cannot silently shift the decoder
   2. the report version constant on both sides
-  3. the frame timing model: the constants in MT9V034Capture.cpp have to
-     satisfy the MT9V034 datasheet relationships the driver relies on, and
-     the resulting descriptor chain has to fit the array it is stored in
+  3. the sensor window and the timing model: the constants in
+     MT9V034Capture.cpp have to satisfy the MT9V034 datasheet relationships
+     for the binning mode in use, and the resulting descriptor chain has to
+     fit both the array it lives in and the frame period
 
-Run it after touching the driver or the reader:
+It deliberately does not check that the model is *right for this camera*:
+that is a bench measurement. A model can be self-consistent and still be
+wrong, which is why the driver never promotes a capture to a valid image.
 
     python3 Tools/scripts/ululu_camera_report_check.py
 
@@ -60,11 +63,10 @@ def reader_fields():
     raise SystemExit('FIELDS not found in %s' % READER)
 
 
-def constant(path, name):
-    text = strip_comments(open(path, encoding='utf-8').read())
+def constant(text, name):
     match = re.search(r'%s\s*=\s*(\d+)' % re.escape(name), text)
     if match is None:
-        raise SystemExit('constant %s not found in %s' % (name, path))
+        raise SystemExit('constant %s not found' % name)
     return int(match.group(1))
 
 
@@ -97,55 +99,72 @@ def main() -> int:
     else:
         print('report layout: %u words, header and reader agree' % len(fields))
 
-    version = constant(HEADER, 'report_version')
-    reader_version = constant(READER, 'REPORT_VERSION')
+    version = constant(strip_comments(open(HEADER, encoding='utf-8').read()), 'report_version')
+    reader_version = constant(strip_comments(open(READER, encoding='utf-8').read()), 'REPORT_VERSION')
     if version != reader_version:
         failures.append('report version mismatch: header %u, reader %u'
                         % (version, reader_version))
     else:
         print('report version: %u' % version)
 
-    col = constant(IMPL, 'FRAME_COL_SIZE')
-    row = constant(IMPL, 'FRAME_ROW_SIZE')
-    hblank = constant(IMPL, 'FRAME_HBLANK')
-    vblank = constant(IMPL, 'FRAME_VBLANK')
-    bias = constant(IMPL, 'FRAME_START_BLANK_BIAS')
-    max_desc = constant(IMPL, 'MAX_DESCRIPTORS')
+    impl = strip_comments(open(IMPL, encoding='utf-8').read())
+    cols = constant(impl, 'WINDOW_COLS')
+    rows = constant(impl, 'WINDOW_ROWS')
+    hblank = constant(impl, 'HBLANK_MASTER')
+    vblank = constant(impl, 'VBLANK_ROWS')
+    column_bin = constant(impl, 'COLUMN_BIN')
+    bias = constant(impl, 'FRAME_START_BLANK_BIAS')
+    max_desc = constant(impl, 'MAX_DESCRIPTORS')
 
-    row_pclk = col + hblank
-    lead = hblank - bias
-    chain = lead + row * col + (row - 1) * hblank
-    frame = (row + vblank) * row_pclk + 4
+    if cols % column_bin != 0:
+        failures.append('window width %u is not a whole number of %u-binned output columns'
+                        % (cols, column_bin))
+    if (cols + hblank) % column_bin != 0:
+        failures.append('row period %u master clocks is not a whole number of PIXCLK periods'
+                        % (cols + hblank))
 
-    if chain + bias + vblank * row_pclk + 4 != frame:
-        failures.append('model does not close: chain %u + tail %u != frame %u'
-                        % (chain, bias + vblank * row_pclk + 4, frame))
-    else:
-        print('model: %ux%u, row %u, lead %u, chain %u, frame %u PCLK edges'
-              % (col, row, row_pclk, lead, chain, frame))
+    output_cols = cols // column_bin
+    row_pclk = (cols + hblank) // column_bin
+    hblank_pclk = hblank // column_bin
+    lead_pclk = (hblank - bias) // column_bin
+    chain = lead_pclk + rows * output_cols + (rows - 1) * hblank_pclk
+    frame = (rows + vblank) * row_pclk + 1
 
-    if row_pclk < 704:
-        failures.append('row time %u is below the datasheet minimum of 704' % row_pclk)
+    print('window: %u sensor columns x %u rows, column bin %u -> %u x %u output'
+          % (cols, rows, column_bin, output_cols, rows))
+    print('timing: row %u, hblank %u, lead %u (fraction %u), chain %u, frame %u PIXCLK'
+          % (row_pclk, hblank_pclk, lead_pclk,
+             (hblank - bias) % column_bin, chain, frame))
+
+    if (hblank - bias) % column_bin != 0:
+        print('note: the frame start blanking is not a whole number of PIXCLK periods,')
+        print('      so the first pixel is 0 or 1 edge away from the model and no')
+        print('      capture can be called a valid image')
+
     if hblank < 91:
         failures.append('horizontal blanking %u is below the column-bin-4 minimum of 91'
                         % hblank)
+    if chain >= frame:
+        failures.append('capture chain %u does not fit one frame period %u' % (chain, frame))
 
-    descriptors = descriptor_count(lead) + row * descriptor_count(col) \
-        + (row - 1) * descriptor_count(hblank)
+    descriptors = (descriptor_count(lead_pclk)
+                   + rows * descriptor_count(output_cols)
+                   + (rows - 1) * descriptor_count(hblank_pclk)
+                   + 1)  # terminal sentinel
     if descriptors > max_desc:
         failures.append('chain needs %u descriptors but only %u are allocated'
                         % (descriptors, max_desc))
     else:
         print('chain: %u descriptors, %u of %u allocated, %u bytes per frame'
-              % (descriptors, descriptors, max_desc, col * row))
+              % (descriptors, descriptors, max_desc, output_cols * rows))
 
-    frame_width = constant(READER, 'FRAME_WIDTH')
-    frame_height = constant(READER, 'FRAME_HEIGHT')
-    if (frame_width, frame_height) != (col, row):
+    frame_width = constant(strip_comments(open(READER, encoding='utf-8').read()), 'FRAME_WIDTH')
+    frame_height = constant(strip_comments(open(READER, encoding='utf-8').read()), 'FRAME_HEIGHT')
+    if (frame_width, frame_height) != (output_cols, rows):
         failures.append('reader image size %ux%u does not match the window %ux%u'
-                        % (frame_width, frame_height, col, row))
+                        % (frame_width, frame_height, output_cols, rows))
     else:
-        print('image size: %ux%u = %u bytes' % (col, row, col * row))
+        print('image size: %ux%u = %u bytes' % (output_cols, rows, output_cols * rows))
 
     if failures:
         print()
