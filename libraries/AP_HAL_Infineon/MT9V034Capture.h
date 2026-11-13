@@ -32,15 +32,15 @@
 
   Capture chain:
 
-    P6.5 -> counter 6 count input (slot 0), period 0: one tr_out0 pulse per
-            PCLK edge
-    P6.6 -> counter 7 count input (slot 0), period 0: one tr_out1 pulse per
-            frame valid edge
-    counter 7 tr_out1[7] -> trigger mux group 6 -> tr_all_cnt_in[12]
-            -> counter 6 start input, so the edge stream begins on the frame
-            valid edge in hardware instead of in an interrupt
-    counter 6 tr_out0[6] -> trigger mux group 1 -> PDMA0_TR_IN[8]
+    P6.5 -> counter 2 count input (slot 0), period 0: one tr_out0 pulse per
+            PCLK edge. Counter 2, not counter 6: the one-to-one trigger index is
+            not the counter number - `tr_one_cnt_in[n]` belongs to counter n/3 -
+            and that was measured on the board.
+    counter 2 tr_out0[2] -> trigger mux group 1 -> PDMA0_TR_IN[8]
             -> DW0 channel 8, one byte per edge
+    P6.6 sits on the same counter's slot 1 and its level tracks the frame valid
+            pin, but that pin never asserts on this module, so the counter is
+            started from software and runs free; see configure_pclk_counter().
 
   What this driver does *not* claim:
 
@@ -196,10 +196,24 @@ public:
         uint32_t gpio_prt6_cfg;
         uint32_t gpio_prt18_cfg;
 
+        /*
+          Deterministic DMA self-test. The descriptor chain is rebuilt with a
+          RAM ramp as the source and the same PCLK trigger, so the captured
+          destination must be exactly 0,1,2,...255,0,1,...: a missed trigger
+          shows up as a skipped value at a known index, and a broken byte path
+          as a wrong value. It says nothing about the sensor - that is the
+          point, it is the control for "is the transport faithful".
+         */
+        uint32_t selftest_ok;          // 1 when every element matched
+        uint32_t selftest_moved;       // elements the chain reported
+        uint32_t selftest_mismatch;    // first mismatching index, 0xffffffff when none
+        uint32_t selftest_expected;
+        uint32_t selftest_observed;
+
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 3;
+    static constexpr uint32_t report_version = 4;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

@@ -74,9 +74,10 @@ static inline bool mt9v034_capture_arm(Mt9v034Lifecycle &lifecycle, Hw &hw)
           nothing consumes, so the chain never runs. */
     hw.enable_channel();
 
-    /* 4. Last: the counter, which is the event source. It is enabled here and
-          waits for the frame valid edge on its start input, so the first edge
-          after arming starts a fully configured capture. */
+    /* 4. Last: the counter, which is the event source. It is started from
+          software here, because the frame valid pin never asserts on this
+          module, so the edge stream begins as soon as the counter runs and the
+          first sample sits at an arbitrary point inside a row. */
     hw.configure_counters();
 
     /* 5. Last: the frame valid source, so the first edge after arming starts

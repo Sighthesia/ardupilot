@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -50,6 +50,8 @@ FIELDS = [
     'dma_ch_ctl', 'dma_bytes_moved', 'dma_complete', 'capture_cycles',
     'tcpwm_ctrl', 'tcpwm_period', 'trigmux_status', 'hsiom_prt6_sel1',
     'gpio_prt6_cfg', 'gpio_prt18_cfg',
+    'selftest_ok', 'selftest_moved', 'selftest_mismatch',
+    'selftest_expected', 'selftest_observed',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
 
@@ -247,6 +249,14 @@ def main() -> int:
     if v['gpio_prt18_cfg'] != 0x88888888:
         print('  PRT18 CFG is not all-HIGHZ (0x88888888); at least one data pin is')
         print('  not a digital input and the byte read will be wrong.')
+
+    print('dma selftest: ok=%u moved=%u mismatch=%s expected=0x%02x observed=0x%02x'
+          % (v['selftest_ok'], v['selftest_moved'],
+             'none' if v['selftest_mismatch'] == 0xffffffff else str(v['selftest_mismatch']),
+             v['selftest_expected'], v['selftest_observed']))
+    if not v['selftest_ok']:
+        print('  The RAM ramp did not arrive intact, so the transport itself is not')
+        print('  faithful and no statement about the sensor data is possible.')
 
     print('raw head: %08x %08x %08x %08x'
           % (v['raw_head0'], v['raw_head1'], v['raw_head2'], v['raw_head3']))

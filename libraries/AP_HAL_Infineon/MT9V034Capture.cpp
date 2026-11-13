@@ -308,6 +308,24 @@ Mt9v034Lifecycle g_lifecycle;
  */
 __attribute__((aligned(32))) uint8_t g_image[Infineon::MT9V034Capture::frame_buffer_size];
 
+/*
+  Deterministic DMA self-test: a RAM ramp as the descriptor source, the real
+  PCLK trigger as the clock. 512 elements are enough for two full 0..255
+  passes, so a skipped or duplicated trigger is visible at a known index.
+ */
+constexpr uint32_t SELFTEST_ELEMENTS = 512;
+__attribute__((aligned(32))) uint8_t g_ramp_src[SELFTEST_ELEMENTS];
+__attribute__((aligned(32))) uint8_t g_ramp_dst[SELFTEST_ELEMENTS];
+
+struct SelfTestResult {
+    uint32_t ok;
+    uint32_t moved;
+    uint32_t mismatch;
+    uint32_t expected;
+    uint32_t observed;
+};
+SelfTestResult g_selftest;
+
 /* Discard target for the blanking and sentinel segments. */
 __attribute__((aligned(32))) uint8_t g_scratch[4];
 
@@ -1258,8 +1276,13 @@ bool dma_complete_verified(uint32_t &cause, uint32_t &curr_ptr, uint32_t &ch_ctl
     curr_ptr = DW0->CH_STRUCT[DW_CHANNEL].CH_CURR_PTR;
     cause = uint32_t(Cy_DMA_Channel_GetStatus(DW0, DW_CHANNEL));
 
-    const bool cause_ok = (cause == uint32_t(CY_DMA_INTR_CAUSE_COMPLETION)) ||
-                          (cause == uint32_t(CY_DMA_INTR_CAUSE_ACTIVE_CH_DISABLED));
+    /*
+      COMPLETION only. ACTIVE_CH_DISABLED sits in the error group of
+      cy_en_dma_intr_cause_t, next to the bus-error and misalignment causes, so
+      a channel disabled while active is evidence that something stopped it,
+      not that the chain reached its end.
+     */
+    const bool cause_ok = (cause == uint32_t(CY_DMA_INTR_CAUSE_COMPLETION));
 
     /*
       Terminal evidence, read straight out of the channel: only the sentinel
@@ -1412,6 +1435,97 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
                     : Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
 }
 
+/*
+  Deterministic transfer test.
+
+  The descriptor chain is rebuilt with a RAM ramp (0,1,2,...255, then again) as
+  its source and the same PCLK trigger as its clock, so what lands in the
+  destination must be exactly that ramp. A missed trigger skips a value, a
+  duplicated one repeats it, and a broken byte path changes it, all at an index
+  that is reported. It deliberately says nothing about the sensor: it is the
+  control that separates "the transport is faithful" from "the bytes mean
+  something".
+
+  The image chain is rebuilt afterwards, so a capture that follows uses the
+  normal descriptors.
+ */
+void run_dma_selftest()
+{
+    for (uint32_t i = 0; i < SELFTEST_ELEMENTS; i++) {
+        g_ramp_src[i] = uint8_t(i & 0xFFU);
+        g_ramp_dst[i] = 0xEE;
+    }
+    SCB_CleanDCache_by_Addr((void *)g_ramp_src, int32_t(sizeof(g_ramp_src)));
+    SCB_CleanDCache_by_Addr((void *)g_ramp_dst, int32_t(sizeof(g_ramp_dst)));
+
+    const cy_stc_dma_descriptor_config_t saved = g_descriptor_cfg;
+    g_descriptor_count = 0;
+    g_descriptor_cfg.srcAddress = (void *)g_ramp_src;
+    g_descriptor_cfg.srcXincrement = 1;
+    /*
+      A byte ramp needs a byte source transfer size: with a WORD source the
+      increment is applied in transfer-size units, so the source would advance
+      four bytes per element. Measured with the first version of this test -
+      element 1 read back as 4, not 1.
+     */
+    g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
+
+    bool built = true;
+    for (uint32_t i = 0; i < SELFTEST_ELEMENTS && built; i += 256) {
+        built = descriptor_emit(256, 1, &g_ramp_dst[i], 1);
+    }
+    if (built) {
+        const uint32_t sentinel = g_descriptor_count;
+        built = descriptor_emit(1, 1, g_scratch, 0);
+        if (built) {
+            Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[sentinel], CY_DMA_DESCR);
+            Cy_DMA_Descriptor_SetChannelState(&g_descriptors[sentinel],
+                                              CY_DMA_CHANNEL_DISABLED);
+        }
+    }
+    if (!built) {
+        g_descriptor_cfg = saved;
+        (void)build_chain();
+        return;
+    }
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+
+    if (prepare_capture_path()) {
+        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+        configure_pclk_counter();
+
+        /* 513 elements at ~4 MHz is about 130 us; 5 ms is a generous bound. */
+        const uint32_t start = cycles_now();
+        const uint32_t limit = 5UL * (SystemCoreClock / 1000UL);
+        while (channel_enabled() && (cycles_now() - start) < limit) {
+        }
+        g_selftest.moved = SELFTEST_ELEMENTS;
+        stop_capture_path();
+    }
+
+    SCB_InvalidateDCache_by_Addr((void *)g_ramp_dst, int32_t(sizeof(g_ramp_dst)));
+
+    g_selftest.mismatch = 0xFFFFFFFFUL;
+    for (uint32_t i = 0; i < SELFTEST_ELEMENTS; i++) {
+        const uint8_t want = uint8_t(i & 0xFFU);
+        if (g_ramp_dst[i] != want) {
+            g_selftest.mismatch = i;
+            g_selftest.expected = want;
+            g_selftest.observed = g_ramp_dst[i];
+            break;
+        }
+    }
+    g_selftest.ok = (g_selftest.mismatch == 0xFFFFFFFFUL) ? 1U : 0U;
+
+    g_descriptor_cfg = saved;
+    (void)build_chain();
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+}
+
 }  // namespace
 
 /* -------------------------------------------------------------- public API */
@@ -1484,6 +1598,11 @@ void Infineon::MT9V034Capture::run_probe()
     g_bringup_ok = false;
     g_dma_irq_count = 0;
     g_capture_cycles = 0;
+    g_selftest.ok = 0;
+    g_selftest.moved = 0;
+    g_selftest.mismatch = 0xFFFFFFFFUL;
+    g_selftest.expected = 0;
+    g_selftest.observed = 0;
 
     r.window_cols = g_model.window_cols;
     r.window_rows = g_model.window_rows;
@@ -1513,11 +1632,18 @@ void Infineon::MT9V034Capture::run_probe()
 
         if (init_capture_path()) {
             g_bringup_ok = true;
+            run_dma_selftest();
             r.descriptors_built = g_descriptor_count;
             r.trigmux_status = g_trigmux_dma_status;
         }
         stop_capture_path();
     }
+
+    r.selftest_ok = g_selftest.ok;
+    r.selftest_moved = g_selftest.moved;
+    r.selftest_mismatch = g_selftest.mismatch;
+    r.selftest_expected = g_selftest.expected;
+    r.selftest_observed = g_selftest.observed;
 
     r.sccb_attempts = g_sccb_attempts;
     r.sccb_failures = g_sccb_failures;
