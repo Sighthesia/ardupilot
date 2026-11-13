@@ -111,6 +111,9 @@ raising the 10% bench duty cap, enabling telemetry, or flashing hardware.
 - [x] FC build (`./build-copter.sh`, incremental, hwdef unchanged)
 - [x] ESC build + archive (`escbus_p16_rx_v3_compact`, archive `ffb7014`)
 - [x] Paired commit/hash record (`docs/bench/escbus-compact-build.json`)
+- [x] Mixed-format boundary pinned by host tests on both sides and scoped in both
+      documents (FC `ef41927351`, ESC `73bc498`); provenance records the later
+      document revision separately from the build artifacts
 
 Paired record, all build outputs only and nothing flashed:
 
@@ -122,4 +125,7 @@ Paired record, all build outputs only and nothing flashed:
 
 Not verified by any of the above: flashing, any compact frame on the wire,
 ESC arming from a compact CTRL, motor motion, worst-case interrupt latency, or
-sustained 500 kbaud throughput.
+sustained 500 kbaud throughput. Also not established: whether a 16 byte legacy
+CTRL can itself carry a CRC-valid compact window (only the management-payload
+case is tested), and the CPU/memory cost of the compact-mode FC not draining
+RX while R30 echoes its own transmissions.
