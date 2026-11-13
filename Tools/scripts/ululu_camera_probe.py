@@ -93,10 +93,12 @@ def symbols():
     report = None
     image = None
     for line in out.splitlines():
-        parts = line.split()
+        # A demangled name can contain spaces ("(anonymous namespace)::g_image"),
+        # so split into at most three fields.
+        parts = line.split(None, 2)
         if len(parts) != 3:
             continue
-        name = parts[2]
+        name = parts[2].strip()
         if name == REPORT_SYMBOL:
             report = int(parts[0], 16)
         elif name.endswith(IMAGE_SYMBOL_SUFFIX):
@@ -228,19 +230,16 @@ def main() -> int:
     if v['status'] == 4 and not v['dma_complete']:
         print('  RAW_UNVERIFIED without terminal-descriptor evidence: the byte')
         print('  count is not trustworthy either.')
-    if v['dma_irq_count'] == 0:
-        print('  The terminal descriptor never fired, so no descriptor beyond the')
-        print('  first one is proven to have run.')
+    if v['dma_irq_count'] == 0 and v['dma_complete']:
+        print('  The channel interrupt never arrived; completion is proven from the')
+        print('  channel itself (disabled, descriptor pointer cleared).')
 
-    print('regs: tcpwm_ctrl=0x%08x tcpwm_period=0x%08x trigmux=0x%04x'
+    print('regs: tcpwm_ctrl=0x%08x tcpwm_period=0x%08x trigmux=0x%02x'
           % (v['tcpwm_ctrl'], v['tcpwm_period'], v['trigmux_status']))
     print('      hsiom_prt6_sel1=0x%08x prt6_cfg=0x%08x prt18_cfg=0x%08x'
           % (v['hsiom_prt6_sel1'], v['gpio_prt6_cfg'], v['gpio_prt18_cfg']))
     if (v['trigmux_status'] & 0xFF) != 0:
         print('  The PCLK to P-DMA route did not connect, so no frame can complete.')
-    if (v['trigmux_status'] >> 8) != 0:
-        print('  The frame valid to counter start route did not connect, so the')
-        print('  edge stream never starts.')
     if (v['hsiom_prt6_sel1'] & 0x1F00) != (10 << 8):
         print('  HSIOM PRT6 PORT_SEL1 IO5_SEL is not 10: P6.5 is not on counter 6.')
     if ((v['hsiom_prt6_sel1'] >> 16) & 0x1F) != 11:

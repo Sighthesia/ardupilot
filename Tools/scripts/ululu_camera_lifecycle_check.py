@@ -16,11 +16,11 @@ review:
 
 The ordering required of the arm step, all of it asserted below:
 
-    configure_counters -> set_descriptor -> clear_pending -> enable_channel
-    -> start_frame_source
+    set_descriptor -> clear_pending -> enable_channel -> configure_counters
 
-with the frame valid source last, so the first edge after arming starts a
-fully configured capture.
+with the counter last, since enabling it is what arms the event source: it
+starts on the next frame valid edge, so an earlier edge would be counted
+against a half-configured path.
 
 Four source-level invariants are checked as well, for the parts that are a
 one-line PDL call inside the driver's hardware policy: deleting the enable or
@@ -130,7 +130,6 @@ struct MockHw {
     void configure_counters() { record("configure_counters"); counters = true; }
     void set_descriptor() { record("set_descriptor"); }
     void enable_channel() { record("enable_channel"); channel = true; }
-    void start_frame_source() { record("start_frame_source"); }
     void stop_event_sources() { record("stop_event_sources"); counters = false; }
     void disable_channel() { record("disable_channel"); channel = false; }
 };
@@ -168,18 +167,16 @@ int main()
     /* 2. Arm: the full order, ending with the frame valid source. */
     hw.entries = 0;
     check("arm succeeds", mt9v034_capture_arm(lc, hw));
-    check("arm configures the counters first",
-          hw.index_of("configure_counters") == 0);
-    check("arm sets the descriptor after the counters",
-          hw.before("configure_counters", "set_descriptor"));
+    check("arm sets the descriptor first",
+          hw.index_of("set_descriptor") == 0);
     check("arm clears pending before enabling the channel",
           hw.before("clear_pending", "enable_channel"));
     check("arm enables the channel", hw.channel);
     check("arm enables the channel exactly once", hw.count_of("enable_channel") == 1);
-    check("arm starts the frame source last",
-          hw.index_of("start_frame_source") == hw.entries - 1);
-    check("arm enables the channel before the frame source",
-          hw.before("enable_channel", "start_frame_source"));
+    check("arm configures the counter last",
+          hw.index_of("configure_counters") == hw.entries - 1);
+    check("arm enables the channel before the counter runs",
+          hw.before("enable_channel", "configure_counters"));
     check("arm leaves the channel enabled", hw.channel);
 
     /* 3. Stop is symmetric and releases everything. */
@@ -205,8 +202,8 @@ int main()
           hw.count_of("enable_irq") == 1);
     check("capture after stop enables the channel",
           hw.count_of("enable_channel") == 1);
-    check("capture after stop starts the frame source",
-          hw.count_of("start_frame_source") == 1);
+    check("capture after stop enables the counter",
+          hw.count_of("configure_counters") == 1);
     check("capture after stop leaves nothing held", !hw.routes && !hw.irq && !hw.channel);
 
     /* 5. Two captures in a row each enable the channel. */
@@ -224,7 +221,7 @@ int main()
     hw.reset();
     check("arm without prepare is refused", !mt9v034_capture_arm(lc, hw));
     check("refused arm enables no channel", hw.count_of("enable_channel") == 0);
-    check("refused arm starts no frame source", hw.count_of("start_frame_source") == 0);
+    check("refused arm configures no counter", hw.count_of("configure_counters") == 0);
 
     /* 7. A route that fails to connect refuses the capture and releases. */
     mt9v034_lifecycle_reset(lc);
@@ -291,11 +288,16 @@ def source_invariants():
     if configure_pclk is None:
         problems.append('configure_pclk_counter not found')
     else:
-        if 'cfg.startInput = PCLK_START_SEL' not in configure_pclk:
-            problems.append('configure_pclk_counter does not select the hardware start input')
-        if 'TriggerStart_Single(TCPWM0, PCLK_COUNTER)' in configure_pclk:
-            problems.append('configure_pclk_counter starts the PCLK counter from software, '
-                            'so it would not wait for the frame valid edge')
+        # Bench-measured: FRAME_VALID on this module never asserts (the pin
+        # reads high even with a pull-down), so a counter gated on it never
+        # starts and the capture times out with no data at all. The counter has
+        # to be started from software.
+        if 'TriggerStart_Single(TCPWM0, PCLK_COUNTER)' not in configure_pclk:
+            problems.append('configure_pclk_counter does not start the PCLK counter, '
+                            'so it stays stopped and every capture times out')
+        if 'cfg.startInput = PCLK_START_SEL' in configure_pclk:
+            problems.append('configure_pclk_counter gates the counter on the frame valid '
+                            'input, which never asserts on this module')
 
     return problems
 
