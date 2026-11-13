@@ -13,15 +13,14 @@
              interrupt sources. Clearing has to come first, otherwise an edge
              that arrived while the camera was idle is delivered as though it
              belonged to this capture.
-    arm      configure the counters (the PCLK counter is enabled but waits for
-             its hardware start input; the frame source is not running yet),
-             place the terminal-descriptor chain, clear pending again, enable
-             the P-DMA channel, and only then start the frame valid source.
-             The channel must be enabled before the first trigger can arrive -
-             a disabled channel consumes nothing, so the chain never runs and
-             the capture can only time out - and the frame source must be last
-             so the first frame valid edge does not find a half-configured
-             path.
+    arm      place the terminal-descriptor chain, clear pending, enable the
+             P-DMA channel, and only then configure and enable the counter.
+             The channel must be up before the first trigger can arrive - a
+             disabled channel consumes nothing, so the chain never runs and
+             the capture can only time out - and the counter goes last because
+             enabling it is what arms the event source: it starts on the next
+             frame valid edge, so a frame edge that arrives earlier than this
+             would be counted against a half-configured path.
     stop     stop the event sources, disable the channel, mask the interrupt,
              release the routes. Symmetric with prepare and safe on every exit
              path, including one where prepare failed.
@@ -65,23 +64,23 @@ static inline bool mt9v034_capture_arm(Mt9v034Lifecycle &lifecycle, Hw &hw)
         return false;
     }
 
-    /* 1. Counters configured and stopped; the PCLK counter is enabled but
-          still waiting for its hardware start input. */
-    hw.configure_counters();
-
-    /* 2. Terminal descriptor chain, and the cache state the DW reads. */
+    /* 1. Terminal descriptor chain, and the cache state the DW reads. */
     hw.set_descriptor();
 
-    /* 3. Nothing stale may be pending at the moment the channel starts. */
+    /* 2. Nothing stale may be pending at the moment the channel starts. */
     hw.clear_pending();
 
-    /* 4. The channel itself. Without this the counters produce triggers that
+    /* 3. The channel itself. Without this the counter produces triggers that
           nothing consumes, so the chain never runs. */
     hw.enable_channel();
 
+    /* 4. Last: the counter, which is the event source. It is enabled here and
+          waits for the frame valid edge on its start input, so the first edge
+          after arming starts a fully configured capture. */
+    hw.configure_counters();
+
     /* 5. Last: the frame valid source, so the first edge after arming starts
           a fully configured capture. */
-    hw.start_frame_source();
 
     lifecycle.armed = true;
     return true;

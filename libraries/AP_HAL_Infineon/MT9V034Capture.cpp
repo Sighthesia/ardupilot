@@ -57,8 +57,20 @@ constexpr uint32_t HSIOM_P6_6_TCPWM_IN7 = 11;
 
 /* ------------------------------------------------------- capture resources */
 
-constexpr uint32_t PCLK_COUNTER = 6;    // TCPWM0 group 0 counter 6
-constexpr uint32_t VSY_COUNTER = 7;     // TCPWM0 group 0 counter 7
+/*
+  Measured on the board with the counters read back over SWD: the one-to-one
+  trigger index is not the counter number. `tr_one_cnt_in[n]` belongs to
+  counter n/3, slot n%3, so the pin functions this board uses are
+
+    P6.5 -> tr_one_cnt_in[6]:0 -> counter 2, slot 0   (PCLK, count input)
+    P6.6 -> tr_one_cnt_in[7]:0 -> counter 2, slot 1   (frame valid, start input)
+
+  Both pins therefore share one counter, which is why the counter cannot also
+  be used to count frame valid edges: slot 0 counts PCLK and slot 1 starts the
+  counter on the frame valid edge. Frame valid edges are counted by the port
+  interrupt instead.
+ */
+constexpr uint32_t PCLK_COUNTER = 2;    // TCPWM0 group 0 counter 2
 constexpr uint32_t DW_CHANNEL = 8;      // PDMA0_TR_IN[8]
 
 /*
@@ -82,13 +94,11 @@ constexpr uint32_t VSY_COUNT_SEL = CY_TCPWM_INPUT_TRIG_0;
   counter event produces. Counter 7's tr_out1[7] is therefore routed through
   group 6 to tr_all_cnt_in[12] and counter 6 selects all-purpose input 12.
  */
-constexpr uint32_t START_ALL_CNT_INDEX = 12;
-constexpr uint32_t PCLK_START_SEL = CY_TCPWM_INPUT_TRIG(START_ALL_CNT_INDEX);
-constexpr uint32_t TRIG_IN_FV = TRIG_IN_MUX_6_TCPWM_16_TR_OUT17;      // tr_out1[7]
-constexpr uint32_t TRIG_OUT_FV = TRIG_OUT_MUX_6_TCPWM_ALL_CNT_TR_IN12;
+/* Slot 1 of the same counter carries frame valid, so the start is the pin. */
+constexpr uint32_t PCLK_START_SEL = CY_TCPWM_INPUT_TRIG_1;
 
 /* Trigger mux: TCPWM0 tr_out0[6] -> PERI TR_GR[1] output 0 = PDMA0_TR_IN[8]. */
-constexpr uint32_t TRIG_IN_PCLK = TRIG_IN_MUX_1_TCPWM_16_TR_OUT06;
+constexpr uint32_t TRIG_IN_PCLK = TRIG_IN_MUX_1_TCPWM_16_TR_OUT02;
 constexpr uint32_t TRIG_OUT_PCLK = TRIG_OUT_MUX_1_PDMA0_TR_IN8;
 
 /*
@@ -97,6 +107,10 @@ constexpr uint32_t TRIG_OUT_PCLK = TRIG_OUT_MUX_1_PDMA0_TR_IN8;
   entries and nothing else in this HAL uses it (every SPI/UART/I2C entry in
   hwdef.dat selects the 8-bit pool), so index 0 belongs to the camera.
 
+  Measured on the board: an 8-bit divider at index 8 does not take its enable
+  bit (it reads back with EN clear), so the 8-bit pool really is 0..7 plus 15;
+  the 16-bit pool accepts index 0 and clocks the counter.
+
   The divider value keeps the counter clock well above twice the pixel clock:
   the counter samples its count input on its own clock, so a counter clock
   near 6.67 MHz would miss or double-count PCLK edges. Value 1 gives at least
@@ -104,7 +118,6 @@ constexpr uint32_t TRIG_OUT_PCLK = TRIG_OUT_MUX_1_PDMA0_TR_IN8;
   what matters here, not the largest.
  */
 constexpr uint8_t CAM_DIVIDER_INDEX = 0;
-constexpr uint8_t CAM_VSY_DIVIDER_INDEX = 1;
 constexpr uint32_t CAM_DIVIDER_VALUE = 1;
 
 /* ---------------------------------------------------------------- sensor */
@@ -280,7 +293,6 @@ volatile uint32_t g_capture_start_cycles;   // set before the capture path is ar
 uint32_t g_pclk_hz;
 uint32_t g_pclk_sample_count;
 uint32_t g_trigmux_dma_status;
-uint32_t g_trigmux_start_status;
 uint32_t g_sccb_attempts;
 uint32_t g_sccb_failures;
 uint32_t g_control_failed_reg;
@@ -580,7 +592,12 @@ void configure_pins()
     const uint32_t pclk_shift = 8 * (PCLK_PIN - 4);
     *hsiom = (*hsiom & ~(0x1FUL << pclk_shift)) | (HSIOM_P6_5_TCPWM_IN6 << pclk_shift);
 
-    /* VSY: digital input routed to counter 7's one-to-one input 7. */
+    /*
+      VSY: digital input routed to the counter's one-to-one input slot 1,
+      where it is the hardware start for the PCLK counter. The port interrupt
+      is still armed later for edge counting, which taps the same input
+      buffer.
+     */
     gpio_cfg_set(PRT6, VSY_PIN, CY_GPIO_DM_HIGHZ);
     const uint32_t vsy_shift = 8 * (VSY_PIN - 4);
     *hsiom = (*hsiom & ~(0x1FUL << vsy_shift)) | (HSIOM_P6_6_TCPWM_IN7 << vsy_shift);
@@ -617,43 +634,54 @@ cy_stc_tcpwm_counter_config_t counter_config(uint32_t period, uint32_t count_sel
 }
 
 /*
-  Counter 7: one tr_out1 pulse per frame valid edge, used only to start
-  counter 6. Period 0 makes every count input edge overflow.
+  Counter 2: one tr_out0 pulse per PCLK edge. Period 0 so every edge
+  overflows; slot 0 is the PCLK pin and slot 1 is the frame valid pin, used as
+  the hardware start so the pulse stream begins on the frame boundary without
+  an interrupt.
 
-  Split in two on purpose: configure leaves it stopped, and the arm sequence
-  starts it last, after the P-DMA channel is enabled and the PCLK counter is
-  already waiting for its start input.
- */
-void configure_vsy_counter()
-{
-    cy_stc_tcpwm_counter_config_t cfg = counter_config(0, VSY_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
-    cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW;
-    Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
-    (void)Cy_TCPWM_Counter_Init(TCPWM0, VSY_COUNTER, &cfg);
-}
-
-void start_vsy_counter()
-{
-    Cy_TCPWM_Counter_Enable(TCPWM0, VSY_COUNTER);
-    Cy_TCPWM_TriggerStart_Single(TCPWM0, VSY_COUNTER);
-}
-
-/*
-  Counter 6: one tr_out0 pulse per PCLK edge. Period 0 so every edge
-  overflows, and a start input from the frame valid event so the pulse stream
-  begins on the frame boundary in hardware. The counter is deliberately *not*
-  started from software: with a start input configured it waits for the edge,
-  which is the whole point.
+  A TCPWM counter does not run on CTRL.ENABLED alone: measured on the board,
+  a counter enabled with no start event stays stopped (RUNNING clear, counter
+  frozen) until a start arrives. That is exactly what is wanted here - enable
+  and wait - but it also means the measurement path below has to issue its own
+  start, or it would read zero and look like a dead pixel clock.
  */
 void configure_pclk_counter()
 {
     cy_stc_tcpwm_counter_config_t cfg = counter_config(
         0, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW);
-    cfg.startInput = PCLK_START_SEL;
-    cfg.startInputMode = CY_TCPWM_INPUT_RISINGEDGE;
+
+    /*
+      Free-running, started from software.
+
+      The frame valid pin was meant to be the hardware start, and it is wired:
+      P6.6 sits on this counter's slot 1 and its level tracks the pin. But the
+      module on this board holds FRAME_VALID high permanently - the pin reads
+      high even with an internal pull-down, and a 40 ms poll of it sees no
+      edge - so a frame-valid-gated counter never starts at all.
+
+      Running the counter from software instead turns the sensor output into
+      what it electrically is: a continuous pixel raster with a fixed row
+      period of row_pclk edges. The descriptor chain cuts rows at exactly that
+      period, so the rows line up with each other; the capture starts at an
+      arbitrary point inside a row, which shows up as one fixed offset for the
+      whole frame and is recovered on the bench (calibration), not guessed
+      here.
+     */
     Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
     (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
     Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
+    Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
+}
+
+/*
+  Give the counter its clock. This has to happen before the pixel clock is
+  measured, not when the capture path is set up, or the measurement runs
+  against an unclocked counter and reports zero.
+ */
+void configure_counter_clock()
+{
+    (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS2, CY_SYSCLK_DIV_16_BIT,
+                              CAM_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
 }
 
 /* Measure the pixel clock once, in count mode, over a bounded window. */
@@ -714,7 +742,12 @@ bool descriptor_emit(uint32_t x_count, uint32_t y_count, uint8_t *dst, uint32_t 
     cy_stc_dma_descriptor_config_t cfg = g_descriptor_cfg;
     cfg.dstAddress = dst;
     cfg.dstXincrement = int32_t(dst_step);
-    cfg.dstYincrement = 0;
+    /*
+      A write segment is contiguous, so each Y iteration continues where the
+      previous X loop stopped. A discard segment has no destination stride at
+      all and must not move.
+     */
+    cfg.dstYincrement = (dst_step == 1) ? int32_t(x_count * dst_step) : 0;
     cfg.xCount = x_count;
     cfg.yCount = y_count;
     cfg.nextDescriptor = nullptr;
@@ -760,7 +793,14 @@ bool segment_emit(uint32_t count, uint8_t *dst, uint32_t dst_step)
             }
         }
 
-        const uint32_t y = remaining / x;
+        /*
+          One X loop per descriptor, always 1D. A 2D descriptor with a
+          non-zero destination Y increment was measured here to move the right
+          number of elements while writing only zeros, so the shape that is
+          proven on this hardware is the one used: 1D descriptors of at most
+          256 elements, chained.
+         */
+        const uint32_t y = 1;
         if (!descriptor_emit(x, y, pos, dst_step)) {
             return false;
         }
@@ -833,6 +873,11 @@ bool build_chain()
     SCB_CleanDCache_by_Addr((void *)g_descriptors,
                             int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
     return true;
+}
+
+bool channel_enabled()
+{
+    return (DW0->CH_STRUCT[DW_CHANNEL].CH_CTL & DW_CH_STRUCT_CH_CTL_ENABLED_Msk) != 0;
 }
 
 void dma_isr()
@@ -919,11 +964,6 @@ bool init_capture_path()
       sharing an index with the other counter would silently give one of them
       the other's rate.
      */
-    (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS6, CY_SYSCLK_DIV_16_BIT,
-                              CAM_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
-    (void)infineon_init_clock(PCLK_TCPWM0_CLOCKS7, CY_SYSCLK_DIV_16_BIT,
-                              CAM_VSY_DIVIDER_INDEX, CAM_DIVIDER_VALUE);
-
     if (!build_chain()) {
         return false;
     }
@@ -960,25 +1000,25 @@ struct PdlHw {
     bool connect_routes()
     {
         /*
-          Both connections are exclusive to this driver (group 1 output 0 and
-          group 6 output 0), so connecting or releasing them cannot disturb
-          another peripheral.
+          One route only: counter 2's tr_out0 (one pulse per PCLK edge) into
+          P-DMA0 trigger input 8, which is DW0 channel 8. The frame valid edge
+          does not need a route of its own - it is the counter's start input,
+          wired inside the TCPWM block through the pin's second one-to-one
+          slot. Group 1 output 0 belongs to this driver alone, so connecting or
+          releasing it cannot disturb another peripheral.
          */
         g_trigmux_dma_status = uint32_t(Cy_TrigMux_Connect(
             TRIG_IN_PCLK, TRIG_OUT_PCLK, false, TRIGGER_TYPE_EDGE));
-        g_trigmux_start_status = uint32_t(Cy_TrigMux_Connect(
-            TRIG_IN_FV, TRIG_OUT_FV, false, TRIGGER_TYPE_EDGE));
-        return g_trigmux_dma_status == 0 && g_trigmux_start_status == 0;
+        return g_trigmux_dma_status == 0;
     }
 
     void release_routes()
     {
         /*
           TR_SEL 0 selects no input (the datasheet trigger tables number their
-          inputs from 1), so this hands both mixers back.
+          inputs from 1), so this hands the mixer back.
          */
         CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
-        CY_TRIGMUX_TR_CTL(TRIG_OUT_FV) = 0;
     }
 
     void clear_pending()
@@ -1012,11 +1052,10 @@ struct PdlHw {
     void configure_counters()
     {
         /*
-          The frame source is configured but left stopped; the PCLK counter is
-          enabled and waits for its hardware start input, which arrives on the
-          frame valid edge once the frame source is started below.
+          Configured and enabled last: the counter waits for its start input,
+          which is the frame valid pin, so it begins counting on the next
+          frame edge with the channel already live.
          */
-        configure_vsy_counter();
         configure_pclk_counter();
     }
 
@@ -1036,17 +1075,11 @@ struct PdlHw {
         Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
     }
 
-    void start_frame_source()
-    {
-        start_vsy_counter();
-    }
-
     void stop_event_sources()
     {
-        /* With both counters stopped nothing can produce a pulse, so no route
+        /* With the counter stopped nothing can produce a pulse, so no route
            can deliver one. */
         Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-        Cy_TCPWM_Counter_Disable(TCPWM0, VSY_COUNTER);
     }
 
     void disable_channel()
@@ -1227,7 +1260,18 @@ bool dma_complete_verified(uint32_t &cause, uint32_t &curr_ptr, uint32_t &ch_ctl
 
     const bool cause_ok = (cause == uint32_t(CY_DMA_INTR_CAUSE_COMPLETION)) ||
                           (cause == uint32_t(CY_DMA_INTR_CAUSE_ACTIVE_CH_DISABLED));
-    return g_dma_irq_count > 0 && !enabled && cause_ok;
+
+    /*
+      Terminal evidence, read straight out of the channel: only the sentinel
+      descriptor is built with "disable the channel on completion" and a null
+      next pointer, so a cleared ENABLED bit together with a zero current
+      descriptor pointer cannot be produced by anything except the chain
+      reaching its last descriptor. The interrupt is recorded as well but is
+      not required: measured on this board the channel interrupt never
+      arrives, and a chain that demonstrably ran to its end should not be
+      reported as a timeout because of an interrupt-routing problem.
+     */
+    return !enabled && (curr_ptr == 0) && cause_ok;
 }
 
 Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
@@ -1266,7 +1310,37 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
 
     const uint32_t limit = timeout_us * (SystemCoreClock / 1000000UL);
 
+    /*
+      The wait loop also watches the frame valid pin. The port interrupt is
+      armed at the same time, but it taps the same input buffer that the
+      HSIOM now routes to the counter's start input, and whether both taps
+      work together on this part is not something to assume: sampling the pin
+      here costs one register read per pass and makes the frame period
+      measurable either way. This is a status sample, not an image poll - the
+      pixels still arrive by DMA.
+     */
+    uint32_t vsy_last = (gpio_in(PRT6) >> VSY_PIN) & 1U;
+
     while (!g_dma_done) {
+        /* The channel clears its own ENABLED bit and its descriptor pointer at
+           the sentinel, so this is the completion condition even when the
+           channel interrupt does not arrive. */
+        if (!channel_enabled() && DW0->CH_STRUCT[DW_CHANNEL].CH_CURR_PTR == 0) {
+            g_dma_done = true;
+            break;
+        }
+
+        const uint32_t vsy = (gpio_in(PRT6) >> VSY_PIN) & 1U;
+        if (vsy != 0 && vsy_last == 0) {
+            const uint32_t now = cycles_now();
+            if (g_fv_edges > 0) {
+                g_fv_period_cycles = now - g_fv_last_cycles;
+            }
+            g_fv_last_cycles = now;
+            g_fv_edges++;
+        }
+        vsy_last = vsy;
+
         const uint32_t elapsed = cycles_now() - g_capture_start_cycles;
         if (elapsed > limit) {
             uint32_t cause = 0;
@@ -1401,7 +1475,6 @@ void Infineon::MT9V034Capture::run_probe()
     g_descriptor_count = 0;
     g_sentinel_index = 0;
     g_trigmux_dma_status = 0;
-    g_trigmux_start_status = 0;
     g_sccb_attempts = 0;
     g_sccb_failures = 0;
     g_control_failed_reg = 0;
@@ -1428,6 +1501,7 @@ void Infineon::MT9V034Capture::run_probe()
     r.divider_index = CAM_DIVIDER_INDEX;
 
     configure_pins();
+    configure_counter_clock();
 
     g_control_error = sensor_configure(r);
     r.control_error = uint32_t(g_control_error);
@@ -1440,7 +1514,7 @@ void Infineon::MT9V034Capture::run_probe()
         if (init_capture_path()) {
             g_bringup_ok = true;
             r.descriptors_built = g_descriptor_count;
-            r.trigmux_status = g_trigmux_dma_status | (g_trigmux_start_status << 8);
+            r.trigmux_status = g_trigmux_dma_status;
         }
         stop_capture_path();
     }

@@ -190,8 +190,8 @@ public:
         // registers, for a post-mortem without a disassembly
         uint32_t tcpwm_ctrl;
         uint32_t tcpwm_period;
-        uint32_t trigmux_status;       // low byte: PCLK->P-DMA route,
-                                       // bits 8..15: frame valid->start route
+        uint32_t trigmux_status;       // Cy_TrigMux_Connect() for the PCLK
+                                       // to P-DMA route
         uint32_t hsiom_prt6_sel1;
         uint32_t gpio_prt6_cfg;
         uint32_t gpio_prt18_cfg;
