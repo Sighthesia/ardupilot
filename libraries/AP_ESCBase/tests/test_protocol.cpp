@@ -362,5 +362,49 @@ int main()
         }
         CHECK(!found);
     }
+    // Mixed-format case, kept because "one parser" is not "frame origin
+    // authenticated".  The production encoder builds a legal legacy PARAM_RSP
+    // whose 32 byte payload begins with a whole compact CTRL (ARM, all six
+    // throttles zero), and the compact parser accepts it: a compact frame has
+    // no type, destination or length field to check against its container, and
+    // the CRC only proves those twelve bytes are self-consistent.  Sending
+    // management frames to a compact CTRL-only node is therefore an unsupported
+    // configuration; this asserts the known parser behaviour and is not a
+    // safety acceptance check.
+    {
+        uint8_t compact[COMPACT_FRAME_LEN] {};
+        const uint8_t zero_thr[NODE_COUNT] {};
+        CHECK(encode_compact(0x21, FLAG_ARM, zero_thr, compact) == COMPACT_FRAME_LEN);
+        uint8_t payload[MAX_PAYLOAD] {};
+        memcpy(payload, compact, COMPACT_FRAME_LEN);
+        uint8_t mgmt[MAX_FRAME] {};
+        const uint8_t mgmt_len = encode(PARAM_RSP, 1, 0, 0x42, payload, MAX_PAYLOAD, mgmt);
+        CHECK(mgmt_len == MAX_FRAME);
+        // The container is a well-formed legacy management frame.
+        Parser legacy;
+        Frame legacy_frame {};
+        bool legacy_found = false;
+        for (unsigned b = 0; b < mgmt_len; b++) {
+            legacy_found |= legacy.feed(mgmt[b], 100, legacy_frame);
+        }
+        CHECK(legacy_found);
+        CHECK(legacy_frame.type == PARAM_RSP);
+        CHECK(legacy_frame.len == MAX_PAYLOAD);
+        // The same bytes are accepted as a compact CTRL by the compact parser.
+        CompactParser compact_parser;
+        CompactFrame compact_frame {};
+        unsigned accepted = 0;
+        for (unsigned b = 0; b < mgmt_len; b++) {
+            if (compact_parser.feed(mgmt[b], compact_frame)) {
+                accepted++;
+            }
+        }
+        CHECK(accepted == 1);
+        CHECK(compact_frame.flags == FLAG_ARM);
+        CHECK(compact_frame.seq == 0x21);
+        for (unsigned slot = 0; slot < NODE_COUNT; slot++) {
+            CHECK(compact_frame.thr[slot] == 0);
+        }
+    }
     printf("%u production protocol/safety/timing/divider checks passed\n", checks);
 }

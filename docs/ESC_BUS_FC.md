@@ -29,15 +29,33 @@ sends the 12 byte fixed compact CTRL (sync `B5 EC`, no node, length or poll
 byte, 264 microseconds at 8-O-1). The choice is a paired-upgrade decision: the
 ESC image must be built for the same format, because neither side auto-detects
 the other and the two interpretations disagree about what the same bytes mean.
+Mixing formats is unsupported, and the current runtime path only ever emits the
+8 byte legacy CTRL payload, so no management frame is sent in either mode.
+
+Choosing one format compiles one parser, which is not the same as
+authenticating where a frame came from. A compact frame carries no type,
+destination or length field, so the compact parser accepts any 12 byte window
+that has the sync pair, zero reserved bits and a valid CRC; the CRC proves only
+that those bytes are self-consistent. The protocol document's absolute
+statements that legacy or management frames are never accepted hold for a node
+receiving through the legacy parser, which does check TYPE/dst/LEN. The pinned
+host case is a legal legacy `PARAM_RSP` whose payload starts with a compact
+CTRL, accepted by `CompactParser` (see `libraries/AP_ESCBase/tests/
+test_protocol.cpp`); it asserts known parser behaviour, not a safety property.
+ARM permission in an accepted frame still has to pass the ESC's zero-throttle
+handshake before a motor turns, so a single foreign frame cannot arm the node
+on its own.
 
 It takes effect after a reboot. The worker latches the parameter once, right
 after it takes the UART, and discards whatever bytes the port already holds, so
 a parameter write cannot change the wire format in flight and a stream produced
 for the other format is never handed to the parser. Compact mode forces the
 poll node to zero, since the frame has no poll field, and parses no receive at
-all, because a compact peer never replies. Both formats are encoded from the
-same safety snapshot, so they cannot disagree about whether output was
-permitted.
+all, because a compact peer never replies. Not draining RX in compact mode is a
+known unmeasured load: with R30 bridging A and B the self-echo fills the DMA
+ring and the drops are only counted in the UART driver statistics, never
+printed. Both formats are encoded from the same safety snapshot, so they cannot
+disagree about whether output was permitted.
 
 A disarmed bench handshake can be requested by writing `SERVO_ESCB_TEST=1`.
 It sends three seconds of ARM permission with all six throttles forced to zero

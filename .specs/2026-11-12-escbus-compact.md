@@ -37,7 +37,7 @@ raising the 10% bench duty cap, enabling telemetry, or flashing hardware.
 - [x] **AC1.3**: CRC covers every semantic field (SEQ, FLAGS, THR[0..5]).
 - [x] **AC1.4**: No POLL field; broadcast only, implicit FC source, six fixed slots.
 - [x] **AC1.5**: 8-bit SEQ kept; ARM/BRAKE/DIR_REV kept at the legacy bit positions; FLAGS reserved bits must be zero or the whole frame is rejected.
-- [ ] **AC1.6**: Legacy management extension (PARAM_*, NODE_*, TEL) remains usable in the legacy format, but no mixing may cause arming. — deferred to reviewer. The code satisfies it by construction (compact mode enumerates no management type and parses no receive at all; a legacy node still parses only `B5 EB`), but no test feeds a legacy management frame to a compact node or the reverse, so the cross-format isolation claim is not yet independently confirmed.
+- [ ] **AC1.6**: Legacy management extension (PARAM_*, NODE_*, TEL) remains usable in the legacy format, but no mixing may cause arming. — **not met as stated; the strong-isolation reading is withdrawn.** Enforced only as far as "one parser per node": compact mode enumerates no management type and parses no receive, and a legacy node parses only `B5 EB`. It is *not* frame-origin authentication. Both host suites now pin a production-built legal legacy `PARAM_RSP` (40 bytes, `LEN=32`) whose payload begins with a compact CTRL (ARM, all throttles zero): the FC `CompactParser` and the ESC `escbus_compact_feed` both accept it, because a compact frame has no type/dest/len to check against its container and the CRC only proves those 12 bytes are self-consistent. Sending management frames to a compact CTRL-only node is therefore an unsupported configuration. Whether a 16 byte legacy `CTRL` can itself carry a CRC-valid compact window was not established and is not claimed either way. Arming is still gated by the zero-throttle handshake, so no single foreign frame can arm a node, but an accepted frame is applied as a state snapshot without source authentication. See `docs/ESC_BUS_PROTOCOL.md` §4.2.1.
 
 ### AC2 — FC side
 - [x] **AC2.1**: Legacy 16-byte CTRL stays the default.
@@ -47,7 +47,7 @@ raising the 10% bench duty cap, enabling telemetry, or flashing hardware.
 - [x] **AC2.5**: Existing safety preserved: permitted()/stale-output 100 ms/E-stop/hardware safety, bounded 3 s zero-throttle handshake, `stop_outputs()` suppression.
 
 ### AC3 — ESC side
-- [ ] **AC3.1**: New variant `escbus_p16_rx_v3_compact` accepts only compact CTRL as motor control; no automatic dual-format unlock. — deferred to reviewer. The image is compact-only by construction (`ESC_BUS_COMPACT_CTRL=1` instantiates only the compact parser and the map lists the legacy decoder chain as uncalled), but that is a build-level fact, not a paired hardware demonstration.
+- [ ] **AC3.1**: New variant `escbus_p16_rx_v3_compact` accepts only compact CTRL as motor control; no automatic dual-format unlock. — deferred to reviewer, and the isolation part of the claim is qualified. The image is compact-only by construction (`ESC_BUS_COMPACT_CTRL=1` instantiates only the compact parser and the map lists the legacy decoder chain as uncalled), and no runtime format switching exists, but that is a build-level fact, not a paired hardware demonstration, and it is not a rejection guarantee for legacy bytes: `test_compact_inside_legacy_mgmt` shows a legal legacy `PARAM_RSP` payload carrying a compact CTRL is accepted. That is still not an unlock, because `escbusAppApplyCtrl` only drops armed and the zero-input handshake plus `directAppMotorEnablePermitted()` remain required.
 - [x] **AC3.2**: Old images preserved, not overwritten.
 - [x] **AC3.3**: Bad CRC, illegal flags and noise do not refresh the 100 ms timeout.
 - [x] **AC3.4**: ARM=0 / timeout mask the comparator before stopping ET0 and clearing the bridge; the pending-timer callback guard stays.
@@ -68,7 +68,7 @@ raising the 10% bench duty cap, enabling telemetry, or flashing hardware.
 
 ### AC6 — cross tests
 - [x] **AC6.1**: FC production encoder and ESC production parser are exercised against shared vectors, not against copied algorithms.
-- [x] **AC6.2**: Coverage: slot boundaries, flags, CRC, wrong format, garbage stream, timeout re-arm, stop-pending, SEQ wrap, duplicate.
+- [x] **AC6.2**: Coverage: slot boundaries, flags, CRC, wrong format, garbage stream, timeout re-arm, stop-pending, SEQ wrap, duplicate, and the mixed-format PARAM_RSP case described in AC1.6 (asserted as known behaviour, not as a safety acceptance check).
 - [x] **AC6.3**: Existing 130 protocol checks, ring tests and motor-state tests retained.
 - [ ] **AC6.4**: Default build and feature-off build both compile. — partially met: the default board build succeeds, and `AP_ESCBase.cpp` plus `SRV_Channels.cpp` compile clean with `-DAP_ESCBASE_ENABLED=0`, but no full feature-off board build was run.
 
@@ -107,7 +107,7 @@ raising the 10% bench duty cap, enabling telemetry, or flashing hardware.
 - [x] FC encoder/parser + parameter + thread latch
 - [x] ESC compact parser + compact-only app path
 - [ ] ESC receive-path publish/consume rework — not done; the `ET4=0` window is retained (AC5.1/AC5.2)
-- [x] Host tests on both sides (FC `test_fc.py` 896 checks; ESC `run_host_tests.py --strict` 592 checks, `verify_direct_app.py` 227 checks, `test_motor_state.py` pass)
+- [x] Host tests on both sides (FC `test_fc.py` 896 checks at the recorded source commit, 910 after the mixed-format case; ESC `run_host_tests.py --strict` 592 checks at the recorded source commit, 605 after the mixed-format case, `verify_direct_app.py` 227 checks, `test_motor_state.py` pass). The added checks are host tests only; the paired build artifacts and hashes below still come from the source commits listed above.
 - [x] FC build (`./build-copter.sh`, incremental, hwdef unchanged)
 - [x] ESC build + archive (`escbus_p16_rx_v3_compact`, archive `ffb7014`)
 - [x] Paired commit/hash record (`docs/bench/escbus-compact-build.json`)
