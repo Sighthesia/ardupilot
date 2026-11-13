@@ -20,6 +20,7 @@
 #define BSP_PRIORITY_SPI_INTERRUPT  BSP_PRIORITY_BASE + 0
 #define BSP_PRIORITY_I2C1           BSP_PRIORITY_BASE + 1
 #define BSP_PRIORITY_UART           BSP_PRIORITY_BASE + 0
+#define BSP_PRIORITY_CAMERA         BSP_PRIORITY_BASE + 2
 
 //freertos task priority, the higher the number, the higher the priority
 #define RTOS_PRIORITY_STORAGE_PROCESS tskIDLE_PRIORITY+5
@@ -41,6 +42,7 @@
 #define NVIC_MUX_DELAYTIMER NvicMux6_IRQn
 #define NVIC_MUX_I2C_INT NvicMux4_IRQn
 #define NVIC_MUX_SPI_INT NvicMux4_IRQn
+#define NVIC_MUX_CAM_VSY NvicMux7_IRQn
 
 /* here set the stack size for each process */
 #define MAX_PROCESS_NUM 8
