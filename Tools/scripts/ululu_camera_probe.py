@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 7
+REPORT_VERSION = 8
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -44,7 +44,11 @@ FIELDS = [
     'readback_vblank', 'readback_read_mode',
     'output_cols', 'output_rows', 'row_pclk', 'lead_pclk', 'lead_uncertainty',
     'chain_pclk', 'frame_pclk',
-    'pclk_hz', 'pclk_counts', 'count_sel', 'divider_index',
+    'pclk_hz',
+    'pclk_counts0', 'pclk_counts1', 'pclk_counts2', 'pclk_counts3',
+    'pclk_counts4', 'pclk_counts5', 'pclk_counts6', 'pclk_counts7',
+    'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
+    'count_sel', 'divider_index',
     'fv_edges', 'fv_period_cycles', 'measured_frame_pclk', 'frame_period_ppm',
     'seq', 'descriptors_built', 'dma_irq_count', 'dma_cause', 'dma_curr_ptr',
     'dma_ch_ctl', 'dma_bytes_moved', 'dma_complete', 'capture_cycles',
@@ -100,6 +104,7 @@ def symbols():
                          capture_output=True, text=True, timeout=180).stdout
     report = None
     image = None
+    core_clock_symbol = None
     for line in out.splitlines():
         # A demangled name can contain spaces ("(anonymous namespace)::g_image"),
         # so split into at most three fields.
@@ -111,9 +116,11 @@ def symbols():
             report = int(parts[0], 16)
         elif name.endswith(IMAGE_SYMBOL_SUFFIX):
             image = int(parts[0], 16)
+        elif name == 'SystemCoreClock':
+            core_clock_symbol = int(parts[0], 16)
     if report is None:
         raise SystemExit('report symbol not found in %s' % BINARY)
-    return report, image
+    return report, image, core_clock_symbol
 
 
 def read_words(addrs, probe):
@@ -262,8 +269,13 @@ def main() -> int:
                         help='write the patterned buffer as a PGM and report its row structure')
     args = parser.parse_args()
 
-    base, image_base = symbols()
+    base, image_base, core_clock_symbol = symbols()
     print('report @ 0x%08x' % base)
+    core_hz = 0
+    if core_clock_symbol:
+        core_hz = read_words([core_clock_symbol], args.probe)[0]
+        print('SystemCoreClock @ 0x%08x = %u Hz (the firmware\'s own value, not an assumption)'
+              % (core_clock_symbol, core_hz))
     words = read_words([base + 4 * i for i in range(len(FIELDS))], args.probe)
     if len(words) < len(FIELDS):
         print('short read: %s' % words)
@@ -313,24 +325,31 @@ def main() -> int:
         print('  so the first pixel is 0 or 1 edge away from the model. No capture')
         print('  can be called a valid image until that is calibrated on the bench.')
 
-    print('pclk: %u Hz (%u counts in %u us), count_sel=%u, divider=%u'
-          % (v['pclk_hz'], v['pclk_counts'], 2000, v['count_sel'], v['divider_index']))
-    if v['pclk_hz'] == 0:
-        print('  No PCLK edges reached the counter: either the sensor is not')
-        print('  streaming or P6.5 select 10 does not feed it.')
+    windows = [v['pclk_counts%u' % i] for i in range(8)]
+    print('pclk: %u Hz over 8 x 2000 us windows %s, count_sel=%u, divider=%u'
+          % (v['pclk_hz'], windows, v['count_sel'], v['divider_index']))
+    if max(windows) != min(windows):
+        print('  The eight windows are not equal: the pixel clock is bursty, or the')
+        print('  window is not the length the count is divided by. A single window')
+        print('  cannot tell those apart, which is why all eight are reported.')
     else:
-        print('  This is a count of edges over a fixed window, and earlier boots of')
-        print('  this board reported 4.03 MHz from the same measurement. What changed')
-        print('  between them is not established: the counter clock, the window and the')
-        print('  sensor configuration all feed into it, and none of them was measured')
-        print('  separately. Treat this number as an open measurement, not as the')
-        print('  sensor clock.')
-    if v['capture_pclk_hz'] and v['pclk_hz'] and abs(signed(v['capture_rate_ppm'])) > 1000:
-        print('  The chain rate and the counter rate disagree by %+d ppm. Neither is a' % signed(v['capture_rate_ppm']))
-        print('  proven trigger count: the chain rate includes arming latency and the')
-        print('  counter rate is one 2 ms window of a clock that may pause between')
-        print('  frames. This is an unexplained disagreement, not evidence that')
-        print('  triggers were lost or duplicated.')
+        print('  All eight windows agree, so the clock is steady over 16 ms and the')
+        print('  window length is reproducible at least with respect to itself.')
+    print('rate bench (2048 elements, same PCLK trigger, DWT time base):')
+    print('  ram : moved %u, %u cycles' % (v['rate_ram_moved'], v['rate_ram_cycles']))
+    print('  gpio: moved %u, %u cycles' % (v['rate_gpio_moved'], v['rate_gpio_cycles']))
+    if v['rate_ram_moved'] and v['rate_gpio_moved'] and core_hz:
+        ram_ns = v['rate_ram_cycles'] * 1e9 / (core_hz * v['rate_ram_moved'])
+        gpio_ns = v['rate_gpio_cycles'] * 1e9 / (core_hz * v['rate_gpio_moved'])
+        print('  %.0f ns/element from RAM, %.0f ns/element from GPIO (ratio %.2f)'
+              % (ram_ns, gpio_ns, gpio_ns / ram_ns if ram_ns else 0))
+        print('  equal cost means the trigger path or the engine sets the ceiling;')
+        print('  a slower GPIO run means the peripheral read is the cost.')
+        print('  the frame chain needs %.0f ns/element to keep up with a %u Hz clock'
+              % (1e9 / v['pclk_hz'] if v['pclk_hz'] else 0, v['pclk_hz']))
+    elif v['rate_ram_moved'] == 0 or v['rate_gpio_moved'] == 0:
+        print('  A run did not reach its sentinel inside 50 ms, so it reports moved=0:')
+        print('  the cost is above 50 ms / 2048 elements and cannot be stated as a rate.')
 
     print('frames: seq=%u fv_edges=%u fv_period=%u cycles'
           % (v['seq'], v['fv_edges'], v['fv_period_cycles']))

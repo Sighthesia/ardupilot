@@ -204,7 +204,7 @@ public:
 
         // measurements
         uint32_t pclk_hz;
-        uint32_t pclk_counts;
+        uint32_t pclk_counts[8];   // one 2 ms window each, in order
         uint32_t count_sel;
         uint32_t divider_index;
         uint32_t fv_edges;
@@ -296,13 +296,26 @@ public:
           in a captured pattern: Tools/scripts/ululu_camera_probe.py recovers
           it from the shade captures and reports it against row_pclk.
          */
+        /*
+          Per-element cost of the transfer itself, measured separately from the
+          frame path: the same PCLK trigger, the same engine, 2048 elements,
+          once from RAM and once from the GPIO data port. Equal times mean the
+          trigger path or the engine sets the rate; a much faster RAM run means
+          the peripheral read is the cost. moved is zero when the run did not
+          finish inside its bound, so a timeout cannot look like a rate.
+         */
+        uint32_t rate_ram_moved;
+        uint32_t rate_ram_cycles;
+        uint32_t rate_gpio_moved;
+        uint32_t rate_gpio_cycles;
+
         uint32_t capture_pclk_hz;
         uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
 
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 7;
+    static constexpr uint32_t report_version = 8;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

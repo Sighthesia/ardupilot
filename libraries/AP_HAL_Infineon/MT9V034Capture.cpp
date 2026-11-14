@@ -368,6 +368,7 @@ volatile uint32_t g_fv_period_cycles;
 
 volatile uint32_t g_capture_start_cycles;   // set before the capture path is armed, read by the P-DMA handler
 uint32_t g_pclk_hz;
+uint32_t g_pclk_window_counts[8];
 uint32_t g_pclk_sample_count;
 uint32_t g_trigmux_dma_status;
 uint32_t g_sccb_attempts;
@@ -393,6 +394,7 @@ __attribute__((aligned(32))) uint8_t g_image[Infineon::MT9V034Capture::frame_buf
 constexpr uint32_t SELFTEST_ELEMENTS = 512;
 __attribute__((aligned(32))) uint8_t g_ramp_src[SELFTEST_ELEMENTS];
 __attribute__((aligned(32))) uint8_t g_ramp_dst[SELFTEST_ELEMENTS];
+__attribute__((aligned(32))) uint8_t g_rate_dst[256 * 256];
 
 struct SelfTestResult {
     uint32_t ok;
@@ -782,20 +784,35 @@ void configure_counter_clock()
 /* Measure the pixel clock once, in count mode, over a bounded window. */
 uint32_t measure_pclk_hz()
 {
-    cy_stc_tcpwm_counter_config_t cfg = counter_config(
-        0xFFFF, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
-    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-    (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
-    Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
-    Cy_TCPWM_Counter_SetCounter(TCPWM0, PCLK_COUNTER, 0);
-    Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
+    /*
+      Eight consecutive windows instead of one. A single window cannot tell a
+      steady clock from a bursty one, and the earlier sessions measured 0.28,
+      0.38, 3.1 and 4.03 MHz from this same code across boots - which is a
+      property of the sampling, not of the sensor. Every window is kept in the
+      report so the spread is visible, and the frequency is computed from the
+      total over all eight.
+     */
+    const uint32_t window_us = PCLK_MEASURE_US;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < ARRAY_SIZE(g_pclk_window_counts); i++) {
+        cy_stc_tcpwm_counter_config_t cfg = counter_config(
+            0xFFFF, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
+        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+        (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
+        Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
+        Cy_TCPWM_Counter_SetCounter(TCPWM0, PCLK_COUNTER, 0);
+        Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
 
-    wait_us(PCLK_MEASURE_US);
-    const uint32_t counts = Cy_TCPWM_Counter_GetCounter(TCPWM0, PCLK_COUNTER);
-    g_pclk_sample_count = counts;
+        wait_us(window_us);
+        const uint32_t counts = Cy_TCPWM_Counter_GetCounter(TCPWM0, PCLK_COUNTER);
+        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+        g_pclk_window_counts[i] = counts;
+        total += counts;
+    }
+    g_pclk_sample_count = uint32_t(total / ARRAY_SIZE(g_pclk_window_counts));
 
-    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-    return uint32_t((uint64_t(counts) * 1000000ULL) / PCLK_MEASURE_US);
+    const uint32_t windows = ARRAY_SIZE(g_pclk_window_counts);
+    return uint32_t((total * 1000000ULL) / (uint64_t(window_us) * windows));
 }
 
 /* ------------------------------------------------------------------- model */
@@ -1495,6 +1512,108 @@ Infineon::MT9V034Capture::ControlError sensor_test_pattern(
     return pattern_write_value(pattern_register_value(pattern), readback);
 }
 
+/* ------------------------------------------------------------------ rates */
+
+/*
+  Per-element cost of the transfer itself.
+
+  The frame capture cannot separate "the sensor produces edges faster than the
+  chain consumes them" from "the chain is slow per element", because both are
+  inside the same measurement. This runs the same trigger source - the PCLK
+  counter, count input on P6.5, software started, exactly as a capture uses it -
+  over the same element count twice: once with a RAM source and once with the
+  GPIO data port, timing each with the DWT cycle counter. The DWT counter is the
+  independent reference here; the element count and the trigger are hardware.
+
+  Equal times mean the trigger path or the descriptor engine sets the ceiling.
+  A much faster RAM run means the peripheral read is the cost. Neither result
+  says the frame path lost no trigger - it measures the ceiling the frame path
+  runs into.
+ */
+struct RateResult {
+    uint32_t moved;
+    uint32_t cycles;
+};
+RateResult g_rate_ram;
+RateResult g_rate_gpio;
+
+constexpr uint32_t RATE_ELEMENTS = 2048;
+
+RateResult run_rate_once(bool ram_source, uint32_t elements)
+{
+    RateResult result = {};
+
+    const cy_stc_dma_descriptor_config_t saved = g_descriptor_cfg;
+    g_descriptor_count = 0;
+    if (ram_source) {
+        g_descriptor_cfg.srcAddress = (void *)g_ramp_src;
+        g_descriptor_cfg.srcXincrement = 1;
+        g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
+    } else {
+        g_descriptor_cfg.srcAddress = (void *)(PRT18 + PRT_IN_OFS);
+        g_descriptor_cfg.srcXincrement = 0;
+        g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_WORD;
+    }
+
+    /* One descriptor holds xCount * yCount elements, up to 256 x 256. */
+    const uint32_t x = 256;
+    const uint32_t y = elements / x;
+    bool built = (elements % x) == 0 && y > 0 && y <= 256 &&
+                 descriptor_emit(x, y, g_rate_dst, 1);
+    if (built) {
+        const uint32_t sentinel = g_descriptor_count;
+        built = descriptor_emit(1, 1, g_scratch, 0);
+        if (built) {
+            Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[sentinel], CY_DMA_DESCR);
+            Cy_DMA_Descriptor_SetChannelState(&g_descriptors[sentinel],
+                                              CY_DMA_CHANNEL_DISABLED);
+        }
+    }
+    g_descriptor_cfg = saved;
+
+    if (!built) {
+        (void)build_chain();
+        return result;
+    }
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+
+    if (prepare_capture_path()) {
+        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+        configure_pclk_counter();
+
+        /*
+          The bound is the one the frame path needs to fail loudly: at the rate
+          this board measured for a frame (about 0.44 M elements/s) 2048
+          elements take 4.7 ms, so 50 ms is ten times that and still bounded.
+         */
+        const uint32_t start = cycles_now();
+        const uint32_t limit = 50UL * (SystemCoreClock / 1000UL);
+        while (channel_enabled() && (cycles_now() - start) < limit) {
+        }
+        result.cycles = cycles_now() - start;
+        /* Only a run that reached its sentinel counts as moved elements. */
+        result.moved = channel_enabled() ? 0 : elements;
+        stop_capture_path();
+    }
+
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    (void)build_chain();
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+    return result;
+}
+
+void run_dma_rate_bench()
+{
+    if (!g_bringup_ok) {
+        return;
+    }
+    g_rate_ram = run_rate_once(true, RATE_ELEMENTS);
+    g_rate_gpio = run_rate_once(false, RATE_ELEMENTS);
+}
+
 /* --------------------------------------------------------------- capture */
 
 /*
@@ -1915,7 +2034,8 @@ void run_dma_selftest()
         const uint32_t limit = 5UL * (SystemCoreClock / 1000UL);
         while (channel_enabled() && (cycles_now() - start) < limit) {
         }
-        g_selftest.moved = SELFTEST_ELEMENTS;
+        /* Evidence, not the constant: a timed-out run moved nothing we saw. */
+        g_selftest.moved = channel_enabled() ? 0 : SELFTEST_ELEMENTS;
         stop_capture_path();
     }
 
@@ -2068,12 +2188,15 @@ void Infineon::MT9V034Capture::run_probe()
 
     if (g_control_error == ControlError::NONE) {
         r.pclk_hz = measure_pclk_hz();
-        r.pclk_counts = g_pclk_sample_count;
+        for (uint32_t i = 0; i < ARRAY_SIZE(r.pclk_counts); i++) {
+            r.pclk_counts[i] = g_pclk_window_counts[i];
+        }
         g_pclk_hz = r.pclk_hz;
 
         if (init_capture_path()) {
             g_bringup_ok = true;
             run_dma_selftest();
+            run_dma_rate_bench();
             r.descriptors_built = g_descriptor_count;
             r.trigmux_status = g_trigmux_dma_status;
         }
@@ -2085,6 +2208,10 @@ void Infineon::MT9V034Capture::run_probe()
     r.selftest_mismatch = g_selftest.mismatch;
     r.selftest_expected = g_selftest.expected;
     r.selftest_observed = g_selftest.observed;
+    r.rate_ram_moved = g_rate_ram.moved;
+    r.rate_ram_cycles = g_rate_ram.cycles;
+    r.rate_gpio_moved = g_rate_gpio.moved;
+    r.rate_gpio_cycles = g_rate_gpio.cycles;
 
     r.sccb_attempts = g_sccb_attempts;
     r.sccb_failures = g_sccb_failures;
