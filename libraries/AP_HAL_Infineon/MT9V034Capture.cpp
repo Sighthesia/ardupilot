@@ -149,6 +149,8 @@ constexpr uint8_t REG_HORIZ_BLANK = 0x05;
 constexpr uint8_t REG_VERT_BLANK = 0x06;
 constexpr uint8_t REG_CHIP_CONTROL = 0x07;
 constexpr uint8_t REG_SOFT_RESET = 0x0C;
+constexpr uint8_t REG_EXPOSURE = 0x0B;
+constexpr uint8_t REG_AUTO_EXPOSURE = 0xAF;
 constexpr uint8_t REG_READ_MODE = 0x0D;
 constexpr uint8_t REG_TEST_PATTERN = 0x7F;
 constexpr uint8_t REG_LOW_BYTE = 0xF0;   // module's second data byte register
@@ -203,40 +205,49 @@ constexpr uint16_t UNLOCK_KEY = 0xBEEF;
 constexpr uint16_t LOCK_KEY = 0xDEAF;
 
 /*
-  Window and timing.
+  The reference writes 3 into R0x0C where this driver used to write 1. Bit 0 is
+  the soft reset; the reference sets bit 1 with it, which the datasheet calls
+  the analogue power-up, so the reference value is kept rather than the literal
+  1 that was here before.
+ */
+constexpr uint16_t SOFTRESET_KEY = 0x0003;
 
-  R0x04 is the window width in *sensor* columns, not output pixels. Datasheet
-  Figure 32 shows eight sensor columns producing two output pixels in column
-  bin 4, and the datasheet says the row set read out is R0x03 divided by the
-  row binning factor. The 188x120 the reference driver asks for is therefore
-  an output size: 188 output columns need a 752 column window at bin 4, and
-  with row binning off R0x03 *is* the output row count.
+/*
+  Window and timing, as the reference driver programs them.
 
-  R0x0D = 0x0008 is column bin 4 only: bit2 column bin 2, bit3 column bin 4,
-  bit0/bit1 row bin 2/4 stay 0, bits 4..7 (row/column flip, dark rows at
-  bit7, dark columns at bit6) stay 0. Both the Linux and the OpenMV driver
-  give the dark markers that way round; an earlier bench run set bit7 calling
-  it "show dark columns", which is dark *rows*, and that is why it produced
-  one band instead of a per-row marker.
+  These are not chosen here. They are the values `mt9v03x_sccb_set_config()`
+  from the reference tree computes for the 188x120 configuration, read out of
+  that object by executing it (Tools/scripts/ululu_mt9v03x_init_table.py); see
+  the table in sensor_configure() for the whole write sequence.
 
-  Column bin 4 is kept because it is what brings PIXCLK down to 6.67 MHz, and
-  6.67 M transfers/s is already close to the ~8.33 M/s a P-DMA channel manages
-  here. Lowering the frame rate would not help: the P-DMA trigger rate is the
-  pixel clock, not the frame rate.
+  R0x04 is the window width in *sensor* columns and R0x03 the height in sensor
+  rows. The 188x120 the reference asks for is an output size: it reaches it
+  with column bin 4 and row bin 4, which is what R0x0D = 0x33A selects, so the
+  window is 752 x 480 and both axes divide by four. An earlier revision of this
+  driver ran row binning off and wrote R0x03 = 120, which was self-consistent
+  but not the reference configuration.
 
-  Timing is in master clocks in datasheet Table 4 and in PIXCLK periods in
-  hardware; PIXCLK is the master clock divided by the binning factor. With
-  752 + 512 master clocks per row and bin 4 that is 316 PIXCLK periods, a whole
-  number, so rows cannot drift relative to one another. R0x05 = 512 also meets
-  the datasheet minimum of 91 for column bin 4. R0x06 = 4 is the datasheet
-  recommendation for vertical blanking.
+  Timing is master clocks in datasheet Table 4 and PIXCLK periods in hardware,
+  PIXCLK being the master clock divided by the column binning factor. With the
+  reference values one row is 752 + 94 = 846 master clocks, which is **211.5**
+  PIXCLK periods - not a whole number. The model below uses 211 and carries the
+  fraction separately, because that fraction is a real limit and not a rounding
+  detail: a crop that counts PIXCLK edges can only step whole periods, so if the
+  sensor really alternates 211 and 212 periods per row, every row of the crop
+  slips half a pixel against the one above it. Whether the sensor rounds the row
+  period up to 212 or alternates is not established; measuring it is the point
+  of the row-structure analysis, and until it is measured no capture here is a
+  valid image.
  */
 constexpr uint16_t WINDOW_COLS = 752;      // R0x04, sensor columns
-constexpr uint16_t WINDOW_ROWS = 120;      // R0x03, rows read out
-constexpr uint16_t HBLANK_MASTER = 512;    // R0x05
-constexpr uint16_t VBLANK_ROWS = 4;        // R0x06
-constexpr uint16_t READ_MODE = 0x0008;     // R0x0D, column bin 4
+constexpr uint16_t WINDOW_ROWS = 480;      // R0x03, sensor rows
+constexpr uint16_t HBLANK_MASTER = 94;     // R0x05, reference value
+constexpr uint16_t VBLANK_ROWS = 518;      // R0x06, reference value at 50 fps
+constexpr uint16_t EXPOSURE = 400;         // R0x0B, reference default
+constexpr uint16_t GAIN = 0x0020;          // R0x35, reference default (32)
+constexpr uint16_t READ_MODE = 0x033A;     // R0x0D: column bin 4 + row bin 4
 constexpr uint8_t COLUMN_BIN = 4;
+constexpr uint8_t ROW_BIN = 4;
 constexpr uint16_t HBLANK_MIN_BIN4 = 91;   // datasheet note 1, Table 5
 constexpr uint16_t FRAME_START_BLANK_BIAS = 23;  // P1 = R0x05 - 23, P2 = 23
 constexpr uint16_t CHIP_CONTROL_MODE_MASK = 0x0007;  // R0x07[2:0]: 0 progressive
@@ -271,6 +282,11 @@ constexpr uint16_t output_cols()
     return uint16_t(WINDOW_COLS / COLUMN_BIN);
 }
 
+constexpr uint16_t output_rows()
+{
+    return uint16_t(WINDOW_ROWS / ROW_BIN);
+}
+
 constexpr uint16_t row_pclk()
 {
     return uint16_t((WINDOW_COLS + HBLANK_MASTER) / COLUMN_BIN);
@@ -289,8 +305,8 @@ constexpr uint16_t lead_pclk()
 constexpr uint32_t chain_pclk()
 {
     return uint32_t(lead_pclk())
-         + uint32_t(WINDOW_ROWS) * output_cols()
-         + uint32_t(WINDOW_ROWS - 1) * hblank_pclk();
+         + uint32_t(output_rows()) * output_cols()
+         + uint32_t(output_rows() - 1) * hblank_pclk();
 }
 
 /*
@@ -300,18 +316,20 @@ constexpr uint32_t chain_pclk()
  */
 constexpr uint32_t frame_pclk()
 {
-    return uint32_t(WINDOW_ROWS + VBLANK_ROWS) * row_pclk() + 1;
+    return uint32_t((WINDOW_ROWS + VBLANK_ROWS) / ROW_BIN) * row_pclk() + 1;
 }
 
 static_assert(WINDOW_COLS % COLUMN_BIN == 0,
               "window width is not a whole number of output columns");
-static_assert(row_master_clocks() % COLUMN_BIN == 0,
-              "row period is not a whole number of PIXCLK periods, so rows would drift");
+static_assert(ROW_BIN == 4 && (READ_MODE & 0x0003) == 0x0002,
+              "R0x0D row bin bits and ROW_BIN disagree");
+static_assert(WINDOW_ROWS % ROW_BIN == 0,
+              "window height is not a whole number of binned output rows");
 static_assert(HBLANK_MASTER >= HBLANK_MIN_BIN4,
               "horizontal blanking below the datasheet minimum for column bin 4");
 static_assert(HBLANK_MASTER > FRAME_START_BLANK_BIAS,
               "frame start blanking would not be positive");
-static_assert(WINDOW_ROWS > 0 && WINDOW_ROWS <= 256,
+static_assert(output_rows() > 0 && output_rows() <= 256,
               "row count does not fit one descriptor segment");
 static_assert(chain_pclk() < frame_pclk(),
               "capture chain is longer than the frame period");
@@ -319,7 +337,7 @@ static_assert(Infineon::MT9V034Capture::frame_buffer_size % 32 == 0,
               "frame buffer is not a whole number of cache lines");
 static_assert(uint32_t(Infineon::MT9V034Capture::frame_width) == output_cols(),
               "frame width constant does not match the window and binning");
-static_assert(uint32_t(Infineon::MT9V034Capture::frame_height) == WINDOW_ROWS,
+static_assert(uint32_t(Infineon::MT9V034Capture::frame_height) == output_rows(),
               "frame height constant does not match the window");
 
 /* ------------------------------------------------------------------- state */
@@ -792,16 +810,24 @@ Infineon::MT9V034Capture::Model build_model()
     m.read_mode = READ_MODE;
     m.column_bin = COLUMN_BIN;
     m.output_cols = output_cols();
-    m.output_rows = WINDOW_ROWS;
+    m.output_rows = output_rows();
     m.row_pclk = row_pclk();
     m.lead_pclk = lead_pclk();
     /*
-      P1 is R0x05-23 master clocks. With bin 4 that is 122.25 PIXCLK periods,
-      so the real edge count to the first valid pixel is 122 or 123 depending
-      on the PIXCLK phase, which neither the datasheet nor the registers
-      expose.
+      P1 is R0x05-23 master clocks. With the reference values that is 71
+      master clocks, 17.75 PIXCLK periods, so the first valid pixel is 17 or 18
+      edges from the frame start depending on the phase, which neither the
+      datasheet nor the registers expose.
      */
     m.lead_uncertainty = ((HBLANK_MASTER - FRAME_START_BLANK_BIAS) % COLUMN_BIN) ? 1 : 0;
+    /*
+      The row period carries the same kind of fraction and it is the bigger
+      problem: 846 master clocks are 211.5 PIXCLK periods, so if the sensor
+      really alternates between 211 and 212 the crop slips half a pixel per
+      row. row_pclk() is the whole number the chain can step by, and the
+      fraction is visible in the descriptor budget check; it is not smoothed
+      over here and it is why no capture is promoted to an image.
+     */
     m.chain_pclk = chain_pclk();
     m.frame_pclk = frame_pclk();
     return m;
@@ -1223,7 +1249,7 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
         g_control_failed_reg = REG_UNLOCK;
         return err;
     }
-    err = sccb_write_reg16(REG_SOFT_RESET, 0x0001);
+    err = sccb_write_reg16(REG_SOFT_RESET, SOFTRESET_KEY);
     if (err != Infineon::MT9V034Capture::ControlError::NONE) {
         g_control_failed_reg = REG_SOFT_RESET;
         return err;
@@ -1260,18 +1286,85 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
     }
     r.chip_control = chip_control;
 
+    /*
+      The register block the reference driver writes, in its order, with the
+      values it computes for 188x120 at 50 fps, exposure 400, gain 32 and
+      automatic exposure off. Every entry was read out of the reference object
+      itself by executing `mt9v03x_sccb_set_config()` under emulation with
+      logging stubs (Tools/scripts/ululu_mt9v03x_init_table.py), so this is the
+      vendor's byte stream, not a re-derivation of it:
+
+        reg   value   meaning
+        0x07  0x8388  chip control first, before the window
+        0x1B  0x0001
+        0x01  0x0001  column start
+        0x02  0x0004  row start (the reference is not 1)
+        0x03  0x01E0  window height, 480 sensor rows
+        0x04  0x02F0  window width, 752 sensor columns
+        0x05  0x005E  horizontal blanking 94, just above the bin-4 minimum 91
+        0x06  0x0206  vertical blanking 518 at 50 fps
+        0x0A  0x0164
+        0x08  0x01BB
+        0x09  0x01D9
+        0x0B  0x0190  exposure 400, the reference default
+        0x0D  0x033A  read mode: column bin 4, row bin 4, plus bits 4,5,8,9
+        0x31  0x0027
+        0x32  0x001A
+        0x33  0x0005
+        0x35  0x0020  gain 32, the reference default
+        0x72  0x0010
+        0x0F  0x0101
+        0x47  0x0081
+        0x48  0x00EC
+        0x07  0x0388  chip control again, this time without bit 15
+        0x1C  0x0303
+        0x2C  0x0003
+        0xAF  0x0000  automatic exposure off
+
+      The four registers at the end are the ones that decide whether the part
+      is recognisable and are read back below; the rest are written and not
+      verified, because several of them hold reserved or self-clearing bits and
+      requiring them to read back identically would fail on a healthy sensor.
+      What is verified is the set that decides mode and timing, and the report
+      keeps every value read back so a mismatch is visible rather than fatal.
+
+      Re-running the same emulation with different inputs shows what each field
+      drives, so the table is not a magic constant: exposure N gives
+      0x0B = N (clamped to the frame length), 100 fps gives 0x06 = 0x00C7 and
+      re-clamps 0x0B, and automatic exposure adds 0xA5/0xA6/0xA8/0xB0/0xAE/0xAF/
+      0xAD. The reference's "pixel clock mode" command produces no register
+      difference at all in this build, i.e. it cannot be asked for blanking
+      output this way.
+     */
     const struct {
         uint8_t reg;
         uint16_t value;
     } writes[] = {
-        { REG_COLUMN_START, 1 },
-        { REG_ROW_START, 1 },
-        { REG_WINDOW_WIDTH, WINDOW_COLS },
+        { REG_CHIP_CONTROL, 0x8388 },
+        { 0x1B, 0x0001 },
+        { REG_COLUMN_START, 0x0001 },
+        { REG_ROW_START, 0x0004 },
         { REG_WINDOW_HEIGHT, WINDOW_ROWS },
+        { REG_WINDOW_WIDTH, WINDOW_COLS },
         { REG_HORIZ_BLANK, HBLANK_MASTER },
         { REG_VERT_BLANK, VBLANK_ROWS },
-        /* Read mode last: it changes the pixel clock and the readout. */
+        { 0x0A, 0x0164 },
+        { 0x08, 0x01BB },
+        { 0x09, 0x01D9 },
+        { REG_EXPOSURE, EXPOSURE },
         { REG_READ_MODE, READ_MODE },
+        { 0x31, 0x0027 },
+        { 0x32, 0x001A },
+        { 0x33, 0x0005 },
+        { 0x35, GAIN },
+        { 0x72, 0x0010 },
+        { 0x0F, 0x0101 },
+        { 0x47, 0x0081 },
+        { 0x48, 0x00EC },
+        { REG_CHIP_CONTROL, 0x0388 },
+        { 0x1C, 0x0303 },
+        { 0x2C, 0x0003 },
+        { REG_AUTO_EXPOSURE, 0x0000 },
     };
     for (const auto &w : writes) {
         err = sccb_write_reg16(w.reg, w.value);
@@ -1317,6 +1410,8 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
     r.readback_hblank = hblank;
     r.readback_vblank = vblank;
     r.readback_read_mode = read_mode;
+    /* The final chip control, not the value the preserve-mode step wrote. */
+    r.chip_control = control;
 
     if (cols != WINDOW_COLS || rows != WINDOW_ROWS || hblank != HBLANK_MASTER ||
         vblank != VBLANK_ROWS || read_mode != READ_MODE ||

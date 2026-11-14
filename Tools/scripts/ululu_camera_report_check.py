@@ -113,29 +113,38 @@ def main() -> int:
     hblank = constant(impl, 'HBLANK_MASTER')
     vblank = constant(impl, 'VBLANK_ROWS')
     column_bin = constant(impl, 'COLUMN_BIN')
+    row_bin = constant(impl, 'ROW_BIN')
     bias = constant(impl, 'FRAME_START_BLANK_BIAS')
     max_desc = constant(impl, 'MAX_DESCRIPTORS')
 
     if cols % column_bin != 0:
         failures.append('window width %u is not a whole number of %u-binned output columns'
                         % (cols, column_bin))
-    if (cols + hblank) % column_bin != 0:
-        failures.append('row period %u master clocks is not a whole number of PIXCLK periods'
-                        % (cols + hblank))
+    if rows % row_bin != 0:
+        failures.append('window height %u is not a whole number of %u-binned rows'
+                        % (rows, row_bin))
 
     output_cols = cols // column_bin
+    output_rows = rows // row_bin
     row_pclk = (cols + hblank) // column_bin
     hblank_pclk = hblank // column_bin
     lead_pclk = (hblank - bias) // column_bin
-    chain = lead_pclk + rows * output_cols + (rows - 1) * hblank_pclk
-    frame = (rows + vblank) * row_pclk + 1
+    chain = lead_pclk + output_rows * output_cols + (output_rows - 1) * hblank_pclk
+    frame = ((rows + vblank) // row_bin) * row_pclk + 1
 
-    print('window: %u sensor columns x %u rows, column bin %u -> %u x %u output'
-          % (cols, rows, column_bin, output_cols, rows))
+    print('window: %u sensor columns x %u rows, bin %u columns / %u rows -> %u x %u output'
+          % (cols, rows, column_bin, row_bin, output_cols, output_rows))
     print('timing: row %u, hblank %u, lead %u (fraction %u), chain %u, frame %u PIXCLK'
           % (row_pclk, hblank_pclk, lead_pclk,
              (hblank - bias) % column_bin, chain, frame))
 
+    if (cols + hblank) % column_bin != 0:
+        print('note: the row period is %u master clocks, which is %u%+d/%u PIXCLK periods.'
+              % (cols + hblank, (cols + hblank) // column_bin,
+                 (cols + hblank) % column_bin, column_bin))
+        print('      The chain can only step by whole periods, so if the sensor alternates')
+        print('      between %u and %u periods per row the crop slips half a pixel per row.'
+              % (row_pclk, row_pclk + 1))
     if (hblank - bias) % column_bin != 0:
         print('note: the frame start blanking is not a whole number of PIXCLK periods,')
         print('      so the first pixel is 0 or 1 edge away from the model and no')
@@ -148,23 +157,24 @@ def main() -> int:
         failures.append('capture chain %u does not fit one frame period %u' % (chain, frame))
 
     descriptors = (descriptor_count(lead_pclk)
-                   + rows * descriptor_count(output_cols)
-                   + (rows - 1) * descriptor_count(hblank_pclk)
+                   + output_rows * descriptor_count(output_cols)
+                   + (output_rows - 1) * descriptor_count(hblank_pclk)
                    + 1)  # terminal sentinel
     if descriptors > max_desc:
         failures.append('chain needs %u descriptors but only %u are allocated'
                         % (descriptors, max_desc))
     else:
         print('chain: %u descriptors, %u of %u allocated, %u bytes per frame'
-              % (descriptors, descriptors, max_desc, output_cols * rows))
+              % (descriptors, descriptors, max_desc, output_cols * output_rows))
 
     frame_width = constant(strip_comments(open(READER, encoding='utf-8').read()), 'FRAME_WIDTH')
     frame_height = constant(strip_comments(open(READER, encoding='utf-8').read()), 'FRAME_HEIGHT')
-    if (frame_width, frame_height) != (output_cols, rows):
+    if (frame_width, frame_height) != (output_cols, output_rows):
         failures.append('reader image size %ux%u does not match the window %ux%u'
-                        % (frame_width, frame_height, output_cols, rows))
+                        % (frame_width, frame_height, output_cols, output_rows))
     else:
-        print('image size: %ux%u = %u bytes' % (output_cols, rows, output_cols * rows))
+        print('image size: %ux%u = %u bytes'
+              % (frame_width, frame_height, output_cols * output_rows))
 
     if failures:
         print()
