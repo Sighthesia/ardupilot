@@ -351,6 +351,33 @@ public:
         uint32_t raw_max_long;
 
         /*
+          Phase and bit-mapping controls.
+
+          The reference writes R0x72 = 0x10, which the Linux mt9v032 driver
+          defines for the MT9V034 as PIXEL_CLOCK_INV_PXL_CLK - the sensor's pixel
+          clock is inverted relative to its default. Sampling on the rising edge
+          of the pin was never verified against that, so the same capture is
+          taken on both edges with everything else identical. The fixed pattern
+          is then used twice with complementary values (data 0x155 -> byte 0x55,
+          data 0x2AA -> byte 0xAA) so a bit that is stuck or misplaced shows up
+          as a value that matches neither, instead of one anomalous byte being
+          read as a single bad line.
+         */
+        uint32_t raw_rise_mean;
+        uint32_t raw_rise_peak;
+        uint32_t raw_rise_distinct;
+        uint32_t raw_fall_mean;
+        uint32_t raw_fall_peak;
+        uint32_t raw_fall_distinct;
+        uint32_t pat_a_readback;        // R0x7F after writing 0x2555 (byte 0x55)
+        uint32_t pat_a_value_rise;      // dominant sample, rising edge
+        uint32_t pat_a_value_fall;      // dominant sample, falling edge
+        uint32_t pat_b_readback;        // R0x7F after writing 0x26AA (byte 0xAA)
+        uint32_t pat_b_value_rise;
+        uint32_t pat_b_value_fall;
+        uint32_t pat_restore_readback;
+
+        /*
           Isolated trigger bench. With the camera route released, N software
           trigger pulses are sent into the same channel and the destination is
           inspected after each one, so "one pulse moves one element" is a
@@ -387,7 +414,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 13;
+    static constexpr uint32_t report_version = 14;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

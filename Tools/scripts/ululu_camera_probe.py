@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 13
+REPORT_VERSION = 14
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -61,11 +61,14 @@ FIELDS = [
     'rate_gpio_complete', 'raw_elements', 'raw_cycles', 'raw_capacity',
     'raw_complete', 'exposure_readback', 'exposure_long_readback', 'exposure_restored',
     'raw_mean_short', 'raw_max_short', 'raw_mean_long', 'raw_max_long',
-    'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl', 'pulse_1d_changed0',
-    'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17', 'pulse_1d_pause',
-    'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed', 'pulse_counter_changed',
-    'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm', 'raw_head0',
-    'raw_head1', 'raw_head2', 'raw_head3',
+    'raw_rise_mean', 'raw_rise_peak', 'raw_rise_distinct', 'raw_fall_mean',
+    'raw_fall_peak', 'raw_fall_distinct', 'pat_a_readback', 'pat_a_value_rise',
+    'pat_a_value_fall', 'pat_b_readback', 'pat_b_value_rise', 'pat_b_value_fall',
+    'pat_restore_readback', 'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
+    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17',
+    'pulse_1d_pause', 'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed',
+    'pulse_counter_changed', 'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm',
+    'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
 
 STATUS = {
@@ -559,6 +562,28 @@ def main() -> int:
 
     print('raw capture: %u of capacity %u, complete %u, %u cycles'
           % (v['raw_elements'], v['raw_capacity'], v['raw_complete'], v['raw_cycles']))
+    print('edges (same capture, only the sampled edge differs): rising mean %u peak %u'
+          % (v['raw_rise_mean'], v['raw_rise_peak']))
+    print('  distinct %u; falling mean %u peak %u distinct %u'
+          % (v['raw_rise_distinct'], v['raw_fall_mean'], v['raw_fall_peak'],
+             v['raw_fall_distinct']))
+    print('fixed pattern 0x2555 (byte 0x55): readback 0x%04x, dominant rising 0x%02x'
+          % (v['pat_a_readback'], v['pat_a_value_rise']))
+    print('  dominant falling 0x%02x' % v['pat_a_value_fall'])
+    print('fixed pattern 0x26AA (byte 0xAA): readback 0x%04x, dominant rising 0x%02x'
+          % (v['pat_b_readback'], v['pat_b_value_rise']))
+    print('  dominant falling 0x%02x; R0x7F restored to 0x%04x'
+          % (v['pat_b_value_fall'], v['pat_restore_readback']))
+    if v['pat_a_readback'] == 0x2555 and v['pat_b_readback'] == 0x26AA:
+        got = (v['pat_a_value_rise'], v['pat_b_value_rise'])
+        got_fall = (v['pat_a_value_fall'], v['pat_b_value_fall'])
+        if got == (0x55, 0xAA) or got_fall == (0x55, 0xAA):
+            edge = 'rising' if got == (0x55, 0xAA) else 'falling'
+            print('  both complementary values arrive intact on the %s edge, so the' % edge)
+            print('  byte path carries the pattern and the other edge is the wrong phase.')
+        else:
+            print('  neither edge returns the complementary pair (0x55/0xAA): the pattern')
+            print('  does not reach the byte path as written, on either edge.')
     print('signal: exposure read %u, mean %u peak %u; at exposure %u (read back %u)'
           % (v['exposure_readback'], v['raw_mean_short'], v['raw_max_short'],
              v['exposure_long_readback'], v['exposure_long_readback']))

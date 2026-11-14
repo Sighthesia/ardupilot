@@ -370,6 +370,12 @@ volatile uint32_t g_fv_period_cycles;
 volatile uint32_t g_capture_start_cycles;   // set before the capture path is armed, read by the P-DMA handler
 uint32_t g_pclk_hz;
 uint32_t g_pclk_window_counts[8];
+/*
+  Which edge of the PCLK pin the counter samples. The reference inverts the
+  sensor's pixel clock (R0x72 = 0x10 = INV_PXL_CLK), so the edge that carries
+  valid data is not the one a default-configured sensor would use.
+ */
+bool g_pclk_falling;
 uint32_t g_pclk_sample_count;
 uint32_t g_trigmux_dma_status;
 uint32_t g_sccb_attempts;
@@ -738,7 +744,8 @@ cy_stc_tcpwm_counter_config_t counter_config(uint32_t period, uint32_t count_sel
     cfg.startInput = CY_TCPWM_INPUT_0;
     cfg.stopInputMode = CY_TCPWM_INPUT_RISINGEDGE;
     cfg.stopInput = CY_TCPWM_INPUT_0;
-    cfg.countInputMode = CY_TCPWM_INPUT_RISINGEDGE;
+    cfg.countInputMode = g_pclk_falling ? CY_TCPWM_INPUT_FALLINGEDGE
+                                       : CY_TCPWM_INPUT_RISINGEDGE;
     cfg.countInput = count_sel;
     cfg.trigger0Event = trigger0_event;
     cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
@@ -1583,6 +1590,35 @@ constexpr uint32_t RATE_ELEMENTS = 2048;
 /* A deliberately long exposure for the signal check; the reference value is 400. */
 constexpr uint16_t RAW_EXPOSURE_LONG = 0x2000;
 
+uint32_t raw_distinct(const uint8_t *data, uint32_t count)
+{
+    bool seen[256] = {};
+    uint32_t distinct = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!seen[data[i]]) {
+            seen[data[i]] = true;
+            distinct++;
+        }
+    }
+    return distinct;
+}
+
+/* Most common sample value and how often it occurs - a compact histogram. */
+uint8_t raw_dominant(const uint8_t *data, uint32_t count)
+{
+    uint32_t counts[256] = {};
+    for (uint32_t i = 0; i < count; i++) {
+        counts[data[i]]++;
+    }
+    uint8_t best = 0;
+    for (uint32_t v = 1; v < 256; v++) {
+        if (counts[v] > counts[best]) {
+            best = uint8_t(v);
+        }
+    }
+    return best;
+}
+
 void raw_stats(const uint8_t *data, uint32_t count, uint32_t &mean, uint32_t &peak)
 {
     uint32_t total = 0;
@@ -1753,6 +1789,7 @@ void run_dma_rate_bench()
     if (!g_bringup_ok) {
         return;
     }
+    Infineon::MT9V034Capture::Report &rep = Infineon::MT9V034Capture::_report;
     for (uint32_t i = 0; i < RATE_ELEMENTS; i++) {
         g_rate_src[i] = uint8_t(0x11U * (i & 0x0FU));
     }
@@ -1765,7 +1802,72 @@ void run_dma_rate_bench()
       pixel clock delivers them, so this is a faithful record of the edge stream
       and the row period can be measured on it.
      */
+
+    /*
+      Phase and bit-mapping controls, reusing the verified 16384-element
+      capture. Everything except the sampled edge is identical between the two
+      halves, and the two fixed patterns use complementary data so a single
+      stuck or misplaced line cannot be mistaken for a bad value.
+     */
+    const uint16_t pretest = uint16_t(rep.pattern_pretest_readback);
+    g_pclk_falling = false;
     g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
+    rep.raw_rise_mean = 0;
+    raw_stats(g_raw, RAW_ELEMENTS, rep.raw_rise_mean, rep.raw_rise_peak);
+    rep.raw_rise_distinct = raw_distinct(g_raw, RAW_ELEMENTS);
+
+    g_pclk_falling = true;
+    g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
+    raw_stats(g_raw, RAW_ELEMENTS, rep.raw_fall_mean, rep.raw_fall_peak);
+    rep.raw_fall_distinct = raw_distinct(g_raw, RAW_ELEMENTS);
+    g_pclk_falling = false;
+
+    /* Two complementary fixed patterns, each sampled on both edges. */
+    uint16_t readback = 0;
+    if (pattern_write_value(0x2555, readback) != Infineon::MT9V034Capture::ControlError::NONE ||
+        readback != 0x2555) {
+        rep.pat_a_readback = readback;
+    } else {
+        rep.pat_a_readback = readback;
+        g_pclk_falling = false;
+        if (run_rate_once(false, RAW_ELEMENTS, g_raw).complete) {
+            rep.pat_a_value_rise = raw_dominant(g_raw, RAW_ELEMENTS);
+        }
+        g_pclk_falling = true;
+        if (run_rate_once(false, RAW_ELEMENTS, g_raw).complete) {
+            rep.pat_a_value_fall = raw_dominant(g_raw, RAW_ELEMENTS);
+        }
+        g_pclk_falling = false;
+    }
+
+    if (pattern_write_value(0x26AA, readback) != Infineon::MT9V034Capture::ControlError::NONE ||
+        readback != 0x26AA) {
+        rep.pat_b_readback = readback;
+    } else {
+        rep.pat_b_readback = readback;
+        g_pclk_falling = false;
+        if (run_rate_once(false, RAW_ELEMENTS, g_raw).complete) {
+            rep.pat_b_value_rise = raw_dominant(g_raw, RAW_ELEMENTS);
+        }
+        g_pclk_falling = true;
+        if (run_rate_once(false, RAW_ELEMENTS, g_raw).complete) {
+            rep.pat_b_value_fall = raw_dominant(g_raw, RAW_ELEMENTS);
+        }
+        g_pclk_falling = false;
+    }
+
+    /* Put R0x7F back and prove it, whatever the two pattern attempts did. */
+    (void)pattern_write_value(pretest, readback);
+    rep.pat_restore_readback = readback;
+
+    /*
+      Leave the scene capture in the buffer, on the falling edge, so what the
+      tool dumps is scene data rather than a pattern.
+     */
+    g_pclk_falling = true;
+    g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
+    g_pclk_falling = false;
+
 
     /*
       Signal check on the verified stream: mean and peak of the first capture,
@@ -1773,7 +1875,6 @@ void run_dma_rate_bench()
       register is read back every time so a write the sensor ignored cannot look
       like a dark scene.
      */
-    Infineon::MT9V034Capture::Report &rep = Infineon::MT9V034Capture::_report;
     raw_stats(g_raw, RAW_ELEMENTS, rep.raw_mean_short, rep.raw_max_short);
 
     uint16_t exposure = 0;
