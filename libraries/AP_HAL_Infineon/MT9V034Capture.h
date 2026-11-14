@@ -333,6 +333,22 @@ public:
         uint32_t raw_cycles;
         uint32_t raw_capacity;
         uint32_t raw_complete;
+        /*
+          Signal check. The verified 16384-sample stream was essentially constant
+          (8 distinct values, mean 0.1), which is a scene/exposure question, not a
+          transport one: the reference table programs exposure 400 and gain 32.
+          One more capture is taken with a longer exposure, the register is read
+          back both times and restored afterwards, and the mean and peak of both
+          streams are reported so "the data lines carry real pixels" is a
+          measurement.
+         */
+        uint32_t exposure_readback;
+        uint32_t exposure_long_readback;
+        uint32_t exposure_restored;
+        uint32_t raw_mean_short;
+        uint32_t raw_max_short;
+        uint32_t raw_mean_long;
+        uint32_t raw_max_long;
 
         /*
           Isolated trigger bench. With the camera route released, N software
@@ -371,7 +387,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 12;
+    static constexpr uint32_t report_version = 13;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

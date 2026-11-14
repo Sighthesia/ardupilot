@@ -1580,6 +1580,22 @@ RateResult g_rate_ram;
 RateResult g_rate_gpio;
 
 constexpr uint32_t RATE_ELEMENTS = 2048;
+/* A deliberately long exposure for the signal check; the reference value is 400. */
+constexpr uint16_t RAW_EXPOSURE_LONG = 0x2000;
+
+void raw_stats(const uint8_t *data, uint32_t count, uint32_t &mean, uint32_t &peak)
+{
+    uint32_t total = 0;
+    uint32_t max_value = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        total += data[i];
+        if (data[i] > max_value) {
+            max_value = data[i];
+        }
+    }
+    mean = count ? total / count : 0;
+    peak = max_value;
+}
 constexpr uint32_t RATE_GUARD = 64;
 constexpr uint8_t RATE_PREFILL = 0xEE;
 constexpr uint8_t RATE_GUARD_BYTE = 0x5A;
@@ -1750,6 +1766,38 @@ void run_dma_rate_bench()
       and the row period can be measured on it.
      */
     g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
+
+    /*
+      Signal check on the verified stream: mean and peak of the first capture,
+      then a longer exposure, a second capture, and the exposure put back. The
+      register is read back every time so a write the sensor ignored cannot look
+      like a dark scene.
+     */
+    Infineon::MT9V034Capture::Report &rep = Infineon::MT9V034Capture::_report;
+    raw_stats(g_raw, RAW_ELEMENTS, rep.raw_mean_short, rep.raw_max_short);
+
+    uint16_t exposure = 0;
+    if (sccb_read_reg16(REG_EXPOSURE, exposure) == Infineon::MT9V034Capture::ControlError::NONE) {
+        rep.exposure_readback = exposure;
+        (void)sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+        (void)sccb_write_reg16(REG_EXPOSURE, RAW_EXPOSURE_LONG);
+        uint16_t long_readback = 0;
+        (void)sccb_read_reg16(REG_EXPOSURE, long_readback);
+        (void)sccb_write_reg16(REG_UNLOCK, LOCK_KEY);
+        rep.exposure_long_readback = long_readback;
+
+        if (long_readback == RAW_EXPOSURE_LONG) {
+            g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
+            raw_stats(g_raw, RAW_ELEMENTS, rep.raw_mean_long, rep.raw_max_long);
+        }
+
+        (void)sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+        (void)sccb_write_reg16(REG_EXPOSURE, exposure);
+        uint16_t restored = 0;
+        (void)sccb_read_reg16(REG_EXPOSURE, restored);
+        (void)sccb_write_reg16(REG_UNLOCK, LOCK_KEY);
+        rep.exposure_restored = (restored == exposure) ? 1 : 0;
+    }
 }
 
 /* -------------------------------------------------- isolated trigger bench */

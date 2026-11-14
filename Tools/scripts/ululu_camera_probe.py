@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 12
+REPORT_VERSION = 13
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -59,11 +59,13 @@ FIELDS = [
     'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles', 'rate_ram_capacity',
     'rate_ram_complete', 'rate_ram_verified', 'rate_ram_guard_ok', 'rate_gpio_capacity',
     'rate_gpio_complete', 'raw_elements', 'raw_cycles', 'raw_capacity',
-    'raw_complete', 'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
-    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17',
-    'pulse_1d_pause', 'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed',
-    'pulse_counter_changed', 'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm',
-    'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
+    'raw_complete', 'exposure_readback', 'exposure_long_readback', 'exposure_restored',
+    'raw_mean_short', 'raw_max_short', 'raw_mean_long', 'raw_max_long',
+    'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl', 'pulse_1d_changed0',
+    'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17', 'pulse_1d_pause',
+    'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed', 'pulse_counter_changed',
+    'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm', 'raw_head0',
+    'raw_head1', 'raw_head2', 'raw_head3',
 ]
 
 STATUS = {
@@ -557,6 +559,18 @@ def main() -> int:
 
     print('raw capture: %u of capacity %u, complete %u, %u cycles'
           % (v['raw_elements'], v['raw_capacity'], v['raw_complete'], v['raw_cycles']))
+    print('signal: exposure read %u, mean %u peak %u; at exposure %u (read back %u)'
+          % (v['exposure_readback'], v['raw_mean_short'], v['raw_max_short'],
+             v['exposure_long_readback'], v['exposure_long_readback']))
+    print('        mean %u peak %u; exposure restored %u'
+          % (v['raw_mean_long'], v['raw_max_long'], v['exposure_restored']))
+    if v['raw_mean_long'] > v['raw_mean_short'] and v['raw_max_long'] > v['raw_max_short']:
+        print('  a longer exposure brightens the verified stream, so the data lines do')
+        print('  carry real pixels; the flat stream at exposure 400 is a light level,')
+        print('  not a transport fault.')
+    elif v['exposure_long_readback'] and v['raw_max_short'] <= 8:
+        print('  a longer exposure changed nothing measurable: either the sensor is not')
+        print('  exposing, or the scene is still dark enough to stay at the floor.')
     if args.raw_bin and v['raw_elements']:
         raw_base = raw_symbol()
         if raw_base is None:
