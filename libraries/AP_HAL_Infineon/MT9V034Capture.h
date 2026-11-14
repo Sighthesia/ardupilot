@@ -74,6 +74,17 @@
 #define HAL_MT9V034_BOOT_CAPTURE 0
 #endif
 
+/*
+  Bench-only sensor determinism run at boot: three captures with the sensor's
+  own test pattern (R0x7F) - a fixed byte, then each gray shade - analysed
+  against what the pattern must produce, then R0x7F restored to off and read
+  back. Default off. A flight build must never see it, because it replaces the
+  image with a generated one for the duration.
+ */
+#ifndef HAL_MT9V034_BOOT_TEST_PATTERN
+#define HAL_MT9V034_BOOT_TEST_PATTERN 0
+#endif
+
 class Infineon::MT9V034Capture {
 public:
     enum class Status : uint8_t {
@@ -95,7 +106,32 @@ public:
         BUS_STUCK,           // SDA or SCL did not idle high
         CHIP_ID,             // the 16-bit chip ID is not an MT9V034 value
         READBACK_MISMATCH,   // a window register read back as something else
+        DISABLED,            // camera compiled out: no SCCB path exists
     };
+
+    /*
+      R0x7F test pattern, from the register's bit layout (see
+      REG_TEST_PATTERN in the implementation). FIXED makes every pixel the
+      same byte, so the capture is known exactly per sample; the three GRAY
+      patterns make the value depend on one axis, so the row period and the
+      row boundary become visible in the data itself, with no instrument.
+     */
+    enum class TestPattern : uint8_t {
+        OFF = 0,
+        FIXED,           // USE_DATA: every pixel is fixed_value
+        GRAY_VERTICAL,
+        GRAY_HORIZONTAL,
+        GRAY_DIAGONAL,
+    };
+
+    /*
+      The byte a FIXED pattern must produce. R0x7F carries a 10-bit value;
+      0x155 is 0b0101010101, which is 0x55 whether the module drives the low
+      eight bits or the top eight, so a result other than 0x55 is evidence of
+      a bit-order or bit-drop fault rather than of the value chosen here.
+     */
+    static constexpr uint16_t fixed_pattern_value = 0x155;
+    static constexpr uint8_t fixed_pattern_byte = 0x55;
 
     /*
       Sensor timing model, derived from MT9V034 datasheet Table 4 and
@@ -198,11 +234,19 @@ public:
 
         /*
           Deterministic DMA self-test. The descriptor chain is rebuilt with a
-          RAM ramp as the source and the same PCLK trigger, so the captured
-          destination must be exactly 0,1,2,...255,0,1,...: a missed trigger
-          shows up as a skipped value at a known index, and a broken byte path
-          as a wrong value. It says nothing about the sensor - that is the
-          point, it is the control for "is the transport faithful".
+          RAM ramp as the source and the same PCLK trigger, so the destination
+          must be exactly 0,1,2,...255,0,1,...
+
+          What that does and does not prove, because an earlier revision of
+          this file claimed too much. The source is a RAM array, not the
+          sensor, and PCLK runs continuously, so the chain always finishes and
+          the ramp always arrives complete however many edges were lost on the
+          way: the array is a function of the element count, and a lost trigger
+          is made up by a later edge. All it establishes is that the chain
+          executed its 512 elements, terminated at the sentinel and copied the
+          bytes faithfully - not that one trigger per PCLK edge was delivered.
+          The per-edge question is answered by capture_pclk_hz against the
+          measured pixel clock, and by the row structure of a real capture.
          */
         uint32_t selftest_ok;          // 1 when every element matched
         uint32_t selftest_moved;       // elements the chain reported
@@ -210,10 +254,45 @@ public:
         uint32_t selftest_expected;
         uint32_t selftest_observed;
 
+        /*
+          Sensor-side determinism, from the R0x7F test pattern. Every field
+          here is a measurement of the captured bytes, never of the model.
+         */
+        uint32_t pattern_written;      // last value written to R0x7F
+        uint32_t pattern_readback;     // R0x7F as read back after that write
+        uint32_t pattern_restored;     // 1 when R0x7F read back as 0 after the run
+        uint32_t pattern_error;        // ControlError of the last R0x7F access
+
+        uint32_t fixed_captured;       // 1 when the FIXED capture completed
+        uint32_t fixed_mismatches;     // frame bytes that are not fixed_pattern_byte
+        uint32_t fixed_first_bad;      // index of the first, 0xffffffff when none
+        uint32_t fixed_observed;       // byte at fixed_first_bad
+        uint32_t fixed_gap;            // smallest distance between two mismatch
+                                       // runs: the blanking leak period, 0 when
+                                       // fewer than two runs were seen
+
+        uint32_t gray_v_captured;
+        uint32_t gray_h_captured;
+        uint32_t pattern_last;         // TestPattern value in the buffer now
+
+        /*
+          Completion time against an independent reference. capture_pclk_hz is
+          chain_pclk divided by the DWT cycle count from arming to the
+          terminal descriptor, so it is the rate the chain actually consumed
+          edges at; a value below pclk_hz is a trigger shortfall. Its
+          resolution is bounded by the arm latency, which is not measured, so
+          it detects a systematic loss of roughly a thousand ppm and up, not
+          a single lost edge. For the absolute answer, measure the row period
+          in a captured pattern: Tools/scripts/ululu_camera_probe.py recovers
+          it from the shade captures and reports it against row_pclk.
+         */
+        uint32_t capture_pclk_hz;
+        uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
+
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 4;
+    static constexpr uint32_t report_version = 5;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;
@@ -245,6 +324,23 @@ public:
       Safe to call repeatedly; only the call itself starts a capture.
      */
     static Status capture(uint32_t timeout_us);
+
+    /*
+      Write R0x7F, read it back and report the ControlError of that access.
+      readback is the register as it reads after the write, so a sensor that
+      accepts a write and discards it cannot look like success. TestPattern::OFF
+      writes zero. The window registers are not touched.
+     */
+    static ControlError set_test_pattern(TestPattern pattern, uint16_t &readback);
+
+    /*
+      Bench-only: capture with FIXED, GRAY_VERTICAL and GRAY_HORIZONTAL, then
+      restore R0x7F and read it back. Each capture is bounded by the caller's
+      timeout and the results land in the pattern_* report fields. It requires
+      a successful bring-up; with none it records nothing and returns. This is
+      what HAL_MT9V034_BOOT_TEST_PATTERN runs.
+     */
+    static void run_pattern_bench(uint32_t timeout_us);
 
     static const Report &report();
     static Status status();

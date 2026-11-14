@@ -134,19 +134,55 @@ constexpr uint8_t SCCB_ADDR_7BIT = 0x5C;
 constexpr uint32_t SCCB_HALF_PERIOD_US = 5;
 constexpr uint8_t SCCB_BUS_READY_RETRIES = 10;
 
-/* MT9V034 register addresses, from the datasheet register table. */
+/*
+  MT9V034 register addresses, from datasheet Table 7. 0x01 is Column Start and
+  0x02 is Row Start; an earlier revision had those two names exchanged, which
+  happened to write the same value to both registers and so never showed up on
+  the board, but it would have inverted any window offset added later.
+ */
 constexpr uint8_t REG_CHIP_VERSION = 0x00;
-constexpr uint8_t REG_ROW_START = 0x01;
-constexpr uint8_t REG_COL_START = 0x02;
-constexpr uint8_t REG_ROW_SIZE = 0x03;
-constexpr uint8_t REG_COL_SIZE = 0x04;
+constexpr uint8_t REG_COLUMN_START = 0x01;
+constexpr uint8_t REG_ROW_START = 0x02;
+constexpr uint8_t REG_WINDOW_HEIGHT = 0x03;
+constexpr uint8_t REG_WINDOW_WIDTH = 0x04;
 constexpr uint8_t REG_HORIZ_BLANK = 0x05;
 constexpr uint8_t REG_VERT_BLANK = 0x06;
 constexpr uint8_t REG_CHIP_CONTROL = 0x07;
 constexpr uint8_t REG_SOFT_RESET = 0x0C;
 constexpr uint8_t REG_READ_MODE = 0x0D;
+constexpr uint8_t REG_TEST_PATTERN = 0x7F;
 constexpr uint8_t REG_LOW_BYTE = 0xF0;   // module's second data byte register
 constexpr uint8_t REG_UNLOCK = 0xFE;     // module unlock command
+
+/*
+  R0x7F test pattern. The bit layout is not in this datasheet (its register
+  reference is a separate document), so it is taken from two independent
+  mature drivers that both drive this part and agree exactly:
+
+    Linux drivers/media/i2c/mt9v032.c, which lists the MT9V034 (0x1324) model
+    https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/media/i2c/mt9v032.c
+    OpenMV drivers/sensors/mt9v0xx.{c,h} (MIT)
+    https://github.com/openmv/openmv/blob/master/drivers/sensors/mt9v0xx.h
+
+    [9:0]    data      fixed value for the data pattern
+    [10]     USE_DATA  output data instead of a generated gray shade
+    [12:11]  gray      0 none, 1 vertical, 2 horizontal, 3 diagonal shade
+    [13]     ENABLE    enable the test pattern instead of the pixel array
+    [14]     FLIP      reverses the fixed pattern's order
+
+  Linux writes the shade patterns as GRAY_x | ENABLE and the fixed pattern as
+  data | USE_DATA | ENABLE, and OpenMV writes GRAY_VERTICAL | ENABLE after
+  clearing ENABLE and the gray field. FLIP is deliberately not set here: both
+  drivers use it only to reverse the fixed pattern, and what it does to an
+  8-bit mono output is not documented, so the capture is checked for the plain
+  value and anything else - including an inversion - is reported as measured.
+ */
+constexpr uint16_t TP_DATA_MASK = 0x03FF;
+constexpr uint16_t TP_USE_DATA = 1 << 10;
+constexpr uint16_t TP_GRAY_VERTICAL = 1 << 11;
+constexpr uint16_t TP_GRAY_HORIZONTAL = 2 << 11;
+constexpr uint16_t TP_GRAY_DIAGONAL = 3 << 11;
+constexpr uint16_t TP_ENABLE = 1 << 13;
 
 constexpr uint16_t UNLOCK_KEY = 0xBEEF;
 constexpr uint16_t LOCK_KEY = 0xDEAF;
@@ -162,7 +198,11 @@ constexpr uint16_t LOCK_KEY = 0xDEAF;
   with row binning off R0x03 *is* the output row count.
 
   R0x0D = 0x0008 is column bin 4 only: bit2 column bin 2, bit3 column bin 4,
-  bit0/bit1 row bin 2/4 stay 0, bits 4..7 (flips, dark rows/columns) stay 0.
+  bit0/bit1 row bin 2/4 stay 0, bits 4..7 (row/column flip, dark rows at
+  bit7, dark columns at bit6) stay 0. Both the Linux and the OpenMV driver
+  give the dark markers that way round; an earlier bench run set bit7 calling
+  it "show dark columns", which is dark *rows*, and that is why it produced
+  one band instead of a per-row marker.
 
   Column bin 4 is kept because it is what brings PIXCLK down to 6.67 MHz, and
   6.67 M transfers/s is already close to the ~8.33 M/s a P-DMA channel manages
@@ -1195,10 +1235,10 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
         uint8_t reg;
         uint16_t value;
     } writes[] = {
-        { REG_COL_START, 1 },
+        { REG_COLUMN_START, 1 },
         { REG_ROW_START, 1 },
-        { REG_COL_SIZE, WINDOW_COLS },
-        { REG_ROW_SIZE, WINDOW_ROWS },
+        { REG_WINDOW_WIDTH, WINDOW_COLS },
+        { REG_WINDOW_HEIGHT, WINDOW_ROWS },
         { REG_HORIZ_BLANK, HBLANK_MASTER },
         { REG_VERT_BLANK, VBLANK_ROWS },
         /* Read mode last: it changes the pixel clock and the readout. */
@@ -1229,8 +1269,8 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
         uint8_t reg;
         uint16_t *value;
     } reads[] = {
-        { REG_COL_SIZE, &cols },
-        { REG_ROW_SIZE, &rows },
+        { REG_WINDOW_WIDTH, &cols },
+        { REG_WINDOW_HEIGHT, &rows },
         { REG_HORIZ_BLANK, &hblank },
         { REG_VERT_BLANK, &vblank },
         { REG_READ_MODE, &read_mode },
@@ -1258,6 +1298,73 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
 
     r.sensor_configured = 1;
     return Infineon::MT9V034Capture::ControlError::NONE;
+}
+
+/*
+  The R0x7F value for each pattern. OFF is a literal zero rather than a masked
+  read, so restoring the sensor cannot leave an earlier pattern's bits behind.
+ */
+uint16_t pattern_register_value(Infineon::MT9V034Capture::TestPattern pattern)
+{
+    using Infineon::MT9V034Capture;
+    switch (pattern) {
+    case MT9V034Capture::TestPattern::FIXED:
+        return uint16_t((MT9V034Capture::fixed_pattern_value & TP_DATA_MASK)
+                        | TP_USE_DATA | TP_ENABLE);
+    case MT9V034Capture::TestPattern::GRAY_VERTICAL:
+        return uint16_t(TP_GRAY_VERTICAL | TP_ENABLE);
+    case MT9V034Capture::TestPattern::GRAY_HORIZONTAL:
+        return uint16_t(TP_GRAY_HORIZONTAL | TP_ENABLE);
+    case MT9V034Capture::TestPattern::GRAY_DIAGONAL:
+        return uint16_t(TP_GRAY_DIAGONAL | TP_ENABLE);
+    case MT9V034Capture::TestPattern::OFF:
+        break;
+    }
+    return 0;
+}
+
+/*
+  Program R0x7F and read it back. The unlock is repeated here because the
+  provisioning block ends by relocking the read-mode registers, and SCCB has no
+  other way to tell an accepted write from one the sensor dropped: only the
+  read-back does.
+ */
+Infineon::MT9V034Capture::ControlError sensor_test_pattern(
+    Infineon::MT9V034Capture::TestPattern pattern, uint16_t &readback)
+{
+    using Infineon::MT9V034Capture;
+    const uint16_t value = pattern_register_value(pattern);
+
+    auto err = sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
+    if (err != MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_UNLOCK;
+        return err;
+    }
+    err = sccb_write_reg16(REG_TEST_PATTERN, value);
+    if (err != MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_TEST_PATTERN;
+        return err;
+    }
+    err = sccb_read_reg16(REG_TEST_PATTERN, readback);
+    if (err != MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_TEST_PATTERN;
+        return err;
+    }
+    err = sccb_write_reg16(REG_UNLOCK, LOCK_KEY);
+    if (err != MT9V034Capture::ControlError::NONE) {
+        g_control_failed_reg = REG_UNLOCK;
+        return err;
+    }
+
+    MT9V034Capture::Report &r = MT9V034Capture::_report;
+    r.pattern_written = value;
+    r.pattern_readback = readback;
+    if (readback != value) {
+        r.pattern_error = uint32_t(MT9V034Capture::ControlError::READBACK_MISMATCH);
+        return MT9V034Capture::ControlError::READBACK_MISMATCH;
+    }
+    r.pattern_error = uint32_t(MT9V034Capture::ControlError::NONE);
+    return MT9V034Capture::ControlError::NONE;
 }
 
 /* --------------------------------------------------------------- capture */
@@ -1347,8 +1454,12 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
     while (!g_dma_done) {
         /* The channel clears its own ENABLED bit and its descriptor pointer at
            the sentinel, so this is the completion condition even when the
-           channel interrupt does not arrive. */
+           channel interrupt does not arrive. The elapsed cycle count is taken
+           here, not only in the handler: on this board the handler never
+           fires, and without a timestamp the completion rate cannot be
+           compared against the independently measured pixel clock. */
         if (!channel_enabled() && DW0->CH_STRUCT[DW_CHANNEL].CH_CURR_PTR == 0) {
+            g_capture_cycles = cycles_now() - g_capture_start_cycles;
             g_dma_done = true;
             break;
         }
@@ -1413,6 +1524,24 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
     r.fv_period_cycles = g_fv_period_cycles;
 
     /*
+      Completion rate against the DWT cycle counter, which is an independent
+      time base from the counter that produces the triggers. chain_pclk edges
+      over the measured arm-to-completion time is the rate the chain consumed
+      them at; below pclk_hz means triggers were lost. Arming latency is inside
+      the measured interval and is not subtracted, so this bounds a systematic
+      shortfall (thousands of ppm) and cannot resolve one edge of 37914.
+     */
+    if (g_capture_cycles != 0) {
+        const uint64_t rate = (uint64_t(g_model.chain_pclk) * SystemCoreClock) / g_capture_cycles;
+        r.capture_pclk_hz = uint32_t(rate);
+        if (g_pclk_hz != 0) {
+            const int64_t ppm = ((int64_t(rate) - int64_t(g_pclk_hz)) * 1000000LL)
+                              / int64_t(g_pclk_hz);
+            r.capture_rate_ppm = uint32_t(int32_t(ppm));
+        }
+    }
+
+    /*
       Frame period, expressed in PCLK edges, against the model. This is a
       diagnostic only: it can say the sensor is not running the programmed
       window, but it cannot say whether the DMA dropped a trigger or whether
@@ -1433,6 +1562,117 @@ Infineon::MT9V034Capture::Status capture_once(uint32_t timeout_us)
 
     return complete ? Infineon::MT9V034Capture::Status::RAW_UNVERIFIED
                     : Infineon::MT9V034Capture::Status::CAPTURE_TIMEOUT;
+}
+
+/* ------------------------------------------------ sensor determinism */
+
+/*
+  Compare a capture taken with the FIXED pattern against the one byte it must
+  contain. A byte that is not that value is a fault in the data path, in the
+  crop, or in the sensor's own output; the position says which. A mismatch in
+  an unbroken run at every row period means the chain is reaching blanking, so
+  the run spacing is reported as fixed_gap, which is the row period measured a
+  second and completely different way from the shade captures.
+ */
+void analyse_fixed(const uint8_t *data, uint32_t &mismatches, uint32_t &first_bad,
+                   uint32_t &observed, uint32_t &gap)
+{
+    const uint32_t len = Infineon::MT9V034Capture::frame_buffer_size;
+    const uint8_t want = Infineon::MT9V034Capture::fixed_pattern_byte;
+
+    mismatches = 0;
+    first_bad = 0xFFFFFFFFUL;
+    observed = 0;
+    gap = 0;
+
+    uint32_t previous_run = 0;
+    bool have_previous_run = false;
+    bool in_run = false;
+
+    for (uint32_t i = 0; i < len; i++) {
+        if (data[i] == want) {
+            in_run = false;
+            continue;
+        }
+        if (mismatches == 0) {
+            first_bad = i;
+            observed = data[i];
+        }
+        mismatches++;
+        if (!in_run) {
+            if (have_previous_run) {
+                const uint32_t distance = i - previous_run;
+                if (gap == 0 || distance < gap) {
+                    gap = distance;
+                }
+            }
+            previous_run = i;
+            have_previous_run = true;
+            in_run = true;
+        }
+    }
+}
+
+/*
+  Bench-only sensor determinism run: fixed byte, then each shade, each
+  captured, then R0x7F restored and read back. Every step is bounded and a step
+  that fails leaves its own fields at zero, so a partial result cannot look
+  like a complete one.
+
+  What the firmware decides is only the FIXED pattern, where the expected value
+  of every sample is known exactly. It does not interpret the shades: what a
+  shade's gradient looks like is not documented, so turning those bytes into a
+  row period is done on the captured data by Tools/scripts/ululu_camera_probe.py
+  where it can be inspected, rather than by a guess compiled in here.
+ */
+void pattern_bench(uint32_t timeout_us)
+{
+    using Infineon::MT9V034Capture;
+    if (!g_bringup_ok) {
+        return;
+    }
+
+    const struct {
+        MT9V034Capture::TestPattern pattern;
+    } sequence[] = {
+        { MT9V034Capture::TestPattern::FIXED },
+        { MT9V034Capture::TestPattern::GRAY_VERTICAL },
+        { MT9V034Capture::TestPattern::GRAY_HORIZONTAL },
+    };
+
+    MT9V034Capture::Report &r = MT9V034Capture::_report;
+
+    for (const auto &step : sequence) {
+        uint16_t readback = 0;
+        if (sensor_test_pattern(step.pattern, readback) != MT9V034Capture::ControlError::NONE) {
+            continue;
+        }
+        if (capture_once(timeout_us) != MT9V034Capture::Status::RAW_UNVERIFIED) {
+            continue;
+        }
+        const uint8_t *data = g_image;
+        r.pattern_last = uint32_t(step.pattern);
+        switch (step.pattern) {
+        case MT9V034Capture::TestPattern::FIXED:
+            r.fixed_captured = 1;
+            analyse_fixed(data, r.fixed_mismatches, r.fixed_first_bad,
+                          r.fixed_observed, r.fixed_gap);
+            break;
+        case MT9V034Capture::TestPattern::GRAY_VERTICAL:
+            r.gray_v_captured = 1;
+            break;
+        case MT9V034Capture::TestPattern::GRAY_HORIZONTAL:
+            r.gray_h_captured = 1;
+            break;
+        case MT9V034Capture::TestPattern::GRAY_DIAGONAL:
+        case MT9V034Capture::TestPattern::OFF:
+            break;
+        }
+    }
+
+    uint16_t readback = 0;
+    const auto err = sensor_test_pattern(MT9V034Capture::TestPattern::OFF, readback);
+    r.pattern_restored = (err == MT9V034Capture::ControlError::NONE && readback == 0) ? 1 : 0;
 }
 
 /*
@@ -1554,6 +1794,17 @@ Infineon::MT9V034Capture::Status Infineon::MT9V034Capture::capture(uint32_t time
     return s;
 }
 
+Infineon::MT9V034Capture::ControlError Infineon::MT9V034Capture::set_test_pattern(
+    TestPattern pattern, uint16_t &readback)
+{
+    return sensor_test_pattern(pattern, readback);
+}
+
+void Infineon::MT9V034Capture::run_pattern_bench(uint32_t timeout_us)
+{
+    pattern_bench(timeout_us);
+}
+
 const uint8_t *Infineon::MT9V034Capture::raw_data(uint32_t &bytes_moved)
 {
     bytes_moved = g_bytes_moved;
@@ -1603,6 +1854,20 @@ void Infineon::MT9V034Capture::run_probe()
     g_selftest.mismatch = 0xFFFFFFFFUL;
     g_selftest.expected = 0;
     g_selftest.observed = 0;
+    r.pattern_written = 0;
+    r.pattern_readback = 0;
+    r.pattern_restored = 0;
+    r.pattern_error = uint32_t(ControlError::NONE);
+    r.fixed_captured = 0;
+    r.fixed_mismatches = 0;
+    r.fixed_first_bad = 0xFFFFFFFFUL;
+    r.fixed_observed = 0;
+    r.fixed_gap = 0;
+    r.gray_v_captured = 0;
+    r.gray_h_captured = 0;
+    r.capture_pclk_hz = 0;
+    r.capture_rate_ppm = 0;
+    r.pattern_last = 0;
 
     r.window_cols = g_model.window_cols;
     r.window_rows = g_model.window_rows;
@@ -1648,6 +1913,7 @@ void Infineon::MT9V034Capture::run_probe()
     r.sccb_attempts = g_sccb_attempts;
     r.sccb_failures = g_sccb_failures;
 
+
     if (!g_bringup_ok) {
         r.status = uint32_t(Status::NO_CONTROL);
     } else {
@@ -1657,6 +1923,17 @@ void Infineon::MT9V034Capture::run_probe()
         r.status = uint32_t(Status::NO_SYNC);
 #endif
     }
+
+#if HAL_MT9V034_BOOT_TEST_PATTERN
+    /*
+      After the scene capture, deliberately: the last thing the sensor is told
+      to send is the test pattern, so the buffer left behind is one whose
+      expected content is known and pattern_last names which pattern it is.
+      R0x7F is restored and read back at the end of the run, so the next capture
+      is a real one and the report says whether that restore took.
+     */
+    pattern_bench(CAPTURE_TIMEOUT_US);
+#endif
 
     r.fv_edges = g_fv_edges;
     r.fv_period_cycles = g_fv_period_cycles;
@@ -1714,11 +1991,25 @@ uint32_t Infineon::MT9V034Capture::copy_raw(uint8_t *dest, uint32_t max_len)
     return 0;
 }
 
+Infineon::MT9V034Capture::ControlError Infineon::MT9V034Capture::set_test_pattern(
+    TestPattern pattern, uint16_t &readback)
+{
+    (void)pattern;
+    readback = 0;
+    return ControlError::DISABLED;
+}
+
+void Infineon::MT9V034Capture::run_pattern_bench(uint32_t timeout_us)
+{
+    (void)timeout_us;
+}
+
 void Infineon::MT9V034Capture::run_probe()
 {
     memset(&_report, 0, sizeof(_report));
     _report.version = report_version;
     _report.status = uint32_t(Status::DISABLED);
+    _report.control_error = uint32_t(ControlError::DISABLED);
 }
 
 #endif  // HAL_MT9V034_CAPTURE_ENABLED
