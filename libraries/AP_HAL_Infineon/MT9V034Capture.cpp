@@ -949,7 +949,19 @@ bool build_chain()
 {
     g_descriptor_count = 0;
 
-    g_descriptor_cfg.retrigger = CY_DMA_RETRIG_IM;
+    /*
+      WAIT_FOR_REACT, not RETRIG_IM.
+
+      Measured on the isolated pulse bench: with RETRIG_IM (wait_for_deact = 0)
+      a *held* trigger line re-triggers the channel continuously, so the two
+      rate benches moved 2048 and 16384 elements in 57 us and 87 us - far faster
+      than any trigger source on this board can supply - and the raw buffer was
+      99.8 percent zeros. Requiring the trigger to be de-asserted before the
+      next element makes one pulse move exactly one element whether or not the
+      line is left asserted between pulses, which is the property the frame crop
+      depends on.
+     */
+    g_descriptor_cfg.retrigger = CY_DMA_WAIT_FOR_REACT;
     /*
       Every descriptor's completion event is the end of the whole chain, so
       no per-element or per-descriptor interrupt can fire; only the sentinel
