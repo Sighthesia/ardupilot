@@ -1638,6 +1638,12 @@ void analyse_fixed(const uint8_t *data, uint32_t &mismatches, uint32_t &first_ba
   shade's gradient looks like is not documented, so turning those bytes into a
   row period is done on the captured data by Tools/scripts/ululu_camera_probe.py
   where it can be inspected, rather than by a guess compiled in here.
+
+  A read-back mismatch is recorded and the capture still runs. Measured on this
+  module R0x7F reads back as a constant (0x2000) whatever is written, so the
+  register echo alone cannot decide whether the pattern reached the pixels;
+  the captured bytes can, and skipping the capture would throw that away. Only
+  a failed SCCB transfer skips the step, since then nothing was written.
  */
 void pattern_bench(uint32_t timeout_us)
 {
@@ -1656,9 +1662,25 @@ void pattern_bench(uint32_t timeout_us)
 
     MT9V034Capture::Report &r = MT9V034Capture::_report;
 
+    /*
+      The FIXED step's write and read-back are the ones worth keeping: it is
+      the only step whose produced byte is known. Snapshot them before the
+      later steps and the restore overwrite the same report fields.
+     */
+    uint32_t fixed_written = 0;
+    uint32_t fixed_readback = 0;
+    uint32_t fixed_error = 0;
+
     for (const auto &step : sequence) {
         uint16_t readback = 0;
-        if (sensor_test_pattern(step.pattern, readback) != MT9V034Capture::ControlError::NONE) {
+        const auto pattern_err = sensor_test_pattern(step.pattern, readback);
+        if (step.pattern == MT9V034Capture::TestPattern::FIXED) {
+            fixed_written = r.pattern_written;
+            fixed_readback = r.pattern_readback;
+            fixed_error = r.pattern_error;
+        }
+        if (pattern_err != MT9V034Capture::ControlError::NONE &&
+            pattern_err != MT9V034Capture::ControlError::READBACK_MISMATCH) {
             continue;
         }
         if (capture_once(timeout_us) != MT9V034Capture::Status::RAW_UNVERIFIED) {
@@ -1686,7 +1708,11 @@ void pattern_bench(uint32_t timeout_us)
 
     uint16_t readback = 0;
     const auto err = sensor_test_pattern(MT9V034Capture::TestPattern::OFF, readback);
+    r.pattern_restore_readback = readback;
     r.pattern_restored = (err == MT9V034Capture::ControlError::NONE && readback == 0) ? 1 : 0;
+    r.pattern_written = fixed_written;
+    r.pattern_readback = fixed_readback;
+    r.pattern_error = fixed_error;
 }
 
 /*
@@ -1872,6 +1898,7 @@ void Infineon::MT9V034Capture::run_probe()
     r.pattern_readback = 0;
     r.pattern_restored = 0;
     r.pattern_error = uint32_t(ControlError::NONE);
+    r.pattern_restore_readback = 0;
     r.fixed_captured = 0;
     r.fixed_mismatches = 0;
     r.fixed_first_bad = 0xFFFFFFFFUL;

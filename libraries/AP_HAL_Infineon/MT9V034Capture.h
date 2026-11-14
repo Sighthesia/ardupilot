@@ -257,11 +257,19 @@ public:
         /*
           Sensor-side determinism, from the R0x7F test pattern. Every field
           here is a measurement of the captured bytes, never of the model.
+
+          pattern_written/readback/error describe the FIXED step, not the
+          last access of the run: the restore happens afterwards and would
+          otherwise overwrite the only access whose produced bytes are known.
+          The two read-backs together also say whether the register echoes at
+          all - a sensor that answers every value with one constant reads the
+          same in both fields.
          */
-        uint32_t pattern_written;      // last value written to R0x7F
+        uint32_t pattern_written;      // value written to R0x7F for FIXED
         uint32_t pattern_readback;     // R0x7F as read back after that write
         uint32_t pattern_restored;     // 1 when R0x7F read back as 0 after the run
-        uint32_t pattern_error;        // ControlError of the last R0x7F access
+        uint32_t pattern_error;        // ControlError of the FIXED R0x7F access
+        uint32_t pattern_restore_readback;  // R0x7F as read back after the restore
 
         uint32_t fixed_captured;       // 1 when the FIXED capture completed
         uint32_t fixed_mismatches;     // frame bytes that are not fixed_pattern_byte
@@ -292,7 +300,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 5;
+    static constexpr uint32_t report_version = 6;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;
@@ -339,6 +347,11 @@ public:
       timeout and the results land in the pattern_* report fields. It requires
       a successful bring-up; with none it records nothing and returns. This is
       what HAL_MT9V034_BOOT_TEST_PATTERN runs.
+
+      A read-back mismatch does not stop a step: the register echo and the
+      pixels the sensor produces are two separate measurements, and a sensor
+      that does not echo R0x7F can still act on it. Only an SCCB transfer that
+      failed outright skips the step, because then nothing was programmed.
      */
     static void run_pattern_bench(uint32_t timeout_us);
 

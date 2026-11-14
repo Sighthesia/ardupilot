@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 5
+REPORT_VERSION = 6
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -53,6 +53,7 @@ FIELDS = [
     'selftest_ok', 'selftest_moved', 'selftest_mismatch',
     'selftest_expected', 'selftest_observed',
     'pattern_written', 'pattern_readback', 'pattern_restored', 'pattern_error',
+    'pattern_restore_readback',
     'fixed_captured', 'fixed_mismatches', 'fixed_first_bad', 'fixed_observed',
     'fixed_gap',
     'gray_v_captured', 'gray_h_captured', 'pattern_last',
@@ -332,12 +333,21 @@ def main() -> int:
         print('  one transfer, only that the chain needed its 512 transfers. For the')
         print('  per-edge question read capture_rate_ppm and the shade row period.')
 
-    print('pattern: written=0x%04x readback=0x%04x restored=%u error=%s'
+    print('pattern: written=0x%04x readback=0x%04x restored=%u (readback 0x%04x)'
+          ' error=%s'
           % (v['pattern_written'], v['pattern_readback'], v['pattern_restored'],
-             CONTROL_ERROR.get(v['pattern_error'], '?')))
-    if v['pattern_written'] or v['pattern_readback']:
-        print('  R0x7F was NOT left off: the sensor may still be outputting a test')
-        print('  pattern, so any image from this run is generated, not scene.')
+             v['pattern_restore_readback'], CONTROL_ERROR.get(v['pattern_error'], '?')))
+    print('  written/readback/error describe the FIXED step; the restore has its own')
+    print('  read-back above, so an echo that returns one constant shows up as the')
+    print('  same number twice whatever was written.')
+    if v['pattern_error'] == 4:
+        print('  R0x7F did not read back what was written. That alone does not say the')
+        print('  write was dropped: fixed_mismatches below is what decides whether the')
+        print('  pattern reached the pixels.')
+    if not v['pattern_restored']:
+        print('  R0x7F did not read back as 0 after the run: the sensor may still be')
+        print('  outputting a test pattern, so any image from this run is generated,')
+        print('  not scene.')
     print('  fixed: captured=%u mismatches=%u first_bad=%s observed=0x%02x gap=%u'
           % (v['fixed_captured'], v['fixed_mismatches'],
              'none' if v['fixed_first_bad'] == 0xffffffff else str(v['fixed_first_bad']),
