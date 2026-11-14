@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 4
+REPORT_VERSION = 5
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -52,6 +52,11 @@ FIELDS = [
     'gpio_prt6_cfg', 'gpio_prt18_cfg',
     'selftest_ok', 'selftest_moved', 'selftest_mismatch',
     'selftest_expected', 'selftest_observed',
+    'pattern_written', 'pattern_readback', 'pattern_restored', 'pattern_error',
+    'fixed_captured', 'fixed_mismatches', 'fixed_first_bad', 'fixed_observed',
+    'fixed_gap',
+    'gray_v_captured', 'gray_h_captured', 'pattern_last',
+    'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
 
@@ -68,8 +73,8 @@ CONTROL_ERROR = {
     1: 'NO_ACK',
     2: 'BUS_STUCK',
     3: 'CHIP_ID',
-    4: 'WRITE_FAILED',
-    5: 'READBACK_MISMATCH',
+    4: 'READBACK_MISMATCH',
+    5: 'DISABLED',
 }
 
 DMA_CAUSE = {
@@ -135,6 +140,68 @@ def signed(value):
     return struct.unpack('<i', struct.pack('<I', value))[0]
 
 
+def row_structure(body):
+    """Row structure of a captured pattern, from the bytes alone.
+
+    A gray shade is flat along one axis or ramps along it, so in either case a
+    row boundary is a step that stands out from the steps inside a row. Keeping
+    the positions of steps at least three times the median step leaves the row
+    boundaries and drops both the gradient between them and sensor noise, so
+    the most common spacing between consecutive kept positions is the row
+    period, and the first of them is where a row boundary falls in the buffer:
+    the crop offset the descriptor chain has.
+
+    Returns (first boundary, spacing, boundaries). Spacing is 0 when there is no
+    usable period - a flat buffer, noise, or a single anomaly - which is a
+    result, not a failure: it says the bytes carry no row structure to read.
+    """
+    count = len(body)
+    steps = [abs(body[i] - body[i - 1]) for i in range(1, count)]
+    if not steps:
+        return 0, 0, 0
+    ordered = sorted(steps)
+    median = ordered[len(ordered) // 2]
+    threshold = max(3, 3 * median)
+    positions = [i + 1 for i, step in enumerate(steps) if step >= threshold]
+    first = positions[0] if positions else 0
+
+    # A shade has one boundary per row, so a few dozen positions in a frame.
+    # Thousands of them is noise: report the count and no period.
+    if len(positions) < 3 or len(positions) > count // 16:
+        return first, 0, len(positions)
+
+    counts = {}
+    for a, b in zip(positions, positions[1:]):
+        counts[b - a] = counts.get(b - a, 0) + 1
+    spacing, repeats = max(counts.items(), key=lambda item: item[1])
+    if repeats < 2 or spacing <= 2:
+        return first, 0, len(positions)
+    return first, spacing, len(positions)
+
+
+def dump_pattern(v, image_base, path, probe):
+    """Save the patterned buffer and report its row structure."""
+    if image_base is None:
+        raise SystemExit('image symbol not found, cannot dump the pattern')
+    if v['dma_bytes_moved'] != FRAME_BYTES or not v['dma_complete']:
+        print('  refusing to dump the pattern: bytes_moved=%u dma_complete=%u'
+              % (v['dma_bytes_moved'], v['dma_complete']))
+        return
+    body = read_bytes(image_base, FRAME_BYTES, probe)
+    write_pgm(path, body, 'PATTERN %u' % v['pattern_last'])
+    first_change, spacing, changes = row_structure(body)
+    print('  row structure: first change at %u, spacing %u, %u changes'
+          % (first_change, spacing, changes))
+    if spacing == 1:
+        print('    a change at every sample: this is not a shade, so the bytes')
+        print('    carry no row structure and the crop cannot be read off them.')
+    elif spacing:
+        print('    model row period is %u samples; a different spacing means the')
+        print('    sensor is not reading out the window that was programmed.')
+        print('    first change %u is the row boundary the chain did not expect.'
+              % first_change)
+
+
 def write_pgm(path, body, status_name):
     header = ('P5\n'
               '# MT9V034Capture %s: RAW SAMPLES, NOT A VERIFIED IMAGE\n'
@@ -155,6 +222,8 @@ def main() -> int:
     parser.add_argument('--probe', default=PROBE, help='pyocd probe uid')
     parser.add_argument('--pgm', default=None,
                         help='write the raw DMA buffer as a PGM (never a verified image)')
+    parser.add_argument('--pattern-pgm', default=None,
+                        help='write the patterned buffer as a PGM and report its row structure')
     args = parser.parse_args()
 
     base, image_base = symbols()
@@ -211,8 +280,8 @@ def main() -> int:
     print('pclk: %u Hz (%u counts in 2 ms), count_sel=%u, divider=%u'
           % (v['pclk_hz'], v['pclk_counts'], v['count_sel'], v['divider_index']))
     if v['pclk_hz'] == 0:
-        print('  No PCLK edges reached counter 6: either the sensor is not')
-        print('  streaming or P6.5 select 10 does not feed the counter.')
+        print('  No PCLK edges reached the counter: either the sensor is not')
+        print('  streaming or P6.5 select 10 does not feed it.')
 
     print('frames: seq=%u fv_edges=%u fv_period=%u cycles'
           % (v['seq'], v['fv_edges'], v['fv_period_cycles']))
@@ -243,9 +312,9 @@ def main() -> int:
     if (v['trigmux_status'] & 0xFF) != 0:
         print('  The PCLK to P-DMA route did not connect, so no frame can complete.')
     if (v['hsiom_prt6_sel1'] & 0x1F00) != (10 << 8):
-        print('  HSIOM PRT6 PORT_SEL1 IO5_SEL is not 10: P6.5 is not on counter 6.')
+        print('  HSIOM PRT6 PORT_SEL1 IO5_SEL is not 10: P6.5 is not on tcpwm[0].tr_one_cnt_in[6].')
     if ((v['hsiom_prt6_sel1'] >> 16) & 0x1F) != 11:
-        print('  HSIOM PRT6 PORT_SEL1 IO6_SEL is not 11: P6.6 is not on counter 7.')
+        print('  HSIOM PRT6 PORT_SEL1 IO6_SEL is not 11: P6.6 is not on tcpwm[0].tr_one_cnt_in[7].')
     if v['gpio_prt18_cfg'] != 0x88888888:
         print('  PRT18 CFG is not all-HIGHZ (0x88888888); at least one data pin is')
         print('  not a digital input and the byte read will be wrong.')
@@ -257,6 +326,45 @@ def main() -> int:
     if not v['selftest_ok']:
         print('  The RAM ramp did not arrive intact, so the transport itself is not')
         print('  faithful and no statement about the sensor data is possible.')
+    elif v['selftest_ok']:
+        print('  This proves element count and byte fidelity only. A RAM source is')
+        print('  not the sensor: it cannot show that every PCLK edge produced exactly')
+        print('  one transfer, only that the chain needed its 512 transfers. For the')
+        print('  per-edge question read capture_rate_ppm and the shade row period.')
+
+    print('pattern: written=0x%04x readback=0x%04x restored=%u error=%s'
+          % (v['pattern_written'], v['pattern_readback'], v['pattern_restored'],
+             CONTROL_ERROR.get(v['pattern_error'], '?')))
+    if v['pattern_written'] or v['pattern_readback']:
+        print('  R0x7F was NOT left off: the sensor may still be outputting a test')
+        print('  pattern, so any image from this run is generated, not scene.')
+    print('  fixed: captured=%u mismatches=%u first_bad=%s observed=0x%02x gap=%u'
+          % (v['fixed_captured'], v['fixed_mismatches'],
+             'none' if v['fixed_first_bad'] == 0xffffffff else str(v['fixed_first_bad']),
+             v['fixed_observed'], v['fixed_gap']))
+    if v['fixed_captured']:
+        if v['fixed_mismatches'] == 0:
+            print('    every sample equals 0x55: the crop lands inside active pixels')
+            print('    and the byte path carries the value the sensor was told to send.')
+        else:
+            print('    bytes differ from 0x55. gap is the smallest distance between two')
+            print('    mismatch runs: if it is the row period, the chain is reaching')
+            print('    blanking and the crop offset is wrong by that much.')
+    print('  gray vertical:   captured=%u' % v['gray_v_captured'])
+    print('  gray horizontal: captured=%u' % v['gray_h_captured'])
+    print('  buffer now holds pattern %u (0 none, 1 fixed, 2 gray v, 3 gray h)'
+          % v['pattern_last'])
+    if v['pattern_last'] and args.pattern_pgm:
+        dump_pattern(v, image_base, args.pattern_pgm, args.probe)
+    elif v['pattern_last']:
+        print('    pass --pattern-pgm to save it and the row-structure analysis.')
+
+    print('completion rate: %u Hz from %u cycles, %+d ppm against the measured PCLK'
+          % (v['capture_pclk_hz'], v['capture_cycles'], signed(v['capture_rate_ppm'])))
+    if v['capture_pclk_hz'] and abs(signed(v['capture_rate_ppm'])) > 1000:
+        print('  The chain consumed edges at a rate the pixel clock does not explain:')
+        print('  triggers were lost or duplicated. Resolution is set by the unmeasured')
+        print('  arming latency, so this bounds a systematic loss, not one edge.')
 
     print('raw head: %08x %08x %08x %08x'
           % (v['raw_head0'], v['raw_head1'], v['raw_head2'], v['raw_head3']))
