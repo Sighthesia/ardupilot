@@ -343,6 +343,12 @@ public:
         uint32_t pulse_2d_pause;
         uint32_t pulse_ch_ctl;
         uint32_t pulse_desc_size;
+        /* Differential controls: how much moves with no software pulse when the
+           camera route is connected, first with the counter stopped and then
+           with it running. Both should be zero if the trigger really is a pulse
+           stream; anything else identifies which part asserts the line. */
+        uint32_t pulse_route_idle_changed;
+        uint32_t pulse_counter_changed;
 
         uint32_t capture_pclk_hz;
         uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
@@ -350,7 +356,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 10;
+    static constexpr uint32_t report_version = 11;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

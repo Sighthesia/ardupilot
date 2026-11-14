@@ -1806,6 +1806,44 @@ void run_trigger_pulse_bench()
         pulse_disarm();
     }
 
+    /*
+      Differential controls for the anomaly the rate benches showed: with the
+      camera route connected the channel moved thousands of elements with no
+      software pulse, so the line that triggers it is asserted rather than
+      pulsing. These two runs use the same 17-element descriptor and send no
+      pulse at all: first with the route connected and the counter stopped, then
+      with the counter started. Whatever moves here is moved by the route and
+      the counter, not by a pulse.
+     */
+    pulse_dst_reset(64);
+    g_descriptor_count = 0;
+    built = descriptor_emit(PULSE_ELEMENTS, 1, g_pulse_dst, 1);
+    if (built) {
+        built = descriptor_emit(1, 1, g_scratch, 0) &&
+                (Cy_DMA_Descriptor_SetChannelState(&g_descriptors[1], CY_DMA_CHANNEL_DISABLED),
+                 true);
+    }
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+    if (built && prepare_capture_path()) {
+        /* Route connected, counter untouched, no pulse. */
+        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+        Cy_SysLib_DelayUs(50);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_route_idle_changed = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+
+        /* Same, but now with the PCLK counter started. */
+        pulse_dst_reset(64);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        configure_pclk_counter();
+        Cy_SysLib_DelayUs(50);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_counter_changed = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+        stop_capture_path();
+    }
+
     g_descriptor_cfg = saved;
     (void)build_chain();
     Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);

@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 10
+REPORT_VERSION = 11
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -67,6 +67,7 @@ FIELDS = [
     'pulse_1d_changed17', 'pulse_1d_pause',
     'pulse_2d_ctl', 'pulse_2d_yctl', 'pulse_2d_changed1', 'pulse_2d_changed2',
     'pulse_2d_pause', 'pulse_ch_ctl', 'pulse_desc_size',
+    'pulse_route_idle_changed', 'pulse_counter_changed',
     'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
@@ -411,6 +412,16 @@ def main() -> int:
         print('  one pulse does NOT move exactly one element. The chain premise that')
         print('  each PCLK edge delivers one byte is therefore not established, and no')
         print('  geometry may be derived from a capture until this is fixed.')
+    print('  no pulse at all, route connected: %u changed with the counter stopped,'
+          % v['pulse_route_idle_changed'])
+    print('  %u changed with the PCLK counter started (both should be 0)'
+          % v['pulse_counter_changed'])
+    if v['pulse_route_idle_changed']:
+        print('  connecting the route alone moves elements: the line is asserted, not')
+        print('  pulsing, so the trigger is a level in that state.')
+    if v['pulse_counter_changed'] and v['pulse_counter_changed'] >= v['pulse_route_idle_changed']:
+        print('  starting the counter does not reduce it, so the counter is not what')
+        print('  limits the line; the route/counter combination holds it asserted.')
     if v['pulse_1d_pause'] or v['pulse_2d_pause']:
         print('  the destination changed with no pulse: the channel is running on its')
         print('  own, which is a configuration fault, not a rate.')
