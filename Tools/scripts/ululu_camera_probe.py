@@ -594,8 +594,9 @@ def main() -> int:
             print('  both complementary values arrive intact on the %s edge, so the' % edge)
             print('  byte path carries the pattern and the other edge is the wrong phase.')
         else:
-            print('  neither edge returns the complementary pair (0x55/0xAA): the pattern')
-            print('  does not reach the byte path as written, on either edge.')
+            print('  the complementary pair did not appear. With bit 13 not reading back,')
+            print('  the enable state is unknown, so this says nothing about the byte path;')
+            print('  it is reported as an observation only.')
     print('signal: exposure read %u, mean %u peak %u; at exposure %u (read back %u)'
           % (v['exposure_readback'], v['raw_mean_short'], v['raw_max_short'],
              v['exposure_long_readback'], v['exposure_long_readback']))
