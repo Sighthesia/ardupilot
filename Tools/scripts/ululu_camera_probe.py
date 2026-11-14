@@ -386,8 +386,9 @@ def main() -> int:
           % (v['pattern_written'], v['pattern_readback'], v['pattern_restored'],
              v['pattern_restore_readback'], CONTROL_ERROR.get(v['pattern_error'], '?')))
     print('  written/readback/error describe the FIXED step; restore wrote back the')
-    print('  value R0x7F read as 0x%04x before the bench touched it.'
+    print('  value R0x7F read as 0x%04x after the sensor reset, before any pattern'
           % v['pattern_pretest_readback'])
+    print('  write (0 when the boot test pattern is compiled out).')
     if v['pattern_written'] and (v['pattern_written'] & 0x2000) != (v['pattern_readback'] & 0x2000):
         print('  Bit13 differs between what was written and what reads back, in both')
         print('  directions across this run: it is the ENABLE bit in the reference')

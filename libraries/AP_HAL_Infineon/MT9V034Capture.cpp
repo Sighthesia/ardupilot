@@ -1229,6 +1229,16 @@ Infineon::MT9V034Capture::ControlError sensor_configure(Infineon::MT9V034Capture
         return err;
     }
     Cy_SysLib_DelayUs(1000);
+
+    /*
+      R0x7F right after the reset: the sensor's own default, read before this
+      driver writes anything else. It is the baseline that says whether a test
+      pattern is on, and it is what the bench restores to if it ever writes one.
+     */
+    uint16_t pattern_after_reset = 0;
+    (void)sccb_read_reg16(REG_TEST_PATTERN, pattern_after_reset);
+    r.pattern_pretest_readback = pattern_after_reset;
+
     err = sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
     if (err != Infineon::MT9V034Capture::ControlError::NONE) {
         g_control_failed_reg = REG_UNLOCK;

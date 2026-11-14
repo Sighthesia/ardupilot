@@ -207,7 +207,7 @@
     "AP_INERTIALSENSOR_ALLOW_BOOT_WITHOUT_IMU" : 1,
     "HAL_MT9V034_CAPTURE_ENABLED" : 1,
     "HAL_MT9V034_BOOT_CAPTURE" : 1,
-    "HAL_MT9V034_BOOT_TEST_PATTERN" : 1,
+    "HAL_MT9V034_BOOT_TEST_PATTERN" : 0,
     "IMU"  : [
         {
             "backend" : "AP_InertialSensor_BMI088",
