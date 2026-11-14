@@ -309,13 +309,22 @@ public:
         uint32_t rate_gpio_moved;
         uint32_t rate_gpio_cycles;
 
+        /*
+          A continuous run of PCLK edges stored without any row cropping, so the
+          row period can be measured on the sample stream itself instead of on a
+          crop that already assumed one. raw_elements is zero when the run did
+          not finish; the bytes are not an image and are never published as one.
+         */
+        uint32_t raw_elements;
+        uint32_t raw_cycles;
+
         uint32_t capture_pclk_hz;
         uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
 
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 8;
+    static constexpr uint32_t report_version = 9;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

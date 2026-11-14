@@ -396,6 +396,14 @@ __attribute__((aligned(32))) uint8_t g_ramp_src[SELFTEST_ELEMENTS];
 __attribute__((aligned(32))) uint8_t g_ramp_dst[SELFTEST_ELEMENTS];
 __attribute__((aligned(32))) uint8_t g_rate_dst[256 * 256];
 
+/*
+  Raw sample buffer: consecutive PCLK edges, no discards, no cropping. It is
+  diagnostic data, not an image; Tools/scripts/ululu_camera_probe.py reads it
+  over SWD and measures the row period on it.
+ */
+constexpr uint32_t RAW_ELEMENTS = 16384;
+__attribute__((aligned(32))) uint8_t g_raw[RAW_ELEMENTS];
+
 struct SelfTestResult {
     uint32_t ok;
     uint32_t moved;
@@ -1539,7 +1547,7 @@ RateResult g_rate_gpio;
 
 constexpr uint32_t RATE_ELEMENTS = 2048;
 
-RateResult run_rate_once(bool ram_source, uint32_t elements)
+RateResult run_rate_once(bool ram_source, uint32_t elements, uint8_t *dst)
 {
     RateResult result = {};
 
@@ -1559,7 +1567,7 @@ RateResult run_rate_once(bool ram_source, uint32_t elements)
     const uint32_t x = 256;
     const uint32_t y = elements / x;
     bool built = (elements % x) == 0 && y > 0 && y <= 256 &&
-                 descriptor_emit(x, y, g_rate_dst, 1);
+                 descriptor_emit(x, y, dst, 1);
     if (built) {
         const uint32_t sentinel = g_descriptor_count;
         built = descriptor_emit(1, 1, g_scratch, 0);
@@ -1605,13 +1613,22 @@ RateResult run_rate_once(bool ram_source, uint32_t elements)
     return result;
 }
 
+RateResult g_rate_raw;
+
 void run_dma_rate_bench()
 {
     if (!g_bringup_ok) {
         return;
     }
-    g_rate_ram = run_rate_once(true, RATE_ELEMENTS);
-    g_rate_gpio = run_rate_once(false, RATE_ELEMENTS);
+    g_rate_ram = run_rate_once(true, RATE_ELEMENTS, g_rate_dst);
+    g_rate_gpio = run_rate_once(false, RATE_ELEMENTS, g_rate_dst);
+    /*
+      The same again, straight into the raw buffer and long enough to hold tens
+      of rows. The chain is proven able to move elements far faster than the
+      pixel clock delivers them, so this is a faithful record of the edge stream
+      and the row period can be measured on it.
+     */
+    g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
 }
 
 /* --------------------------------------------------------------- capture */
@@ -2212,6 +2229,8 @@ void Infineon::MT9V034Capture::run_probe()
     r.rate_ram_cycles = g_rate_ram.cycles;
     r.rate_gpio_moved = g_rate_gpio.moved;
     r.rate_gpio_cycles = g_rate_gpio.cycles;
+    r.raw_elements = g_rate_raw.moved;
+    r.raw_cycles = g_rate_raw.cycles;
 
     r.sccb_attempts = g_sccb_attempts;
     r.sccb_failures = g_sccb_failures;

@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 8
+REPORT_VERSION = 9
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -47,7 +47,6 @@ FIELDS = [
     'pclk_hz',
     'pclk_counts0', 'pclk_counts1', 'pclk_counts2', 'pclk_counts3',
     'pclk_counts4', 'pclk_counts5', 'pclk_counts6', 'pclk_counts7',
-    'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
     'count_sel', 'divider_index',
     'fv_edges', 'fv_period_cycles', 'measured_frame_pclk', 'frame_period_ppm',
     'seq', 'descriptors_built', 'dma_irq_count', 'dma_cause', 'dma_curr_ptr',
@@ -61,6 +60,7 @@ FIELDS = [
     'fixed_captured', 'fixed_mismatches', 'fixed_first_bad', 'fixed_observed',
     'fixed_gap',
     'gray_v_captured', 'gray_h_captured', 'pattern_last',
+    'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
     'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
@@ -245,6 +245,48 @@ def dump_pattern(v, image_base, path, probe):
               % first_change)
 
 
+def raw_symbol():
+    out = subprocess.run(['arm-none-eabi-nm', '-C', BINARY],
+                         capture_output=True, text=True, timeout=180).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[2].strip().endswith('g_raw'):
+            return int(parts[0], 16)
+    return None
+
+
+def report_period(body):
+    """Row period from a continuous edge stream, by autocorrelation.
+
+    The stream is consecutive PCLK samples with nothing removed, so a row period
+    shows up as a lag at which the stream correlates with itself. The crop is
+    deliberately not used: it already encodes an assumed period, and measuring a
+    period on data cut at that period would only return the assumption.
+    """
+    values = [float(b) for b in body]
+    mean = sum(values) / len(values)
+    centred = [v - mean for v in values]
+    energy = sum(v * v for v in centred)
+    if energy <= 0:
+        print('  the raw stream is constant: no structure to measure')
+        return
+    best = (0, 0.0)
+    scores = []
+    for lag in range(180, 261):
+        num = 0.0
+        for i in range(len(centred) - lag):
+            num += centred[i] * centred[i + lag]
+        score = num / energy
+        scores.append((score, lag))
+        if score > best[1]:
+            best = (lag, score)
+    scores.sort(reverse=True)
+    print('  autocorrelation over lags 180..260: best lag %u, score %.3f' % best)
+    print('  top five: %s' % ['lag %u: %.3f' % (lag, score) for score, lag in scores[:5]])
+    print('  (a clear single peak is the row period; a flat set means the stream')
+    print('   carries no periodic row structure in that range)')
+
+
 def write_pgm(path, body, status_name):
     header = ('P5\n'
               '# MT9V034Capture %s: RAW SAMPLES, NOT A VERIFIED IMAGE\n'
@@ -265,6 +307,8 @@ def main() -> int:
     parser.add_argument('--probe', default=PROBE, help='pyocd probe uid')
     parser.add_argument('--pgm', default=None,
                         help='write the raw DMA buffer as a PGM (never a verified image)')
+    parser.add_argument('--raw-bin', default=None,
+                        help='save the raw edge stream (not an image) to this file')
     parser.add_argument('--pattern-pgm', default=None,
                         help='write the patterned buffer as a PGM and report its row structure')
     args = parser.parse_args()
@@ -458,6 +502,19 @@ def main() -> int:
         print('   image; the row origin is unproven by design.')
     elif v['status'] == 3:
         print('\n=> CAPTURE_TIMEOUT: the terminal descriptor never fired.')
+
+    if args.raw_bin and v['raw_elements']:
+        raw_base = raw_symbol()
+        if raw_base is None:
+            print('raw buffer symbol not found, cannot dump')
+        else:
+            body = read_bytes(raw_base, v['raw_elements'], args.probe)
+            with open(args.raw_bin, 'wb') as handle:
+                handle.write(body)
+            print('wrote %s (%u raw samples, no cropping)' % (args.raw_bin, len(body)))
+            report_period(body)
+    elif args.raw_bin:
+        print('raw buffer empty: the run did not finish, nothing to dump')
 
     if args.pgm:
         if image_base is None:
