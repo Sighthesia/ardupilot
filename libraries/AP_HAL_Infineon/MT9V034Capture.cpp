@@ -244,12 +244,16 @@ constexpr uint16_t CHIP_CONTROL_MODE_MASK = 0x0007;  // R0x07[2:0]: 0 progressiv
 /*
   Bounded waits. One frame is about 5.9 ms at 6.67 MHz with this window, so a
   40 ms capture timeout covers several frame starts and still bounds the boot
-  delay.
+  delay - but the pixel clock measured on this module is 0.38 MHz, not 6.67,
+  which puts one frame at 100 ms. The timeout is set from the *measured* clock
+  so it bounds the capture without assuming the model is right; a capture that
+  really is slow has to be able to finish or the completion rate it reports
+  (the one independent of the counter) can never be read.
  */
 constexpr uint32_t SENSOR_SETTLE_US = 15000;
 constexpr uint8_t SENSOR_SETTLE_POLLS = 12;
 constexpr uint32_t SENSOR_SETTLE_POLL_US = 5000;
-constexpr uint32_t CAPTURE_TIMEOUT_US = 40000;
+constexpr uint32_t CAPTURE_TIMEOUT_US = 400000;
 constexpr uint32_t PCLK_MEASURE_US = 2000;
 
 /* One descriptor per segment plus one terminal sentinel, with margin. */
@@ -1934,6 +1938,7 @@ void Infineon::MT9V034Capture::run_probe()
 
     if (g_control_error == ControlError::NONE) {
         r.pclk_hz = measure_pclk_hz();
+        r.pclk_counts = g_pclk_sample_count;
         g_pclk_hz = r.pclk_hz;
 
         if (init_capture_path()) {
