@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 6
+REPORT_VERSION = 7
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -53,7 +53,7 @@ FIELDS = [
     'selftest_ok', 'selftest_moved', 'selftest_mismatch',
     'selftest_expected', 'selftest_observed',
     'pattern_written', 'pattern_readback', 'pattern_restored', 'pattern_error',
-    'pattern_restore_readback',
+    'pattern_restore_readback', 'pattern_pretest_readback',
     'fixed_captured', 'fixed_mismatches', 'fixed_first_bad', 'fixed_observed',
     'fixed_gap',
     'gray_v_captured', 'gray_h_captured', 'pattern_last',
@@ -144,6 +144,14 @@ def signed(value):
 def row_structure(body):
     """Row structure of a captured pattern, from the bytes alone.
 
+    The buffer is a *cropped* stream, not the pixel raster: the descriptor
+    chain discards the blanking segments, so consecutive samples here are
+    consecutive active pixels and a period measured on this buffer is a period
+    in kept samples. It is not the PCLK row period, and it cannot be converted
+    into one without knowing which samples were dropped - that mapping is the
+    descriptor chain's, and it assumes the very row period this is trying to
+    measure.
+
     A gray shade is flat along one axis or ramps along it, so in either case a
     row boundary is a step that stands out from the steps inside a row. Keeping
     the positions of steps at least three times the median step leaves the row
@@ -180,6 +188,24 @@ def row_structure(body):
     return first, spacing, len(positions)
 
 
+def bit_planes(body):
+    """Per-bit ones count across a fixed-pattern capture.
+
+    A fixed pattern has one expected byte for every sample, so this is the
+    only capture where the value at each bit position is known in advance: a
+    stuck, dropped, shifted or inverted data line shows up as a bit whose ones
+    count is near zero or near the sample count instead of 50 percent, and a
+    value that is a bit permutation of the expected byte shows up as a
+    different byte with the same population count.
+    """
+    counts = [0] * 8
+    for value in body:
+        for bit in range(8):
+            if value & (1 << bit):
+                counts[bit] += 1
+    return counts
+
+
 def dump_pattern(v, image_base, path, probe):
     """Save the patterned buffer and report its row structure."""
     if image_base is None:
@@ -190,6 +216,15 @@ def dump_pattern(v, image_base, path, probe):
         return
     body = read_bytes(image_base, FRAME_BYTES, probe)
     write_pgm(path, body, 'PATTERN %u' % v['pattern_last'])
+    values = {}
+    for value in body:
+        values[value] = values.get(value, 0) + 1
+    common = sorted(values.items(), key=lambda item: item[1], reverse=True)[:4]
+    print('  values: %u distinct, most common %s'
+          % (len(values), ['0x%02x x%u' % (v_, c) for v_, c in common]))
+    counts = bit_planes(body)
+    print('  bit ones: %s (of %u samples; a fixed pattern expects 0 or 100%%)'
+          % (' '.join('b%d=%u' % (bit, counts[bit]) for bit in range(8)), len(body)))
     first_change, spacing, changes = row_structure(body)
     print('  row structure: first change at %u, spacing %u, %u changes'
           % (first_change, spacing, changes))
@@ -278,11 +313,24 @@ def main() -> int:
         print('  so the first pixel is 0 or 1 edge away from the model. No capture')
         print('  can be called a valid image until that is calibrated on the bench.')
 
-    print('pclk: %u Hz (%u counts in 2 ms), count_sel=%u, divider=%u'
-          % (v['pclk_hz'], v['pclk_counts'], v['count_sel'], v['divider_index']))
+    print('pclk: %u Hz (%u counts in %u us), count_sel=%u, divider=%u'
+          % (v['pclk_hz'], v['pclk_counts'], 2000, v['count_sel'], v['divider_index']))
     if v['pclk_hz'] == 0:
         print('  No PCLK edges reached the counter: either the sensor is not')
         print('  streaming or P6.5 select 10 does not feed it.')
+    else:
+        print('  This is a count of edges over a fixed window, and earlier boots of')
+        print('  this board reported 4.03 MHz from the same measurement. What changed')
+        print('  between them is not established: the counter clock, the window and the')
+        print('  sensor configuration all feed into it, and none of them was measured')
+        print('  separately. Treat this number as an open measurement, not as the')
+        print('  sensor clock.')
+    if v['capture_pclk_hz'] and v['pclk_hz'] and abs(signed(v['capture_rate_ppm'])) > 1000:
+        print('  The chain rate and the counter rate disagree by %+d ppm. Neither is a' % signed(v['capture_rate_ppm']))
+        print('  proven trigger count: the chain rate includes arming latency and the')
+        print('  counter rate is one 2 ms window of a clock that may pause between')
+        print('  frames. This is an unexplained disagreement, not evidence that')
+        print('  triggers were lost or duplicated.')
 
     print('frames: seq=%u fv_edges=%u fv_period=%u cycles'
           % (v['seq'], v['fv_edges'], v['fv_period_cycles']))
@@ -337,17 +385,26 @@ def main() -> int:
           ' error=%s'
           % (v['pattern_written'], v['pattern_readback'], v['pattern_restored'],
              v['pattern_restore_readback'], CONTROL_ERROR.get(v['pattern_error'], '?')))
-    print('  written/readback/error describe the FIXED step; the restore has its own')
-    print('  read-back above, so an echo that returns one constant shows up as the')
-    print('  same number twice whatever was written.')
-    if v['pattern_error'] == 4:
-        print('  R0x7F did not read back what was written. That alone does not say the')
-        print('  write was dropped: fixed_mismatches below is what decides whether the')
-        print('  pattern reached the pixels.')
+    print('  written/readback/error describe the FIXED step; restore wrote back the')
+    print('  value R0x7F read as 0x%04x before the bench touched it.'
+          % v['pattern_pretest_readback'])
+    if v['pattern_written'] and (v['pattern_written'] & 0x2000) != (v['pattern_readback'] & 0x2000):
+        print('  Bit13 differs between what was written and what reads back, in both')
+        print('  directions across this run: it is the ENABLE bit in the reference')
+        print('  driver, and on this module it does not round-trip. Whether the sensor')
+        print('  acts on it cannot be decided from the register alone.')
     if not v['pattern_restored']:
-        print('  R0x7F did not read back as 0 after the run: the sensor may still be')
-        print('  outputting a test pattern, so any image from this run is generated,')
-        print('  not scene.')
+        print('  R0x7F did not read back the value it held before the run, so the')
+        print('  sensor is not provably back in its pre-test state. With bit13 not')
+        print('  round-tripping the restore cannot verify, only report.')
+    if v['pattern_error'] == 4:
+        print('  The FIXED write did not read back as written. That alone does not say')
+        print('  the write was dropped: fixed_mismatches says whether 0x55 reached the')
+        print('  pixels at all.')
+    if v['pattern_pretest_readback']:
+        print('  R0x7F was not zero before the run (0x%04x). Whatever that held, the')
+        print('  pre-test and post-restore read-backs above are the record of it.'
+              % v['pattern_pretest_readback'])
     print('  fixed: captured=%u mismatches=%u first_bad=%s observed=0x%02x gap=%u'
           % (v['fixed_captured'], v['fixed_mismatches'],
              'none' if v['fixed_first_bad'] == 0xffffffff else str(v['fixed_first_bad']),
@@ -369,12 +426,9 @@ def main() -> int:
     elif v['pattern_last']:
         print('    pass --pattern-pgm to save it and the row-structure analysis.')
 
-    print('completion rate: %u Hz from %u cycles, %+d ppm against the measured PCLK'
+    print('completion rate: %u Hz over %u cycles (arm-to-terminal, DWT base), %+d'
+          ' ppm against the counter rate'
           % (v['capture_pclk_hz'], v['capture_cycles'], signed(v['capture_rate_ppm'])))
-    if v['capture_pclk_hz'] and abs(signed(v['capture_rate_ppm'])) > 1000:
-        print('  The chain consumed edges at a rate the pixel clock does not explain:')
-        print('  triggers were lost or duplicated. Resolution is set by the unmeasured')
-        print('  arming latency, so this bounds a systematic loss, not one edge.')
 
     print('raw head: %08x %08x %08x %08x'
           % (v['raw_head0'], v['raw_head1'], v['raw_head2'], v['raw_head3']))

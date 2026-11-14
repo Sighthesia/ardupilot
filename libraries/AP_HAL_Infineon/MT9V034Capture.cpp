@@ -1342,16 +1342,15 @@ uint16_t pattern_register_value(Infineon::MT9V034Capture::TestPattern pattern)
 }
 
 /*
-  Program R0x7F and read it back. The unlock is repeated here because the
-  provisioning block ends by relocking the read-mode registers, and SCCB has no
-  other way to tell an accepted write from one the sensor dropped: only the
-  read-back does.
+  Write one value to R0x7F and read it back. The unlock is repeated here
+  because the provisioning block ends by relocking the read-mode registers, and
+  SCCB has no other way to tell an accepted write from one the sensor dropped:
+  only the read-back does. The bench restores R0x7F through this same path, so
+  the value it writes back is written exactly like a pattern value.
  */
-Infineon::MT9V034Capture::ControlError sensor_test_pattern(
-    Infineon::MT9V034Capture::TestPattern pattern, uint16_t &readback)
+Infineon::MT9V034Capture::ControlError pattern_write_value(uint16_t value, uint16_t &readback)
 {
     using Infineon::MT9V034Capture;
-    const uint16_t value = pattern_register_value(pattern);
 
     auto err = sccb_write_reg16(REG_UNLOCK, UNLOCK_KEY);
     if (err != MT9V034Capture::ControlError::NONE) {
@@ -1383,6 +1382,12 @@ Infineon::MT9V034Capture::ControlError sensor_test_pattern(
     }
     r.pattern_error = uint32_t(MT9V034Capture::ControlError::NONE);
     return MT9V034Capture::ControlError::NONE;
+}
+
+Infineon::MT9V034Capture::ControlError sensor_test_pattern(
+    Infineon::MT9V034Capture::TestPattern pattern, uint16_t &readback)
+{
+    return pattern_write_value(pattern_register_value(pattern), readback);
 }
 
 /* --------------------------------------------------------------- capture */
@@ -1656,20 +1661,39 @@ void pattern_bench(uint32_t timeout_us)
         return;
     }
 
+    /*
+      FIXED runs last so the frame left in the buffer is the one whose every
+      expected byte is known: only one image fits in RAM, and a known-value
+      frame is what the PGM export analyses bit by bit. The two shades are
+      still captured first, and each step's own evidence is in its own fields.
+     */
     const struct {
         MT9V034Capture::TestPattern pattern;
     } sequence[] = {
-        { MT9V034Capture::TestPattern::FIXED },
         { MT9V034Capture::TestPattern::GRAY_VERTICAL },
         { MT9V034Capture::TestPattern::GRAY_HORIZONTAL },
+        { MT9V034Capture::TestPattern::FIXED },
     };
 
     MT9V034Capture::Report &r = MT9V034Capture::_report;
 
     /*
+      What R0x7F already held, read before anything is written. The run has to
+      put that value back, not a literal zero: measured on this module bit13
+      does not round-trip (writing 0x2555 reads back 0x0555, writing 0 reads
+      back 0x2000), so the only restore that can be called a restore is the
+      value that was there. Whether the read-back matches it is reported, not
+      assumed - if it cannot match, that is the measurement.
+     */
+    uint16_t pretest = 0;
+    (void)sccb_read_reg16(REG_TEST_PATTERN, pretest);
+    r.pattern_pretest_readback = pretest;
+
+    /*
       The FIXED step's write and read-back are the ones worth keeping: it is
-      the only step whose produced byte is known. Snapshot them before the
-      later steps and the restore overwrite the same report fields.
+      the only step whose produced byte is known. Snapshot them as that step
+      runs and restore them after the loop, so the shades, which come first,
+      and the restore, which comes last, cannot overwrite them.
      */
     uint32_t fixed_written = 0;
     uint32_t fixed_readback = 0;
@@ -1711,9 +1735,9 @@ void pattern_bench(uint32_t timeout_us)
     }
 
     uint16_t readback = 0;
-    const auto err = sensor_test_pattern(MT9V034Capture::TestPattern::OFF, readback);
+    const auto err = pattern_write_value(pretest, readback);
     r.pattern_restore_readback = readback;
-    r.pattern_restored = (err == MT9V034Capture::ControlError::NONE && readback == 0) ? 1 : 0;
+    r.pattern_restored = (err == MT9V034Capture::ControlError::NONE && readback == pretest) ? 1 : 0;
     r.pattern_written = fixed_written;
     r.pattern_readback = fixed_readback;
     r.pattern_error = fixed_error;
@@ -1903,6 +1927,7 @@ void Infineon::MT9V034Capture::run_probe()
     r.pattern_restored = 0;
     r.pattern_error = uint32_t(ControlError::NONE);
     r.pattern_restore_readback = 0;
+    r.pattern_pretest_readback = 0;
     r.fixed_captured = 0;
     r.fixed_mismatches = 0;
     r.fixed_first_bad = 0xFFFFFFFFUL;

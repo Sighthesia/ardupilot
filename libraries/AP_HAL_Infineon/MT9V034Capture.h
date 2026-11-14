@@ -270,6 +270,7 @@ public:
         uint32_t pattern_restored;     // 1 when R0x7F read back as 0 after the run
         uint32_t pattern_error;        // ControlError of the FIXED R0x7F access
         uint32_t pattern_restore_readback;  // R0x7F as read back after the restore
+        uint32_t pattern_pretest_readback;  // R0x7F as read before the bench wrote it
 
         uint32_t fixed_captured;       // 1 when the FIXED capture completed
         uint32_t fixed_mismatches;     // frame bytes that are not fixed_pattern_byte
@@ -300,7 +301,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 6;
+    static constexpr uint32_t report_version = 7;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;
