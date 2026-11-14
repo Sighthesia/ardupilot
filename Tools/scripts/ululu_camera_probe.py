@@ -61,6 +61,7 @@ FIELDS = [
     'fixed_gap',
     'gray_v_captured', 'gray_h_captured', 'pattern_last',
     'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
+    'raw_elements', 'raw_cycles',
     'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
