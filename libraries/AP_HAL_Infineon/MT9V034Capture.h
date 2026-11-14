@@ -308,6 +308,20 @@ public:
         uint32_t rate_ram_cycles;
         uint32_t rate_gpio_moved;
         uint32_t rate_gpio_cycles;
+        /*
+          Whether the benchmark chain actually covered what was asked for.
+          capacity is what the descriptors cover, complete is terminal evidence
+          (COMPLETION, channel disabled, current pointer zero), verified is the
+          RAM byte compare and guard_ok the untouched bytes past the payload.
+          moved is zero unless those agree, so a short chain cannot look like a
+          fast one.
+         */
+        uint32_t rate_ram_capacity;
+        uint32_t rate_ram_complete;
+        uint32_t rate_ram_verified;
+        uint32_t rate_ram_guard_ok;
+        uint32_t rate_gpio_capacity;
+        uint32_t rate_gpio_complete;
 
         /*
           A continuous run of PCLK edges stored without any row cropping, so the
@@ -317,6 +331,8 @@ public:
          */
         uint32_t raw_elements;
         uint32_t raw_cycles;
+        uint32_t raw_capacity;
+        uint32_t raw_complete;
 
         /*
           Isolated trigger bench. With the camera route released, N software
@@ -336,11 +352,6 @@ public:
         uint32_t pulse_1d_changed2;
         uint32_t pulse_1d_changed17;
         uint32_t pulse_1d_pause;
-        uint32_t pulse_2d_ctl;
-        uint32_t pulse_2d_yctl;
-        uint32_t pulse_2d_changed1;
-        uint32_t pulse_2d_changed2;
-        uint32_t pulse_2d_pause;
         uint32_t pulse_ch_ctl;
         uint32_t pulse_desc_size;
         /* Differential controls: how much moves with no software pulse when the
@@ -349,6 +360,10 @@ public:
            stream; anything else identifies which part asserts the line. */
         uint32_t pulse_route_idle_changed;
         uint32_t pulse_counter_changed;
+        /* Negative control: the counter started with its count input tied to
+           logic 0, so it cannot produce count events. Expected to move nothing;
+           anything else would mean the channel is not driven by the counter. */
+        uint32_t neg_control_moved;
 
         uint32_t capture_pclk_hz;
         uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
@@ -356,7 +371,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 11;
+    static constexpr uint32_t report_version = 12;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

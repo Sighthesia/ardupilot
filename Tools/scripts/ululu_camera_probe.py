@@ -33,42 +33,36 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 11
+REPORT_VERSION = 12
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
     'version', 'status', 'control_error', 'control_failed_reg',
     'sccb_attempts', 'sccb_failures', 'chip_id', 'sensor_configured',
-    'window_cols', 'window_rows', 'hblank', 'vblank', 'read_mode',
-    'chip_control', 'readback_cols', 'readback_rows', 'readback_hblank',
-    'readback_vblank', 'readback_read_mode',
-    'output_cols', 'output_rows', 'row_pclk', 'lead_pclk', 'lead_uncertainty',
-    'chain_pclk', 'frame_pclk',
-    'pclk_hz',
-    'pclk_counts0', 'pclk_counts1', 'pclk_counts2', 'pclk_counts3',
-    'pclk_counts4', 'pclk_counts5', 'pclk_counts6', 'pclk_counts7',
-    'count_sel', 'divider_index',
-    'fv_edges', 'fv_period_cycles', 'measured_frame_pclk', 'frame_period_ppm',
-    'seq', 'descriptors_built', 'dma_irq_count', 'dma_cause', 'dma_curr_ptr',
-    'dma_ch_ctl', 'dma_bytes_moved', 'dma_complete', 'capture_cycles',
-    'tcpwm_ctrl', 'tcpwm_period', 'trigmux_status', 'hsiom_prt6_sel1',
-    'gpio_prt6_cfg', 'gpio_prt18_cfg',
-    'selftest_ok', 'selftest_moved', 'selftest_mismatch',
-    'selftest_expected', 'selftest_observed',
-    'pattern_written', 'pattern_readback', 'pattern_restored', 'pattern_error',
-    'pattern_restore_readback', 'pattern_pretest_readback',
-    'fixed_captured', 'fixed_mismatches', 'fixed_first_bad', 'fixed_observed',
-    'fixed_gap',
-    'gray_v_captured', 'gray_h_captured', 'pattern_last',
-    'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
-    'raw_elements', 'raw_cycles',
-    'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
-    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2',
-    'pulse_1d_changed17', 'pulse_1d_pause',
-    'pulse_2d_ctl', 'pulse_2d_yctl', 'pulse_2d_changed1', 'pulse_2d_changed2',
-    'pulse_2d_pause', 'pulse_ch_ctl', 'pulse_desc_size',
-    'pulse_route_idle_changed', 'pulse_counter_changed',
-    'capture_pclk_hz', 'capture_rate_ppm',
+    'window_cols', 'window_rows', 'hblank', 'vblank',
+    'read_mode', 'chip_control', 'readback_cols', 'readback_rows',
+    'readback_hblank', 'readback_vblank', 'readback_read_mode', 'output_cols',
+    'output_rows', 'row_pclk', 'lead_pclk', 'lead_uncertainty',
+    'chain_pclk', 'frame_pclk', 'pclk_hz', 'pclk_counts0',
+    'pclk_counts1', 'pclk_counts2', 'pclk_counts3', 'pclk_counts4',
+    'pclk_counts5', 'pclk_counts6', 'pclk_counts7', 'count_sel',
+    'divider_index', 'fv_edges', 'fv_period_cycles', 'measured_frame_pclk',
+    'frame_period_ppm', 'seq', 'descriptors_built', 'dma_irq_count',
+    'dma_cause', 'dma_curr_ptr', 'dma_ch_ctl', 'dma_bytes_moved',
+    'dma_complete', 'capture_cycles', 'tcpwm_ctrl', 'tcpwm_period',
+    'trigmux_status', 'hsiom_prt6_sel1', 'gpio_prt6_cfg', 'gpio_prt18_cfg',
+    'selftest_ok', 'selftest_moved', 'selftest_mismatch', 'selftest_expected',
+    'selftest_observed', 'pattern_written', 'pattern_readback', 'pattern_restored',
+    'pattern_error', 'pattern_restore_readback', 'pattern_pretest_readback', 'fixed_captured',
+    'fixed_mismatches', 'fixed_first_bad', 'fixed_observed', 'fixed_gap',
+    'gray_v_captured', 'gray_h_captured', 'pattern_last', 'rate_ram_moved',
+    'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles', 'rate_ram_capacity',
+    'rate_ram_complete', 'rate_ram_verified', 'rate_ram_guard_ok', 'rate_gpio_capacity',
+    'rate_gpio_complete', 'raw_elements', 'raw_cycles', 'raw_capacity',
+    'raw_complete', 'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
+    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17',
+    'pulse_1d_pause', 'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed',
+    'pulse_counter_changed', 'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
 
@@ -401,10 +395,6 @@ def main() -> int:
     print('  1D x17y1 changed after 0/1/2/17 pulses: %u/%u/%u/%u, during a 50 us pause: %d'
           % (v['pulse_1d_changed0'], v['pulse_1d_changed1'], v['pulse_1d_changed2'],
              v['pulse_1d_changed17'], signed(v['pulse_1d_pause'])))
-    print('  Y-loop ctl 0x%08x (%s) yCtl 0x%08x'
-          % (v['pulse_2d_ctl'], decode_ctl(v['pulse_2d_ctl']), v['pulse_2d_yctl']))
-    print('  x17y2 changed after 1/2 pulses: %u/%u, during a 50 us pause: %d'
-          % (v['pulse_2d_changed1'], v['pulse_2d_changed2'], signed(v['pulse_2d_pause'])))
     if v['pulse_1d_changed1'] == 1 and v['pulse_1d_changed2'] == 2 and v['pulse_1d_changed17'] == 17:
         print('  one pulse moves exactly one element, and the pause moves none: the')
         print('  per-element trigger semantics the frame chain assumes do hold here.')
@@ -422,13 +412,28 @@ def main() -> int:
     if v['pulse_counter_changed'] and v['pulse_counter_changed'] >= v['pulse_route_idle_changed']:
         print('  starting the counter does not reduce it, so the counter is not what')
         print('  limits the line; the route/counter combination holds it asserted.')
-    if v['pulse_1d_pause'] or v['pulse_2d_pause']:
+    print('  negative control, count input tied to logic 0: %u elements moved'
+          % v['neg_control_moved'])
+    if v['neg_control_moved']:
+        print('  the channel moved with a counter that cannot count: it is not driven')
+        print('  by the counter count events, which would invalidate the frame chain.')
+    if v['pulse_1d_pause']:
         print('  the destination changed with no pulse: the channel is running on its')
         print('  own, which is a configuration fault, not a rate.')
 
     print('rate bench (2048 elements, same PCLK trigger, DWT time base):')
-    print('  ram : moved %u, %u cycles' % (v['rate_ram_moved'], v['rate_ram_cycles']))
-    print('  gpio: moved %u, %u cycles' % (v['rate_gpio_moved'], v['rate_gpio_cycles']))
+    print('  ram : moved %u of capacity %u, complete %u, verified %u, guard %u, %u cycles'
+          % (v['rate_ram_moved'], v['rate_ram_capacity'], v['rate_ram_complete'],
+             v['rate_ram_verified'], v['rate_ram_guard_ok'], v['rate_ram_cycles']))
+    print('  gpio: moved %u of capacity %u, complete %u, %u cycles'
+          % (v['rate_gpio_moved'], v['rate_gpio_capacity'], v['rate_gpio_complete'],
+             v['rate_gpio_cycles']))
+    if v['rate_ram_capacity'] != 2048 or v['rate_gpio_capacity'] != 2048:
+        print('  the chain did not cover the requested 2048 elements, so these')
+        print('  numbers are not a rate for 2048 elements at all.')
+    if not v['rate_ram_guard_ok'] or not v['rate_gpio_complete']:
+        print('  a guard byte moved or a run has no terminal evidence: the transfer')
+        print('  is not proven to have covered its payload.')
     if v['rate_ram_moved'] and v['rate_gpio_moved'] and core_hz:
         ram_ns = v['rate_ram_cycles'] * 1e9 / (core_hz * v['rate_ram_moved'])
         gpio_ns = v['rate_gpio_cycles'] * 1e9 / (core_hz * v['rate_gpio_moved'])
@@ -550,6 +555,8 @@ def main() -> int:
     elif v['status'] == 3:
         print('\n=> CAPTURE_TIMEOUT: the terminal descriptor never fired.')
 
+    print('raw capture: %u of capacity %u, complete %u, %u cycles'
+          % (v['raw_elements'], v['raw_capacity'], v['raw_complete'], v['raw_cycles']))
     if args.raw_bin and v['raw_elements']:
         raw_base = raw_symbol()
         if raw_base is None:

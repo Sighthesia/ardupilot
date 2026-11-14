@@ -1,4 +1,5 @@
 #include "MT9V034Capture.h"
+#include "MT9V034CaptureChain.h"
 
 #include <string.h>
 
@@ -394,7 +395,13 @@ __attribute__((aligned(32))) uint8_t g_image[Infineon::MT9V034Capture::frame_buf
 constexpr uint32_t SELFTEST_ELEMENTS = 512;
 __attribute__((aligned(32))) uint8_t g_ramp_src[SELFTEST_ELEMENTS];
 __attribute__((aligned(32))) uint8_t g_ramp_dst[SELFTEST_ELEMENTS];
-__attribute__((aligned(32))) uint8_t g_rate_dst[256 * 256];
+/*
+  Rate bench buffers. The source is as long as the longest RAM run (2048) and
+  every destination carries RATE_GUARD bytes past its payload so an overrun is
+  detected instead of corrupting the next array.
+ */
+__attribute__((aligned(32))) uint8_t g_rate_src[2048];
+__attribute__((aligned(32))) uint8_t g_rate_dst[2048 + 64];
 
 /*
   Raw sample buffer: consecutive PCLK edges, no discards, no cropping. It is
@@ -402,7 +409,7 @@ __attribute__((aligned(32))) uint8_t g_rate_dst[256 * 256];
   over SWD and measures the row period on it.
  */
 constexpr uint32_t RAW_ELEMENTS = 16384;
-__attribute__((aligned(32))) uint8_t g_raw[RAW_ELEMENTS];
+__attribute__((aligned(32))) uint8_t g_raw[RAW_ELEMENTS + 64];
 
 struct SelfTestResult {
     uint32_t ok;
@@ -862,8 +869,19 @@ Infineon::MT9V034Capture::Model build_model()
 
 bool descriptor_emit(uint32_t x_count, uint32_t y_count, uint8_t *dst, uint32_t dst_step)
 {
-    if (g_descriptor_count >= MAX_DESCRIPTORS ||
-        x_count == 0 || x_count > 256 || y_count == 0 || y_count > 256) {
+    /*
+      1D only, and y_count must be 1.
+
+      The PDL's 1D branch encodes xCount alone and puts the next descriptor
+      pointer in the word a 2D descriptor uses for yCount (cy_dma.c, the
+      CY_DMA_1D_TRANSFER case), so a 1D descriptor asked for xCount 256 and
+      yCount 8 moves 256 elements and ignores the 8. That silently turned a
+      2048-element benchmark into 256 elements and a 16384-element raw capture
+      into 256 written bytes. A payload larger than 256 elements is a chain of
+      1D descriptors (see MT9V034CaptureChain.h), never a fatter descriptor.
+     */
+    if (y_count != 1 || g_descriptor_count >= MAX_DESCRIPTORS ||
+        x_count == 0 || x_count > MT9V034CaptureChain::max_x_count) {
         return false;
     }
 
@@ -1551,22 +1569,65 @@ Infineon::MT9V034Capture::ControlError sensor_test_pattern(
   runs into.
  */
 struct RateResult {
-    uint32_t moved;
-    uint32_t cycles;
+    uint32_t moved;      // elements proven written, zero unless verified
+    uint32_t cycles;     // arm-to-terminal, DWT
+    uint32_t capacity;   // elements the built chain covers
+    uint32_t complete;   // terminal evidence: COMPLETION, disabled, ptr 0
+    uint32_t verified;   // RAM only: every element byte-compared
+    uint32_t guard_ok;   // bytes past the payload untouched
 };
 RateResult g_rate_ram;
 RateResult g_rate_gpio;
 
 constexpr uint32_t RATE_ELEMENTS = 2048;
+constexpr uint32_t RATE_GUARD = 64;
+constexpr uint8_t RATE_PREFILL = 0xEE;
+constexpr uint8_t RATE_GUARD_BYTE = 0x5A;
+
+/*
+  Build a 1D chain that covers exactly `elements`, or refuse.
+
+  The chain is one descriptor per 256 elements plus the terminal sentinel, and
+  the plan is checked against the descriptor array before anything is built
+  (MT9V034CaptureChain.h). `capacity` is what the descriptors actually cover;
+  it is never the number the caller asked for unless they match.
+ */
+bool build_payload_chain(uint32_t elements, uint8_t *dst, RateResult &result)
+{
+    const MT9V034CaptureChain::Plan plan =
+        MT9V034CaptureChain::split(elements, MAX_DESCRIPTORS);
+    result.capacity = plan.capacity;
+    if (!plan.ok) {
+        return false;
+    }
+
+    g_descriptor_count = 0;
+    for (uint32_t i = 0; i < plan.descriptors; i++) {
+        const uint32_t offset = MT9V034CaptureChain::offset_at(elements, i);
+        const uint32_t length = MT9V034CaptureChain::length_at(elements, i);
+        if (!descriptor_emit(length, 1, dst + offset, 1)) {
+            return false;
+        }
+    }
+
+    const uint32_t sentinel = g_descriptor_count;
+    if (!descriptor_emit(1, 1, g_scratch, 0)) {
+        return false;
+    }
+    Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[sentinel], CY_DMA_DESCR);
+    Cy_DMA_Descriptor_SetChannelState(&g_descriptors[sentinel], CY_DMA_CHANNEL_DISABLED);
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+    return true;
+}
 
 RateResult run_rate_once(bool ram_source, uint32_t elements, uint8_t *dst)
 {
     RateResult result = {};
 
     const cy_stc_dma_descriptor_config_t saved = g_descriptor_cfg;
-    g_descriptor_count = 0;
     if (ram_source) {
-        g_descriptor_cfg.srcAddress = (void *)g_ramp_src;
+        g_descriptor_cfg.srcAddress = (void *)g_rate_src;
         g_descriptor_cfg.srcXincrement = 1;
         g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
     } else {
@@ -1575,51 +1636,95 @@ RateResult run_rate_once(bool ram_source, uint32_t elements, uint8_t *dst)
         g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_WORD;
     }
 
-    /* One descriptor holds xCount * yCount elements, up to 256 x 256. */
-    const uint32_t x = 256;
-    const uint32_t y = elements / x;
-    bool built = (elements % x) == 0 && y > 0 && y <= 256 &&
-                 descriptor_emit(x, y, dst, 1);
-    if (built) {
-        const uint32_t sentinel = g_descriptor_count;
-        built = descriptor_emit(1, 1, g_scratch, 0);
-        if (built) {
-            Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[sentinel], CY_DMA_DESCR);
-            Cy_DMA_Descriptor_SetChannelState(&g_descriptors[sentinel],
-                                              CY_DMA_CHANNEL_DISABLED);
-        }
+    /*
+      Prefill the payload and a guard past it, so "how much was written" is a
+      measurement: a written element differs from the prefill, and a byte past
+      the payload that changed is an overrun.
+     */
+    for (uint32_t i = 0; i < elements; i++) {
+        dst[i] = RATE_PREFILL;
     }
+    for (uint32_t i = 0; i < RATE_GUARD; i++) {
+        dst[elements + i] = RATE_GUARD_BYTE;
+    }
+    SCB_CleanDCache_by_Addr((void *)dst, int32_t(elements + RATE_GUARD));
+
+    const bool built = build_payload_chain(elements, dst, result);
     g_descriptor_cfg = saved;
 
-    if (!built) {
+    if (!built || !prepare_capture_path()) {
         (void)build_chain();
         return result;
     }
-    SCB_CleanDCache_by_Addr((void *)g_descriptors,
-                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
-
-    if (prepare_capture_path()) {
-        Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
-        Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
-        Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
-        configure_pclk_counter();
-
-        /*
-          The bound is the one the frame path needs to fail loudly: at the rate
-          this board measured for a frame (about 0.44 M elements/s) 2048
-          elements take 4.7 ms, so 50 ms is ten times that and still bounded.
-         */
-        const uint32_t start = cycles_now();
-        const uint32_t limit = 50UL * (SystemCoreClock / 1000UL);
-        while (channel_enabled() && (cycles_now() - start) < limit) {
-        }
-        result.cycles = cycles_now() - start;
-        /* Only a run that reached its sentinel counts as moved elements. */
-        result.moved = channel_enabled() ? 0 : elements;
-        stop_capture_path();
-    }
 
     Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+    Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+
+    /*
+      Timed from before the counter starts: starting the trigger source is part
+      of the interval the chain needs, and leaving it out biases every rate
+      downwards.
+     */
+    const uint32_t start = cycles_now();
+    configure_pclk_counter();
+
+    const uint32_t limit = 200UL * (SystemCoreClock / 1000UL);
+    uint32_t cause = 0;
+    uint32_t curr_ptr = 0;
+    uint32_t ch_ctl = 0;
+    bool enabled = false;
+    bool done = false;
+    while ((cycles_now() - start) < limit) {
+        cause = uint32_t(Cy_DMA_Channel_GetStatus(DW0, DW_CHANNEL));
+        ch_ctl = DW0->CH_STRUCT[DW_CHANNEL].CH_CTL;
+        curr_ptr = DW0->CH_STRUCT[DW_CHANNEL].CH_CURR_PTR;
+        enabled = (ch_ctl & DW_CH_STRUCT_CH_CTL_ENABLED_Msk) != 0;
+        if (!enabled && curr_ptr == 0 && cause == uint32_t(CY_DMA_INTR_CAUSE_COMPLETION)) {
+            done = true;
+            break;
+        }
+    }
+    result.cycles = cycles_now() - start;
+    result.complete = done ? 1 : 0;
+    stop_capture_path();
+
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+
+    if (done) {
+        SCB_InvalidateDCache_by_Addr((void *)dst, int32_t(elements + RATE_GUARD));
+        /* The guard is checked for every source; overrun is never acceptable. */
+        result.guard_ok = 1;
+        for (uint32_t i = 0; i < RATE_GUARD; i++) {
+            if (dst[elements + i] != RATE_GUARD_BYTE) {
+                result.guard_ok = 0;
+            }
+        }
+        if (ram_source) {
+            /*
+              A RAM source has a known pattern, so the payload can be compared
+              element by element. That is the only way to say "all of it was
+              written"; counting changed sentinels cannot, because a copied byte
+              is allowed to equal the prefill.
+             */
+            result.verified = 1;
+            for (uint32_t i = 0; i < elements; i++) {
+                if (dst[i] != g_rate_src[i]) {
+                    result.verified = 0;
+                }
+            }
+            result.moved = (result.verified && result.guard_ok) ? elements : 0;
+        } else {
+            /*
+              A GPIO source carries real pixels, so a byte that equals the
+              prefill proves nothing. What is claimed here is the capacity the
+              terminal descriptor completed, plus the intact guard.
+             */
+            result.moved = result.guard_ok ? elements : 0;
+        }
+    }
+
     (void)build_chain();
     Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
     return result;
@@ -1632,6 +1737,10 @@ void run_dma_rate_bench()
     if (!g_bringup_ok) {
         return;
     }
+    for (uint32_t i = 0; i < RATE_ELEMENTS; i++) {
+        g_rate_src[i] = uint8_t(0x11U * (i & 0x0FU));
+    }
+    SCB_CleanDCache_by_Addr((void *)g_rate_src, int32_t(sizeof(g_rate_src)));
     g_rate_ram = run_rate_once(true, RATE_ELEMENTS, g_rate_dst);
     g_rate_gpio = run_rate_once(false, RATE_ELEMENTS, g_rate_dst);
     /*
@@ -1730,9 +1839,12 @@ void run_trigger_pulse_bench()
     g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
 
     /*
-      Shape A: one row, no Y loop. Shape B is the shape the 16384-sample raw run
-      used - a 1D descriptor with a Y loop (xCount 256, yCount 64 there), here
-      17 x 2 so the numbers stay small.
+      One 1D descriptor of 17 elements. There is no second shape here: the
+      review of the previous run found that what was reported as a "2D" case was
+      a 1D descriptor with yCount 2, which the PDL ignores (it encodes xCount
+      only and puts the next pointer where yCount would go). A real 2D shape
+      would need descriptorType 2 with its own control word, and it is not part
+      of this package.
      */
     pulse_dst_reset(64);
     g_descriptor_count = 0;
@@ -1776,36 +1888,6 @@ void run_trigger_pulse_bench()
         pulse_disarm();
     }
 
-    /* Shape B: the Y loop shape, two pulses expected to touch two elements. */
-    pulse_dst_reset(64);
-    g_descriptor_count = 0;
-    built = descriptor_emit(PULSE_ELEMENTS, 2, g_pulse_dst, 1);
-    if (built) {
-        built = descriptor_emit(1, 1, g_scratch, 0) &&
-                (Cy_DMA_Descriptor_SetChannelState(&g_descriptors[1], CY_DMA_CHANNEL_DISABLED),
-                 true);
-        Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[1], CY_DMA_DESCR);
-    }
-    SCB_CleanDCache_by_Addr((void *)g_descriptors,
-                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
-    if (built && pulse_arm()) {
-        r.pulse_2d_ctl = g_descriptors[0].ctl;
-        r.pulse_2d_yctl = g_descriptors[0].yCtl;
-
-        pulse_once();
-        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
-        r.pulse_2d_changed1 = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2);
-
-        pulse_once();
-        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
-        r.pulse_2d_changed2 = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2);
-
-        Cy_SysLib_DelayUs(50);
-        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
-        r.pulse_2d_pause = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2) - r.pulse_2d_changed2;
-        pulse_disarm();
-    }
-
     /*
       Differential controls for the anomaly the rate benches showed: with the
       camera route connected the channel moved thousands of elements with no
@@ -1841,6 +1923,29 @@ void run_trigger_pulse_bench()
         Cy_SysLib_DelayUs(50);
         SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
         r.pulse_counter_changed = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+        stop_capture_path();
+
+        /*
+          Negative control: the same counter, started, but with its count input
+          tied to logic 0 (CY_TCPWM_INPUT_0), so it cannot see any edge and
+          cannot produce count events. Nothing must move. This separates "the
+          channel is driven by the counter's count events" from "the channel
+          runs whenever the counter is enabled".
+         */
+        pulse_dst_reset(64);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+        {
+            cy_stc_tcpwm_counter_config_t tied_low = counter_config(
+                0, CY_TCPWM_INPUT_0, CY_TCPWM_CNT_TRIGGER_ON_OVERFLOW);
+            (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &tied_low);
+            Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
+            Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
+        }
+        Cy_SysLib_DelayUs(50);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.neg_control_moved = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
         stop_capture_path();
     }
 
@@ -2449,8 +2554,16 @@ void Infineon::MT9V034Capture::run_probe()
     r.rate_ram_cycles = g_rate_ram.cycles;
     r.rate_gpio_moved = g_rate_gpio.moved;
     r.rate_gpio_cycles = g_rate_gpio.cycles;
+    r.rate_ram_capacity = g_rate_ram.capacity;
+    r.rate_ram_complete = g_rate_ram.complete;
+    r.rate_ram_verified = g_rate_ram.verified;
+    r.rate_ram_guard_ok = g_rate_ram.guard_ok;
+    r.rate_gpio_capacity = g_rate_gpio.capacity;
+    r.rate_gpio_complete = g_rate_gpio.complete;
     r.raw_elements = g_rate_raw.moved;
     r.raw_cycles = g_rate_raw.cycles;
+    r.raw_capacity = g_rate_raw.capacity;
+    r.raw_complete = g_rate_raw.complete;
 
     r.sccb_attempts = g_sccb_attempts;
     r.sccb_failures = g_sccb_failures;
