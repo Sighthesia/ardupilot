@@ -184,6 +184,21 @@ constexpr uint16_t TP_GRAY_HORIZONTAL = 2 << 11;
 constexpr uint16_t TP_GRAY_DIAGONAL = 3 << 11;
 constexpr uint16_t TP_ENABLE = 1 << 13;
 
+/*
+  R0x7F for the three patterns the bench uses. The fixed value is asserted
+  against the number the expected-content note carries, so a change to either
+  side shows up at build time and not as a mysterious capture.
+ */
+constexpr uint16_t TP_FIXED = uint16_t((Infineon::MT9V034Capture::fixed_pattern_value & TP_DATA_MASK)
+                                       | TP_USE_DATA | TP_ENABLE);
+constexpr uint16_t TP_GRAY_V = uint16_t(TP_GRAY_VERTICAL | TP_ENABLE);
+constexpr uint16_t TP_GRAY_H = uint16_t(TP_GRAY_HORIZONTAL | TP_ENABLE);
+static_assert(TP_FIXED == 0x2555, "R0x7F fixed-pattern value changed");
+static_assert(TP_GRAY_V == 0x2800, "R0x7F vertical shade value changed");
+static_assert(TP_GRAY_H == 0x3000, "R0x7F horizontal shade value changed");
+static_assert(Infineon::MT9V034Capture::fixed_pattern_byte == 0x55,
+              "the fixed pattern's expected byte changed");
+
 constexpr uint16_t UNLOCK_KEY = 0xBEEF;
 constexpr uint16_t LOCK_KEY = 0xDEAF;
 
@@ -1309,12 +1324,11 @@ uint16_t pattern_register_value(Infineon::MT9V034Capture::TestPattern pattern)
     using Infineon::MT9V034Capture;
     switch (pattern) {
     case MT9V034Capture::TestPattern::FIXED:
-        return uint16_t((MT9V034Capture::fixed_pattern_value & TP_DATA_MASK)
-                        | TP_USE_DATA | TP_ENABLE);
+        return TP_FIXED;
     case MT9V034Capture::TestPattern::GRAY_VERTICAL:
-        return uint16_t(TP_GRAY_VERTICAL | TP_ENABLE);
+        return TP_GRAY_V;
     case MT9V034Capture::TestPattern::GRAY_HORIZONTAL:
-        return uint16_t(TP_GRAY_HORIZONTAL | TP_ENABLE);
+        return TP_GRAY_H;
     case MT9V034Capture::TestPattern::GRAY_DIAGONAL:
         return uint16_t(TP_GRAY_DIAGONAL | TP_ENABLE);
     case MT9V034Capture::TestPattern::OFF:
