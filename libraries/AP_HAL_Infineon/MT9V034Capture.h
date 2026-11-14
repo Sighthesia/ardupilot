@@ -204,7 +204,7 @@ public:
 
         // measurements
         uint32_t pclk_hz;
-        uint32_t pclk_counts[8];   // one 2 ms window each, in order
+        uint32_t pclk_counts[8];   // elapsed DWT cycles per PCLK window
         uint32_t count_sel;
         uint32_t divider_index;
         uint32_t fv_edges;
@@ -304,6 +304,16 @@ public:
           the peripheral read is the cost. moved is zero when the run did not
           finish inside its bound, so a timeout cannot look like a rate.
          */
+        /*
+          Constant-1 control windows: the same loop with the counter's count
+          input tied to logic 1 in level mode, so it counts its own clock. If
+          these complete, the multi-window loop itself runs; without that, a zero
+          in a PCLK window says nothing about the sensor. Elapsed cycles per
+          window, and the count target each window waits for.
+         */
+        uint32_t pclk_ctrl_cycles[8];
+        uint32_t pclk_window_target;
+
         uint32_t rate_ram_moved;
         uint32_t rate_ram_cycles;
         uint32_t rate_gpio_moved;
@@ -414,7 +424,7 @@ public:
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 14;
+    static constexpr uint32_t report_version = 15;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

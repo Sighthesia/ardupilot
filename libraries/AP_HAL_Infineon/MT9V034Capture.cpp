@@ -267,6 +267,10 @@ constexpr uint8_t SENSOR_SETTLE_POLLS = 12;
 constexpr uint32_t SENSOR_SETTLE_POLL_US = 5000;
 constexpr uint32_t CAPTURE_TIMEOUT_US = 400000;
 constexpr uint32_t PCLK_MEASURE_US = 2000;
+/* Counts per measurement window and the bound on one window. 4096 is far below
+   one 16-bit wrap at any plausible pixel clock, so no window can wrap. */
+constexpr uint32_t PCLK_WINDOW_TARGET = 4096;
+constexpr uint32_t PCLK_WINDOW_TIMEOUT_US = 50000;
 
 /* One descriptor per segment plus one terminal sentinel, with margin. */
 constexpr uint32_t MAX_DESCRIPTORS = 256;
@@ -370,6 +374,7 @@ volatile uint32_t g_fv_period_cycles;
 volatile uint32_t g_capture_start_cycles;   // set before the capture path is armed, read by the P-DMA handler
 uint32_t g_pclk_hz;
 uint32_t g_pclk_window_counts[8];
+uint32_t g_pclk_ctrl_cycles[8];
 /*
   Which edge of the PCLK pin the counter samples. The reference inverts the
   sensor's pixel clock (R0x72 = 0x10 = INV_PXL_CLK), so the edge that carries
@@ -804,37 +809,93 @@ void configure_counter_clock()
 }
 
 /* Measure the pixel clock once, in count mode, over a bounded window. */
+/*
+  Count a fixed number of input events and time it, eight times, from one start.
+
+  The previous version re-ran Disable/Init/Enable/TriggerStart for every window,
+  and only the first window ever counted - the report showed 1163, 1164, 1152 and
+  then seven zeros on every boot, so the published frequency was one window's
+  value divided by eight. The measurement was the defect, not the sensor.
+
+  What this does instead: initialise, enable and start the counter once, then
+  wait for a fixed count delta in each window and record the elapsed DWT cycles.
+  Rate is counts over elapsed, so nothing depends on a software delay being
+  exactly 2 ms, and the wrap question is bounded by construction: the target is
+  far below one 16-bit wrap even at 20 MHz over the whole window.
+ */
+uint32_t pclk_counter_value()
+{
+    /* The measurement configuration uses a 16-bit period, so mask. */
+    return Cy_TCPWM_Counter_GetCounter(TCPWM0, PCLK_COUNTER) & 0xFFFFUL;
+}
+
+uint32_t pclk_windows(uint32_t count_sel, uint32_t count_mode, uint32_t *elapsed)
+{
+    cy_stc_tcpwm_counter_config_t cfg = counter_config(
+        0xFFFF, count_sel, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
+    cfg.countInputMode = count_mode;
+
+    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+    (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
+    Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
+    /* One start for all eight windows. */
+    Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
+
+    const uint32_t limit = PCLK_WINDOW_TIMEOUT_US * (SystemCoreClock / 1000000UL);
+    uint32_t completed = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        const uint32_t base = pclk_counter_value();
+        const uint32_t start = cycles_now();
+        bool reached = false;
+        while (true) {
+            const uint32_t elapsed_now = cycles_now() - start;
+            if (uint32_t((pclk_counter_value() - base) & 0xFFFFUL) >= PCLK_WINDOW_TARGET) {
+                reached = true;
+                break;
+            }
+            if (elapsed_now > limit) {
+                break;
+            }
+        }
+        elapsed[i] = reached ? (cycles_now() - start) : 0;
+        if (reached) {
+            completed++;
+        }
+    }
+    Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
+    return completed;
+}
+
 uint32_t measure_pclk_hz()
 {
     /*
-      Eight consecutive windows instead of one. A single window cannot tell a
-      steady clock from a bursty one, and the earlier sessions measured 0.28,
-      0.38, 3.1 and 4.03 MHz from this same code across boots - which is a
-      property of the sampling, not of the sensor. Every window is kept in the
-      report so the spread is visible, and the frequency is computed from the
-      total over all eight.
+      Control first: count input tied to logic 1 in level mode, so the counter
+      counts its own clock. If these windows complete, the loop and the counter
+      are working and a later zero means the *input* had no edges.
      */
-    const uint32_t window_us = PCLK_MEASURE_US;
-    uint64_t total = 0;
-    for (uint32_t i = 0; i < ARRAY_SIZE(g_pclk_window_counts); i++) {
-        cy_stc_tcpwm_counter_config_t cfg = counter_config(
-            0xFFFF, PCLK_COUNT_SEL, CY_TCPWM_CNT_TRIGGER_ON_DISABLED);
-        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-        (void)Cy_TCPWM_Counter_Init(TCPWM0, PCLK_COUNTER, &cfg);
-        Cy_TCPWM_Counter_Enable(TCPWM0, PCLK_COUNTER);
-        Cy_TCPWM_Counter_SetCounter(TCPWM0, PCLK_COUNTER, 0);
-        Cy_TCPWM_TriggerStart_Single(TCPWM0, PCLK_COUNTER);
-
-        wait_us(window_us);
-        const uint32_t counts = Cy_TCPWM_Counter_GetCounter(TCPWM0, PCLK_COUNTER);
-        Cy_TCPWM_Counter_Disable(TCPWM0, PCLK_COUNTER);
-        g_pclk_window_counts[i] = counts;
-        total += counts;
+    uint32_t control_elapsed[8] = {};
+    (void)pclk_windows(CY_TCPWM_INPUT_1, CY_TCPWM_INPUT_LEVEL, control_elapsed);
+    for (uint32_t i = 0; i < 8; i++) {
+        g_pclk_ctrl_cycles[i] = control_elapsed[i];
     }
-    g_pclk_sample_count = uint32_t(total / ARRAY_SIZE(g_pclk_window_counts));
 
-    const uint32_t windows = ARRAY_SIZE(g_pclk_window_counts);
-    return uint32_t((total * 1000000ULL) / (uint64_t(window_us) * windows));
+    uint32_t pclk_elapsed[8] = {};
+    const uint32_t completed = pclk_windows(PCLK_COUNT_SEL, g_pclk_falling
+                                                                ? CY_TCPWM_INPUT_FALLINGEDGE
+                                                                : CY_TCPWM_INPUT_RISINGEDGE,
+                                            pclk_elapsed);
+    uint64_t total_cycles = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        /* Elapsed cycles per window, 0 for a window that produced nothing. */
+        g_pclk_window_counts[i] = pclk_elapsed[i];
+        total_cycles += pclk_elapsed[i];
+    }
+
+    if (completed == 0 || total_cycles == 0) {
+        return 0;
+    }
+    const uint64_t counts = uint64_t(completed) * PCLK_WINDOW_TARGET;
+    return uint32_t((counts * SystemCoreClock) / total_cycles);
 }
 
 /* ------------------------------------------------------------------- model */
@@ -2680,7 +2741,9 @@ void Infineon::MT9V034Capture::run_probe()
         r.pclk_hz = measure_pclk_hz();
         for (uint32_t i = 0; i < ARRAY_SIZE(r.pclk_counts); i++) {
             r.pclk_counts[i] = g_pclk_window_counts[i];
+            r.pclk_ctrl_cycles[i] = g_pclk_ctrl_cycles[i];
         }
+        r.pclk_window_target = PCLK_WINDOW_TARGET;
         g_pclk_hz = r.pclk_hz;
 
         if (init_capture_path()) {

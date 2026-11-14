@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 14
+REPORT_VERSION = 15
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -55,20 +55,23 @@ FIELDS = [
     'selftest_observed', 'pattern_written', 'pattern_readback', 'pattern_restored',
     'pattern_error', 'pattern_restore_readback', 'pattern_pretest_readback', 'fixed_captured',
     'fixed_mismatches', 'fixed_first_bad', 'fixed_observed', 'fixed_gap',
-    'gray_v_captured', 'gray_h_captured', 'pattern_last', 'rate_ram_moved',
-    'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles', 'rate_ram_capacity',
-    'rate_ram_complete', 'rate_ram_verified', 'rate_ram_guard_ok', 'rate_gpio_capacity',
-    'rate_gpio_complete', 'raw_elements', 'raw_cycles', 'raw_capacity',
-    'raw_complete', 'exposure_readback', 'exposure_long_readback', 'exposure_restored',
-    'raw_mean_short', 'raw_max_short', 'raw_mean_long', 'raw_max_long',
-    'raw_rise_mean', 'raw_rise_peak', 'raw_rise_distinct', 'raw_fall_mean',
-    'raw_fall_peak', 'raw_fall_distinct', 'pat_a_readback', 'pat_a_value_rise',
-    'pat_a_value_fall', 'pat_b_readback', 'pat_b_value_rise', 'pat_b_value_fall',
-    'pat_restore_readback', 'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
-    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2', 'pulse_1d_changed17',
-    'pulse_1d_pause', 'pulse_ch_ctl', 'pulse_desc_size', 'pulse_route_idle_changed',
-    'pulse_counter_changed', 'neg_control_moved', 'capture_pclk_hz', 'capture_rate_ppm',
-    'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
+    'gray_v_captured', 'gray_h_captured', 'pattern_last', 'pclk_ctrl_cycles0',
+    'pclk_ctrl_cycles1', 'pclk_ctrl_cycles2', 'pclk_ctrl_cycles3', 'pclk_ctrl_cycles4',
+    'pclk_ctrl_cycles5', 'pclk_ctrl_cycles6', 'pclk_ctrl_cycles7', 'pclk_window_target',
+    'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
+    'rate_ram_capacity', 'rate_ram_complete', 'rate_ram_verified', 'rate_ram_guard_ok',
+    'rate_gpio_capacity', 'rate_gpio_complete', 'raw_elements', 'raw_cycles',
+    'raw_capacity', 'raw_complete', 'exposure_readback', 'exposure_long_readback',
+    'exposure_restored', 'raw_mean_short', 'raw_max_short', 'raw_mean_long',
+    'raw_max_long', 'raw_rise_mean', 'raw_rise_peak', 'raw_rise_distinct',
+    'raw_fall_mean', 'raw_fall_peak', 'raw_fall_distinct', 'pat_a_readback',
+    'pat_a_value_rise', 'pat_a_value_fall', 'pat_b_readback', 'pat_b_value_rise',
+    'pat_b_value_fall', 'pat_restore_readback', 'pulse_1d_ctl', 'pulse_1d_xctl',
+    'pulse_1d_yctl', 'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2',
+    'pulse_1d_changed17', 'pulse_1d_pause', 'pulse_ch_ctl', 'pulse_desc_size',
+    'pulse_route_idle_changed', 'pulse_counter_changed', 'neg_control_moved', 'capture_pclk_hz',
+    'capture_rate_ppm', 'raw_head0', 'raw_head1', 'raw_head2',
+    'raw_head3',
 ]
 
 STATUS = {
@@ -376,15 +379,24 @@ def main() -> int:
         print('  can be called a valid image until that is calibrated on the bench.')
 
     windows = [v['pclk_counts%u' % i] for i in range(8)]
-    print('pclk: %u Hz over 8 x 2000 us windows %s, count_sel=%u, divider=%u'
-          % (v['pclk_hz'], windows, v['count_sel'], v['divider_index']))
-    if max(windows) != min(windows):
-        print('  The eight windows are not equal: the pixel clock is bursty, or the')
-        print('  window is not the length the count is divided by. A single window')
-        print('  cannot tell those apart, which is why all eight are reported.')
-    else:
-        print('  All eight windows agree, so the clock is steady over 16 ms and the')
-        print('  window length is reproducible at least with respect to itself.')
+    control = [v['pclk_ctrl_cycles%u' % i] for i in range(8)]
+    target = v['pclk_window_target']
+    print('pclk windows: each waits for %u counts, value is elapsed DWT cycles:' % target)
+    print('  pclk : %s' % windows)
+    print('  ctrl : %s  (count input tied to logic 1, so it counts its own clock)' % control)
+    if 0 in control:
+        print('  a CONTROL window produced nothing: the loop or the counter is not')
+        print('  running as intended and the pclk windows prove nothing.')
+    elif 0 in windows:
+        print('  the control windows all completed, so the loop runs; a 0 here means')
+        print('  that input had no edges inside its bound, not that the loop stopped.')
+    if core_hz and all(windows) and all(control):
+        print('  pclk rate per window: %s MHz'
+              % ['%.3f' % (target * core_hz / w / 1e6) for w in windows])
+        print('  counter-clock rate per window: %s MHz'
+              % ['%.3f' % (target * core_hz / w / 1e6) for w in control])
+    print('pclk: %u Hz from the completed windows, count_sel=%u, divider=%u'
+          % (v['pclk_hz'], v['count_sel'], v['divider_index']))
     def decode_ctl(ctl):
         return ('wait_for_deact=%u intr=%u tr_out=%u tr_in=%u ch_dis=%u '
                 'src_ts=%u dst_ts=%u data_size=%u descr_type=%u'
