@@ -318,13 +318,39 @@ public:
         uint32_t raw_elements;
         uint32_t raw_cycles;
 
+        /*
+          Isolated trigger bench. With the camera route released, N software
+          trigger pulses are sent into the same channel and the destination is
+          inspected after each one, so "one pulse moves one element" is a
+          measurement rather than a reading of the configuration. changed* is
+          the number of destination bytes that differ from the prefill after
+          that many pulses; pause is the same count after a wait with no pulse.
+          ctl/xctl/yctl are the descriptor words as they sit in memory, so the
+          trigger and loop configuration is visible with its real bit values.
+         */
+        uint32_t pulse_1d_ctl;
+        uint32_t pulse_1d_xctl;
+        uint32_t pulse_1d_yctl;
+        uint32_t pulse_1d_changed0;
+        uint32_t pulse_1d_changed1;
+        uint32_t pulse_1d_changed2;
+        uint32_t pulse_1d_changed17;
+        uint32_t pulse_1d_pause;
+        uint32_t pulse_2d_ctl;
+        uint32_t pulse_2d_yctl;
+        uint32_t pulse_2d_changed1;
+        uint32_t pulse_2d_changed2;
+        uint32_t pulse_2d_pause;
+        uint32_t pulse_ch_ctl;
+        uint32_t pulse_desc_size;
+
         uint32_t capture_pclk_hz;
         uint32_t capture_rate_ppm;     // signed; capture_pclk_hz against pclk_hz
 
         uint32_t raw_head[4];
     };
 
-    static constexpr uint32_t report_version = 9;
+    static constexpr uint32_t report_version = 10;
     static constexpr uint32_t report_magic = 0x4D543956UL;  // "MT9V"
 
     static Report _report;

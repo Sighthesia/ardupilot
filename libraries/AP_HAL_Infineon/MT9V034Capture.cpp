@@ -1631,6 +1631,175 @@ void run_dma_rate_bench()
     g_rate_raw = run_rate_once(false, RAW_ELEMENTS, g_raw);
 }
 
+/* -------------------------------------------------- isolated trigger bench */
+
+/*
+  Does one trigger pulse move exactly one element?
+
+  Everything the frame path assumes about the channel was up to now an
+  assumption: a descriptor with triggerInType = CY_DMA_1ELEMENT and retrigger =
+  CY_DMA_RETRIG_IM, started together with a counter that emits one pulse per
+  PCLK edge. Two measured facts contradicted "one element per pulse" - bench
+  chains moved thousands of elements in microseconds, which no trigger source on
+  this board can supply, and the raw stream was 99.8 percent zeros - so the
+  semantics are measured here instead of inferred.
+
+  The camera route is released (TR_CTL cleared) so nothing else can trigger the
+  channel. Pulses are then sent with Cy_TrigMux_SwTrigger on the same output
+  line the counter drives, one call = one pulse, of the two Clk_Peri cycles this
+  PDL allows. After every pulse the destination is compared with its prefill, so
+  the numbers below are element counts, not rates.
+ */
+constexpr uint8_t PULSE_SENTINEL = 0xEE;
+constexpr uint32_t PULSE_ELEMENTS = 17;
+__attribute__((aligned(32))) uint8_t g_pulse_src[64];
+__attribute__((aligned(32))) uint8_t g_pulse_dst[64];
+
+uint32_t count_changed(const uint8_t *dst, uint32_t count)
+{
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (dst[i] != PULSE_SENTINEL) {
+            changed++;
+        }
+    }
+    return changed;
+}
+
+void pulse_dst_reset(uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        g_pulse_src[i] = uint8_t(0xA0U + i);
+        g_pulse_dst[i] = PULSE_SENTINEL;
+    }
+    SCB_CleanDCache_by_Addr((void *)g_pulse_dst, int32_t(count));
+    SCB_CleanDCache_by_Addr((void *)g_pulse_src, int32_t(count));
+}
+
+void pulse_once()
+{
+    (void)Cy_TrigMux_SwTrigger(TRIG_OUT_PCLK, CY_TRIGGER_TWO_CYCLES);
+    /* A transfer at this engine's measured cost is over in a few cycles. */
+    Cy_SysLib_DelayUs(2);
+}
+
+/*
+  Arm the channel for a pulse run. Nothing here touches the counter: the camera
+  route stays released, so the only trigger source is pulse_once().
+ */
+bool pulse_arm()
+{
+    CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_ClearInterrupt(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+    Cy_DMA_Channel_Enable(DW0, DW_CHANNEL);
+    return true;
+}
+
+void pulse_disarm()
+{
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    CY_TRIGMUX_TR_CTL(TRIG_OUT_PCLK) = 0;
+}
+
+void run_trigger_pulse_bench()
+{
+    if (!g_bringup_ok) {
+        return;
+    }
+    Infineon::MT9V034Capture::Report &r = Infineon::MT9V034Capture::_report;
+    r.pulse_desc_size = uint32_t(sizeof(cy_stc_dma_descriptor_t));
+
+    const cy_stc_dma_descriptor_config_t saved = g_descriptor_cfg;
+    g_descriptor_cfg.srcAddress = (void *)g_pulse_src;
+    g_descriptor_cfg.srcXincrement = 1;
+    /* A RAM source of bytes needs a byte transfer size. */
+    g_descriptor_cfg.srcTransferSize = CY_DMA_TRANSFER_SIZE_DATA;
+
+    /*
+      Shape A: one row, no Y loop. Shape B is the shape the 16384-sample raw run
+      used - a 1D descriptor with a Y loop (xCount 256, yCount 64 there), here
+      17 x 2 so the numbers stay small.
+     */
+    pulse_dst_reset(64);
+    g_descriptor_count = 0;
+    bool built = descriptor_emit(PULSE_ELEMENTS, 1, g_pulse_dst, 1);
+    if (built) {
+        built = descriptor_emit(1, 1, g_scratch, 0) &&
+                (Cy_DMA_Descriptor_SetChannelState(&g_descriptors[1], CY_DMA_CHANNEL_DISABLED),
+                 true);
+        Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[1], CY_DMA_DESCR);
+    }
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+    if (built && pulse_arm()) {
+        const cy_stc_dma_descriptor_t *d = &g_descriptors[0];
+        r.pulse_1d_ctl = d->ctl;
+        r.pulse_1d_xctl = d->xCtl;
+        r.pulse_1d_yctl = d->yCtl;
+        r.pulse_ch_ctl = DW0->CH_STRUCT[DW_CHANNEL].CH_CTL;
+
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_1d_changed0 = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+
+        /* A wait with no pulse must not move anything. */
+        Cy_SysLib_DelayUs(50);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_1d_pause = count_changed(g_pulse_dst, PULSE_ELEMENTS) - r.pulse_1d_changed0;
+
+        pulse_once();
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_1d_changed1 = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+
+        pulse_once();
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_1d_changed2 = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+
+        for (uint32_t i = 2; i < PULSE_ELEMENTS; i++) {
+            pulse_once();
+        }
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_1d_changed17 = count_changed(g_pulse_dst, PULSE_ELEMENTS);
+        pulse_disarm();
+    }
+
+    /* Shape B: the Y loop shape, two pulses expected to touch two elements. */
+    pulse_dst_reset(64);
+    g_descriptor_count = 0;
+    built = descriptor_emit(PULSE_ELEMENTS, 2, g_pulse_dst, 1);
+    if (built) {
+        built = descriptor_emit(1, 1, g_scratch, 0) &&
+                (Cy_DMA_Descriptor_SetChannelState(&g_descriptors[1], CY_DMA_CHANNEL_DISABLED),
+                 true);
+        Cy_DMA_Descriptor_SetInterruptType(&g_descriptors[1], CY_DMA_DESCR);
+    }
+    SCB_CleanDCache_by_Addr((void *)g_descriptors,
+                            int32_t(sizeof(cy_stc_dma_descriptor_t) * g_descriptor_count));
+    if (built && pulse_arm()) {
+        r.pulse_2d_ctl = g_descriptors[0].ctl;
+        r.pulse_2d_yctl = g_descriptors[0].yCtl;
+
+        pulse_once();
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_2d_changed1 = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2);
+
+        pulse_once();
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_2d_changed2 = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2);
+
+        Cy_SysLib_DelayUs(50);
+        SCB_InvalidateDCache_by_Addr((void *)g_pulse_dst, int32_t(sizeof(g_pulse_dst)));
+        r.pulse_2d_pause = count_changed(g_pulse_dst, PULSE_ELEMENTS * 2) - r.pulse_2d_changed2;
+        pulse_disarm();
+    }
+
+    g_descriptor_cfg = saved;
+    (void)build_chain();
+    Cy_DMA_Channel_Disable(DW0, DW_CHANNEL);
+    Cy_DMA_Channel_SetDescriptor(DW0, DW_CHANNEL, &g_descriptors[0]);
+}
+
 /* --------------------------------------------------------------- capture */
 
 /*
@@ -2213,6 +2382,7 @@ void Infineon::MT9V034Capture::run_probe()
         if (init_capture_path()) {
             g_bringup_ok = true;
             run_dma_selftest();
+            run_trigger_pulse_bench();
             run_dma_rate_bench();
             r.descriptors_built = g_descriptor_count;
             r.trigmux_status = g_trigmux_dma_status;

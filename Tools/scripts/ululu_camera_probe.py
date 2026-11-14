@@ -33,7 +33,7 @@ BINARY = 'build/UluluDriveDayun/bin/arducopter'
 REPORT_SYMBOL = 'Infineon::MT9V034Capture::_report'
 IMAGE_SYMBOL_SUFFIX = 'g_image'
 
-REPORT_VERSION = 9
+REPORT_VERSION = 10
 
 # Report field order, one entry per 32-bit word. raw_head[4] expands to four.
 FIELDS = [
@@ -62,6 +62,11 @@ FIELDS = [
     'gray_v_captured', 'gray_h_captured', 'pattern_last',
     'rate_ram_moved', 'rate_ram_cycles', 'rate_gpio_moved', 'rate_gpio_cycles',
     'raw_elements', 'raw_cycles',
+    'pulse_1d_ctl', 'pulse_1d_xctl', 'pulse_1d_yctl',
+    'pulse_1d_changed0', 'pulse_1d_changed1', 'pulse_1d_changed2',
+    'pulse_1d_changed17', 'pulse_1d_pause',
+    'pulse_2d_ctl', 'pulse_2d_yctl', 'pulse_2d_changed1', 'pulse_2d_changed2',
+    'pulse_2d_pause', 'pulse_ch_ctl', 'pulse_desc_size',
     'capture_pclk_hz', 'capture_rate_ppm',
     'raw_head0', 'raw_head1', 'raw_head2', 'raw_head3',
 ]
@@ -380,6 +385,36 @@ def main() -> int:
     else:
         print('  All eight windows agree, so the clock is steady over 16 ms and the')
         print('  window length is reproducible at least with respect to itself.')
+    def decode_ctl(ctl):
+        return ('wait_for_deact=%u intr=%u tr_out=%u tr_in=%u ch_dis=%u '
+                'src_ts=%u dst_ts=%u data_size=%u descr_type=%u'
+                % (ctl & 3, (ctl >> 2) & 3, (ctl >> 4) & 3, (ctl >> 6) & 3,
+                   (ctl >> 24) & 1, (ctl >> 26) & 1, (ctl >> 27) & 1,
+                   (ctl >> 28) & 3, (ctl >> 30) & 3))
+
+    print('isolated pulse bench (camera route released, one SW pulse per step):')
+    print('  descriptor struct size %u bytes; 1D ctl 0x%08x (%s)'
+          % (v['pulse_desc_size'], v['pulse_1d_ctl'], decode_ctl(v['pulse_1d_ctl'])))
+    print('  xCtl 0x%08x yCtl 0x%08x; channel CH_CTL 0x%08x'
+          % (v['pulse_1d_xctl'], v['pulse_1d_yctl'], v['pulse_ch_ctl']))
+    print('  1D x17y1 changed after 0/1/2/17 pulses: %u/%u/%u/%u, during a 50 us pause: %d'
+          % (v['pulse_1d_changed0'], v['pulse_1d_changed1'], v['pulse_1d_changed2'],
+             v['pulse_1d_changed17'], signed(v['pulse_1d_pause'])))
+    print('  Y-loop ctl 0x%08x (%s) yCtl 0x%08x'
+          % (v['pulse_2d_ctl'], decode_ctl(v['pulse_2d_ctl']), v['pulse_2d_yctl']))
+    print('  x17y2 changed after 1/2 pulses: %u/%u, during a 50 us pause: %d'
+          % (v['pulse_2d_changed1'], v['pulse_2d_changed2'], signed(v['pulse_2d_pause'])))
+    if v['pulse_1d_changed1'] == 1 and v['pulse_1d_changed2'] == 2 and v['pulse_1d_changed17'] == 17:
+        print('  one pulse moves exactly one element, and the pause moves none: the')
+        print('  per-element trigger semantics the frame chain assumes do hold here.')
+    else:
+        print('  one pulse does NOT move exactly one element. The chain premise that')
+        print('  each PCLK edge delivers one byte is therefore not established, and no')
+        print('  geometry may be derived from a capture until this is fixed.')
+    if v['pulse_1d_pause'] or v['pulse_2d_pause']:
+        print('  the destination changed with no pulse: the channel is running on its')
+        print('  own, which is a configuration fault, not a rate.')
+
     print('rate bench (2048 elements, same PCLK trigger, DWT time base):')
     print('  ram : moved %u, %u cycles' % (v['rate_ram_moved'], v['rate_ram_cycles']))
     print('  gpio: moved %u, %u cycles' % (v['rate_gpio_moved'], v['rate_gpio_cycles']))
