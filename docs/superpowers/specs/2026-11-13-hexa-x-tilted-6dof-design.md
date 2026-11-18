@@ -47,7 +47,7 @@ ArduPilot `AP_MotorsMatrix::setup_hexa_matrix(MOTOR_FRAME_TYPE_X)` 数组索引�
 
 单位推力 `f_i=-T_i*u_i` 对应 wrench 列为 `[f_i; r_i × f_i + tau_drag_i]`。反扭矩方向按图示桨旋向及 ArduPilot 定义映射；无实测 drag coefficient 时不能声称偏航力矩已标定。实施首版的 actuator model 暂用同型电机/桨的统一归一化推力曲线和统一归一化反扭矩系数作为显式待标定参数，分配结果需限制到非负推力与允许上限。
 
-Allocator 输入是归一化有界六维请求 `(Fx,Fy,Fz,Mx,My,Mz)`，输出六个非负归一化 thrust。分配策略须为有界最小二乘/伪逆加饱和重分配，明确不可达 wrench、优先级、anti-windup/limit status。不可简单将标准 4 个虚拟轴和三个倾斜补偿项相加。
+Allocator 输入是归一化有界六维请求 `(Fx,Fy,Fz,Mx,My,Mz)`，输出六个非负归一化 thrust。首版采用固定迭代的有界加权最小二乘/伪逆式分配：权重只表达软的相对偏好（不是严格词典序优先），并返回不可达 wrench 的 residual、饱和和限幅状态；固定迭代预算不是对所有可达请求必收敛的证明。不把标准 4 个虚拟轴和三个倾斜补偿项简单相加。
 
 ## ESC 身份固件
 
@@ -67,7 +67,7 @@ Allocator 输入是归一化有界六维请求 `(Fx,Fy,Fz,Mx,My,Mz)`，输出六
 
 1. 标准 HEXA X 源码映射单测确认表中六个 motor-test 次序、AP slot、机臂、旋向。
 2. 专用拓扑单测：六个 motor/node 恰好一一对应，机头/侧倾向量符号通过可视化或独立数学复核，几何绕质心对称；allocation matrix 的 rank/condition number 报告。
-3. 数学参考测试：等推力总水平力抵消；六轴请求分配并重构 wrench；单/双电机饱和、零推力下界、反扭矩符号、病态/不可达输入处理、输出限幅与控制优先级。
+3. 数学参考测试：等推力总水平力抵消；多组可达六轴 wrench 分配并重构；单/双电机饱和、零推力下界、反扭矩符号、病态/不可达输入处理、输出限幅和软相对轴权重。明确测试固定迭代预算和剩余 residual 标记，不声称严格词典序优先或所有可达请求必收敛。
 4. SITL/离线 allocator 验证不触碰真实电调。标准 copter HEXA X 行为逐项回归不变。
 5. 六个 ESC 镜像 Node 地址分别不同且与上表一致；每个只收 12-byte compact CTRL、不发 TEL；原10% bench cap与 DirectApp安全门保持不变。六个 provenance 映射到确切源码提交与HEX哈希。
 6. 默认关闭/feature-off编译通过，Copter专用frame build通过，运行格式仍由 `SERVO_ESCB_FMT=1` 与所有六个ESC compact身份匹配。

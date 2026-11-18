@@ -180,6 +180,35 @@ TEST(AP_MotorsTiltedHexaX, ReconstructsReachableUnsaturatedWrench)
     EXPECT_FALSE(result.residual_exceeds_tolerance);
 }
 
+TEST(AP_MotorsTiltedHexaX, ReconstructsSeveralReachableWrenchesWithinBounds)
+{
+    const float thrust_vectors[][Allocator::MOTOR_COUNT] = {
+        {0.05f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f},
+        {0.60f, 0.20f, 0.45f, 0.15f, 0.35f, 0.55f},
+        {0.90f, 0.80f, 0.70f, 0.60f, 0.50f, 0.40f},
+        {0.12f, 0.88f, 0.22f, 0.78f, 0.32f, 0.68f},
+    };
+
+    uint8_t vector_index = 0;
+    for (const auto &thrust : thrust_vectors) {
+        const auto request = Allocator::wrench_from_thrust(
+            thrust, Allocator::DEFAULT_UNCALIBRATED_DRAG_RATIO);
+        Allocator::Result result{};
+        ASSERT_TRUE(Allocator::allocate(
+            request, Allocator::DEFAULT_UNCALIBRATED_DRAG_RATIO, result));
+        for (uint8_t i = 0; i < Allocator::MOTOR_COUNT; i++) {
+            EXPECT_GE(result.thrust[i], 0.0f);
+            EXPECT_LE(result.thrust[i], 1.0f);
+        }
+        for (float residual : result.residual) {
+            EXPECT_TRUE(std::isfinite(residual));
+            EXPECT_NEAR(residual, 0.0f, 1.0e-2f);
+        }
+        EXPECT_FALSE(result.residual_exceeds_tolerance) << "vector " << unsigned(vector_index);
+        vector_index++;
+    }
+}
+
 TEST(AP_MotorsTiltedHexaX, SaturatesAndReportsInfeasibleRequest)
 {
     Allocator::Wrench request{};

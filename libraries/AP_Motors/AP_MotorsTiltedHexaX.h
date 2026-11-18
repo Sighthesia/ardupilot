@@ -17,7 +17,7 @@ public:
     static constexpr float DEFAULT_UNCALIBRATED_DRAG_RATIO = 0.08f;
     // Per-axis request bound; input values are dimensionless and normalised.
     static constexpr float MAX_REQUEST_AXIS = 10.0f;
-    static constexpr uint16_t SOLVER_SWEEPS = 256;
+    static constexpr uint16_t SOLVER_SWEEPS = 512;
 
     enum class Spin : int8_t {
         CW = -1,
@@ -56,9 +56,10 @@ public:
     // convention (CW=-1, CCW=+1); its magnitude is uncalibrated by default.
     static bool build_matrix(float drag_ratio, Matrix &matrix);
 
-    // Bounded weighted least-squares: vertical thrust, roll/pitch first, then
-    // yaw, then horizontal force. No dynamic allocation; fixed 256 sweeps.
-    // Invalid requests produce a zero-thrust result and return false.
+    // Bounded weighted least-squares with soft relative axis preferences.
+    // No dynamic allocation; fixed 256 sweeps. Invalid requests produce a
+    // zero-thrust result and return false. Fixed 512 sweeps is a bounded
+    // convergence budget, not a proof that every feasible request converges.
     static bool allocate(const Wrench &request, float drag_ratio, Result &result);
 
     static Wrench wrench_from_thrust(const float thrust[MOTOR_COUNT], float drag_ratio);

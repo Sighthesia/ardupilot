@@ -120,9 +120,11 @@ bool AP_MotorsTiltedHexaX::allocate(const Wrench &request, float drag_ratio, Res
         }
     }
 
-    // Projected gradient on weighted least-squares residual. The maximum
-    // eigenvalue of A'WA is bounded by this conservative Gershgorin estimate.
-    // Fixed sweeps, no heap, and box projection make runtime deterministic.
+    // Projected gradient on a weighted least-squares residual. The weights
+    // express relative preference, not a strict lexicographic priority. The
+    // maximum eigenvalue of A'WA is bounded by this conservative Gershgorin
+    // estimate. Fixed sweeps, no heap, and box projection make the solver
+    // deterministic; residual_exceeds_tolerance reports incomplete convergence.
     float lipschitz = 0.0f;
     for (uint8_t i = 0; i < MOTOR_COUNT; i++) {
         float row_sum = 0.0f;
