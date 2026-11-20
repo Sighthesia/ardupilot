@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and test the production ESC Bus codec, safety policy, session gate and UART divider.
+"""Compile and test the production ESC Bus codec, safety policy, session gate, offline transfer model and UART divider.
 
 Reference: https://github.com/ArduPilot/ardupilot
 AP_FLAKE8_CLEAN
@@ -35,6 +35,14 @@ def main():
             os.environ.get("CXX", "g++"), "-std=c++11", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g",
             str(root / "libraries/AP_ESCBase/tests/test_update_session.cpp"), "-o", str(binary),
+        ], check=True)
+        subprocess.run([str(binary)], check=True)
+
+        binary = Path(temp) / "test_update_transfer"
+        subprocess.run([
+            os.environ.get("CXX", "g++"), "-std=c++11", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g",
+            str(root / "libraries/AP_ESCBase/tests/test_update_transfer.cpp"), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
 

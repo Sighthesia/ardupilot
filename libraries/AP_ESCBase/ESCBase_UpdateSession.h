@@ -4,9 +4,11 @@
  * This layer is deliberately pure: it takes a time in milliseconds, emits
  * frames the caller writes to the ESC Bus UART, and consumes decoded frames.
  * It has no HAL, UART, parameter or IAP dependency so the safety policy can be
- * exercised on the host.  It does not erase, write, verify or run an image;
- * it only admits one owner, proves the six-node lock barrier, enters the
- * target node's maintenance mode, and governs the way back to normal output.
+ * exercised on the host.  It admits one owner, proves the six-node lock
+ * barrier, enters the target node's maintenance mode, and governs the way back
+ * to normal output.  The offline transfer model below drives ERASE/DATA/VERIFY/
+ * RUN through the same session, but it performs no flash operation itself and
+ * is not reachable from the production SERIAL_CONTROL request parser.
  */
 #pragma once
 
@@ -29,6 +31,33 @@ struct UpdateRequest {
     UpdateCommand command = UpdateCommand::BEGIN;
     uint8_t node = 0;
     uint8_t uid[7] {};
+};
+
+// Bounded typed host/model request for one transfer step.  This is not a wire
+// format and no production entry point accepts it: ERASE/DATA/VERIFY/RUN stay
+// unreachable from SERIAL_CONTROL until the session owner is wired explicitly.
+// The session token is deliberately absent: it is minted by the target during
+// ENTER and remains internal to the admitted session.
+constexpr uint16_t UPDATE_MAX_IMAGE_LENGTH = 0xE600;  // ESCUPDATE_MAX_IMAGE_BYTES
+constexpr uint8_t UPDATE_MAX_CHUNK = MAINT_DATA_MAX_CHUNK;
+
+enum class TransferCommand : uint8_t {
+    ERASE = 4,
+    DATA = 5,
+    VERIFY = 6,
+    RUN = 7,
+};
+
+struct TransferRequest {
+    TransferCommand command = TransferCommand::ERASE;
+    uint8_t node = 0;
+    uint8_t uid[7] {};
+    uint16_t image_length = 0;   // ERASE: 1..UPDATE_MAX_IMAGE_LENGTH
+    uint32_t image_crc32 = 0;    // ERASE: expected CRC, zero is valid
+    uint16_t sequence = 0;       // DATA: wire sequence, starts at 1
+    uint32_t offset = 0;         // DATA: app-relative offset
+    uint8_t chunk_len = 0;       // DATA: 1..UPDATE_MAX_CHUNK
+    uint8_t chunk[UPDATE_MAX_CHUNK] {};
 };
 
 inline bool parse_update_request(const uint8_t *data, uint8_t len, UpdateRequest &out)
@@ -64,9 +93,11 @@ inline bool valid_update_transport(uint8_t flags, uint32_t baudrate,
     return flags == 0 && baudrate == 0 && timeout == 0 && count == UPDATE_REQUEST_LEN;
 }
 
-// A request is retried at most once per reply window.  The admission window
-// bounds the whole lock/identity/entry sequence; the maintenance window bounds
-// how long an owner may sit in maintenance mode without aborting.
+// A request has one reply window and is never re-sent automatically: an
+// ERASE/DATA request may already have modified flash, so a lost ACK is an
+// abort, not a replay.  The admission window bounds the whole lock/identity/
+// entry sequence; the maintenance window bounds how long an owner may sit in
+// maintenance mode without aborting.
 constexpr uint32_t UPDATE_REPLY_TIMEOUT_MS = 20;
 constexpr uint32_t UPDATE_ADMISSION_TIMEOUT_MS = 3000;
 constexpr uint32_t UPDATE_MAINTENANCE_TIMEOUT_MS = 30000;
@@ -81,6 +112,12 @@ public:
         HELLO,
         ENTERING,
         MAINTENANCE,
+        ERASING,
+        RECEIVING,
+        VERIFYING,
+        VERIFIED,
+        RUNNING,
+        COMMITTED,
         ABORTING,
         ABORTED,
         EXITING,
@@ -114,6 +151,13 @@ public:
     // aborts the session; every timeout is fail-closed.
     void tick(uint32_t now_ms, bool disarmed, bool safety_switch_not_engaged,
               bool emergency_stop);
+
+    // Offline/model-only transfer entry point.  AP_ESCBase does not call it,
+    // so ERASE/DATA/VERIFY/RUN remain unreachable from SERIAL_CONTROL.  The
+    // request must name the admitted target, exactly one request may be
+    // outstanding, and next_frame() is what actually puts it on the wire.
+    bool submit_offline_transfer(uint32_t owner, const TransferRequest &request,
+                                 uint32_t now_ms);
 
     // Fill the next request to transmit.  The caller must not call this for a
     // frame it cannot write; on a failed write it must call send_failed().
@@ -151,6 +195,16 @@ public:
     uint16_t token() const { return _token; }
     uint8_t locked_mask() const { return _locks.acked(); }
     bool request_outstanding() const { return _outstanding; }
+    uint16_t image_length() const { return _image_length; }
+    uint32_t image_crc32() const { return _image_crc32; }
+    uint16_t next_sequence() const { return _next_sequence; }
+    uint32_t next_offset() const { return _next_offset; }
+    bool verified() const
+    {
+        return _state == State::VERIFIED || _state == State::RUNNING ||
+               _state == State::COMMITTED;
+    }
+    bool committed() const { return _state == State::COMMITTED; }
 
 private:
     static uint8_t node_bit(uint8_t node) { return uint8_t(1U << (node - 1)); }
@@ -166,6 +220,8 @@ private:
     bool arm_lock(uint8_t node, uint8_t seq);
     bool arm_identity(uint8_t request, uint8_t node, uint8_t seq);
     bool arm_tokenless(uint8_t request, uint8_t node, uint8_t seq);
+    bool arm_token(uint8_t request, uint8_t node, uint8_t seq);
+    bool arm_data(uint8_t node, uint8_t seq, uint16_t sequence);
 
     State _state = State::IDLE;
     uint32_t _owner = 0;
@@ -175,6 +231,12 @@ private:
     uint16_t _last_accepted_nonce = 0;
     uint16_t _token = 0;
 
+    // request_seq is 8 bits and wraps.  The matcher accepts only the single
+    // armed request, and consume() rejects frames outside the reply window,
+    // but a frame delayed by an exact multiple of 256 requests with the same
+    // type/token/series is indistinguishable on the wire.  There is no
+    // generation field, so this model does not claim arbitrary-window replay
+    // protection.
     uint8_t _seq = 0;
     bool _outstanding = false;
     uint8_t _outstanding_node = 0;
@@ -185,6 +247,13 @@ private:
 
     MaintLockBarrier _locks;
     MaintReplyMatcher _matcher;
+
+    TransferRequest _pending;
+    bool _transfer_pending = false;
+    uint16_t _image_length = 0;
+    uint32_t _image_crc32 = 0;
+    uint16_t _next_sequence = 1;
+    uint32_t _next_offset = 0;
 
     uint8_t _abort_attempts = 0;
     uint8_t _exit_mask = 0;
@@ -218,6 +287,12 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
     _seq = 0;
     _outstanding = false;
     _outstanding_node = 0;
+    _pending = TransferRequest {};
+    _transfer_pending = false;
+    _image_length = 0;
+    _image_crc32 = 0;
+    _next_sequence = 1;
+    _next_offset = 0;
     _started_ms = now_ms;
     _last_activity_ms = now_ms;
     _abort_attempts = 0;
@@ -230,6 +305,59 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
     return true;
 }
 
+inline bool UpdateSession::submit_offline_transfer(uint32_t owner,
+                                                   const TransferRequest &request,
+                                                   uint32_t now_ms)
+{
+    if (owner == 0 || owner != _owner || !same_target(request.node, request.uid) ||
+        _outstanding || _transfer_pending || !_safety_ok || _token == 0) {
+        return false;
+    }
+
+    switch (request.command) {
+    case TransferCommand::ERASE:
+        if (_state != State::MAINTENANCE || request.image_length == 0 ||
+            request.image_length > UPDATE_MAX_IMAGE_LENGTH ||
+            request.sequence != 0 || request.offset != 0 || request.chunk_len != 0) {
+            return false;
+        }
+        _state = State::ERASING;
+        break;
+    case TransferCommand::DATA:
+        if (_state != State::RECEIVING || request.image_length != 0 ||
+            request.image_crc32 != 0 || request.sequence == 0 ||
+            request.sequence != _next_sequence || request.offset != _next_offset ||
+            request.chunk_len == 0 || request.chunk_len > UPDATE_MAX_CHUNK ||
+            request.offset + request.chunk_len > _image_length) {
+            return false;
+        }
+        break;
+    case TransferCommand::VERIFY:
+        if (_state != State::RECEIVING || _next_offset != _image_length ||
+            request.image_length != 0 || request.image_crc32 != 0 ||
+            request.sequence != 0 || request.offset != 0 || request.chunk_len != 0) {
+            return false;
+        }
+        _state = State::VERIFYING;
+        break;
+    case TransferCommand::RUN:
+        if (_state != State::VERIFIED || request.image_length != 0 ||
+            request.image_crc32 != 0 || request.sequence != 0 ||
+            request.offset != 0 || request.chunk_len != 0) {
+            return false;
+        }
+        _state = State::RUNNING;
+        break;
+    default:
+        return false;
+    }
+
+    _pending = request;
+    _transfer_pending = true;
+    _last_activity_ms = now_ms;
+    return true;
+}
+
 inline void UpdateSession::start_abort(uint32_t now_ms)
 {
     if (_state == State::IDLE || _state == State::FAULT || _state == State::ABORTING ||
@@ -238,6 +366,8 @@ inline void UpdateSession::start_abort(uint32_t now_ms)
         return;
     }
     _outstanding = false;
+    _transfer_pending = false;
+    _pending = TransferRequest {};
     _matcher.reset();
     // Keep already acknowledged locks: every locked node must still be exited
     // before normal output can return.
@@ -251,6 +381,8 @@ inline void UpdateSession::fail_closed()
 {
     _state = State::FAULT;
     _outstanding = false;
+    _transfer_pending = false;
+    _pending = TransferRequest {};
     _matcher.reset();
     _locks.cancel();
 }
@@ -294,6 +426,19 @@ inline void UpdateSession::tick(uint32_t now_ms, bool disarmed, bool safety_swit
         }
         return;
     case State::MAINTENANCE:
+    case State::ERASING:
+    case State::RECEIVING:
+    case State::VERIFYING:
+    case State::VERIFIED:
+    case State::RUNNING:
+    case State::COMMITTED:
+        if (_outstanding && elapsed_ms(now_ms, _sent_ms, UPDATE_REPLY_TIMEOUT_MS)) {
+            // No automatic retry: a request that may already have modified
+            // flash is never replayed.  ABORT is the only recovery, and it
+            // keeps output blocked.
+            start_abort(now_ms);
+            return;
+        }
         if (elapsed_ms(now_ms, _last_activity_ms, UPDATE_MAINTENANCE_TIMEOUT_MS)) {
             start_abort(now_ms);
         }
@@ -347,9 +492,33 @@ inline bool UpdateSession::arm_tokenless(uint8_t request, uint8_t node, uint8_t 
     return true;
 }
 
+inline bool UpdateSession::arm_token(uint8_t request, uint8_t node, uint8_t seq)
+{
+    _matcher.expect(request, node, seq, _token);
+    if (!_matcher.pending()) {
+        fail_closed();
+        return false;
+    }
+    return true;
+}
+
+inline bool UpdateSession::arm_data(uint8_t node, uint8_t seq, uint16_t sequence)
+{
+    _matcher.expect_data(node, seq, _token, sequence);
+    if (!_matcher.pending()) {
+        fail_closed();
+        return false;
+    }
+    return true;
+}
+
 inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
 {
     if (_outstanding) {
+        return false;
+    }
+    if (_transfer_pending && !_safety_ok) {
+        start_abort(now_ms);
         return false;
     }
 
@@ -400,6 +569,53 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
         out.len = encode_maint_enter(seq, node, _uid, _nonce, out.bytes);
         request = MAINT_ENTER;
         break;
+    case State::ERASING:
+        if (!_transfer_pending || _pending.command != TransferCommand::ERASE) {
+            return false;
+        }
+        node = _target;
+        if (!arm_token(MAINT_ERASE, node, seq)) {
+            return false;
+        }
+        out.len = encode_maint_erase(seq, node, _token, _pending.image_length,
+                                     _pending.image_crc32, out.bytes);
+        request = MAINT_ERASE;
+        break;
+    case State::RECEIVING:
+        if (!_transfer_pending || _pending.command != TransferCommand::DATA) {
+            return false;
+        }
+        node = _target;
+        if (!arm_data(node, seq, _pending.sequence)) {
+            return false;
+        }
+        out.len = encode_maint_data(seq, node, _token, _pending.sequence,
+                                    _pending.offset, _pending.chunk,
+                                    _pending.chunk_len, out.bytes);
+        request = MAINT_DATA;
+        break;
+    case State::VERIFYING:
+        if (!_transfer_pending || _pending.command != TransferCommand::VERIFY) {
+            return false;
+        }
+        node = _target;
+        if (!arm_token(MAINT_VERIFY, node, seq)) {
+            return false;
+        }
+        out.len = encode_maint_token(MAINT_VERIFY, seq, node, _token, out.bytes);
+        request = MAINT_VERIFY;
+        break;
+    case State::RUNNING:
+        if (!_transfer_pending || _pending.command != TransferCommand::RUN) {
+            return false;
+        }
+        node = _target;
+        if (!arm_token(MAINT_RUN, node, seq)) {
+            return false;
+        }
+        out.len = encode_maint_token(MAINT_RUN, seq, node, _token, out.bytes);
+        request = MAINT_RUN;
+        break;
     case State::ABORTING:
         node = _target;
         if (!arm_tokenless(MAINT_ABORT, node, seq)) {
@@ -432,6 +648,7 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
     _outstanding_node = node;
     _sent_ms = now_ms;
     _last_activity_ms = now_ms;
+    _transfer_pending = false;
     out.request = request;
     out.node = node;
     out.seq = seq;
@@ -441,6 +658,12 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
 inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
 {
     if (!_outstanding || frame.type != MAINT_ACK) {
+        return;
+    }
+    // A frame that arrives after the bounded reply window is not an answer to
+    // the outstanding request.  tick() aborts the session; accepting a late
+    // ACK here would turn a lost reply into a false success.
+    if (elapsed_ms(now_ms, _sent_ms, UPDATE_REPLY_TIMEOUT_MS)) {
         return;
     }
 
@@ -463,12 +686,20 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
     }
 
     if (_state != State::HELLO && _state != State::ENTERING &&
-        _state != State::ABORTING && _state != State::EXITING) {
+        _state != State::ABORTING && _state != State::EXITING &&
+        _state != State::ERASING && _state != State::RECEIVING &&
+        _state != State::VERIFYING && _state != State::RUNNING) {
         return;
     }
 
     const MaintReply reply = _matcher.consume(frame);
-    if (reply == MaintReply::IGNORED || reply == MaintReply::PROGRESS) {
+    if (reply == MaintReply::IGNORED) {
+        return;
+    }
+    if (reply == MaintReply::PROGRESS) {
+        // CRC_MATCHED / ACCEPTED for VERIFY is progress only.  The same
+        // request stays outstanding until the terminal VERIFIED reply.
+        _last_activity_ms = now_ms;
         return;
     }
     _outstanding = false;
@@ -511,7 +742,54 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
             _exit_link = _normal_link;
             _last_activity_ms = now_ms;
         }
+        return;
     }
+
+    // A completed transfer ACK advances only the state it answers.  The ACK
+    // itself is the durable boundary: ERASE/DATA ACCEPTED is defined as
+    // "erase/write completed and readable back", and VERIFY/RUN complete only
+    // on VERIFIED/COMMITTED.
+    switch (_state) {
+    case State::ERASING:
+        if (_pending.command != TransferCommand::ERASE) {
+            fail_closed();
+            return;
+        }
+        _image_length = _pending.image_length;
+        _image_crc32 = _pending.image_crc32;
+        _next_sequence = 1;
+        _next_offset = 0;
+        _state = State::RECEIVING;
+        break;
+    case State::RECEIVING:
+        if (_pending.command != TransferCommand::DATA) {
+            fail_closed();
+            return;
+        }
+        _next_sequence = uint16_t(_pending.sequence + 1);
+        _next_offset = _pending.offset + _pending.chunk_len;
+        break;
+    case State::VERIFYING:
+        if (_pending.command != TransferCommand::VERIFY) {
+            fail_closed();
+            return;
+        }
+        _state = State::VERIFIED;
+        break;
+    case State::RUNNING:
+        if (_pending.command != TransferCommand::RUN) {
+            fail_closed();
+            return;
+        }
+        _state = State::COMMITTED;
+        break;
+    default:
+        fail_closed();
+        return;
+    }
+    _pending = TransferRequest {};
+    _transfer_pending = false;
+    _last_activity_ms = now_ms;
 }
 
 inline bool UpdateSession::request_abort(uint32_t owner, uint8_t node,
@@ -542,6 +820,8 @@ inline bool UpdateSession::request_exit(uint32_t owner, uint8_t node,
     }
 
     _outstanding = false;
+    _transfer_pending = false;
+    _pending = TransferRequest {};
     _matcher.reset();
     _exit_acked = 0;
     _exit_mask = _locks.acked();
@@ -569,6 +849,8 @@ inline void UpdateSession::note_normal_frame(uint32_t sequence)
     _state = State::IDLE;
     _owner = 0;
     _outstanding = false;
+    _transfer_pending = false;
+    _pending = TransferRequest {};
     _matcher.reset();
     _locks.reset();
     _token = 0;
@@ -580,6 +862,8 @@ inline void UpdateSession::send_failed(uint32_t now_ms)
         return;
     }
     _outstanding = false;
+    _transfer_pending = false;
+    _pending = TransferRequest {};
 
     if (_state == State::LOCKING) {
         _locks.cancel();
