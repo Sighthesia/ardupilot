@@ -1,8 +1,9 @@
-/* Host tests of the offline AP_ESCBase ERASE/DATA/VERIFY/RUN model.
+/* Host tests of the typed AP_ESCBase ERASE/DATA/VERIFY/RUN transfer session.
  *
- * The model is deliberately not wired to SERIAL_CONTROL: the production
- * request parser below is exercised only to prove that it still rejects every
- * transfer command.  No test opens a port or touches a flash device.
+ * The production path is exercised end to end at the pure layer: the versioned
+ * SERIAL_CONTROL request is decoded into a TransferRequest and offered to the
+ * session, exactly as AP_ESCBase does.  No test opens a port or touches a
+ * flash device.
  *
  * Reference patterns: https://github.com/ArduPilot/ardupilot
  */
@@ -208,10 +209,37 @@ static TransferRequest run_request()
     return request;
 }
 
+// Build the versioned SERIAL_CONTROL envelope independently of the decoder so
+// a shared layout mistake cannot hide.  Returns the exact packet length.
+static uint8_t make_transfer_request(const TransferRequest &request, uint8_t *out)
+{
+    put_le16(out, UPDATE_TRANSFER_WORD);
+    out[2] = uint8_t(request.command);
+    out[3] = request.node;
+    memcpy(out + 4, request.uid, 7);
+    uint8_t *body = out + UPDATE_TRANSFER_HEADER_LEN;
+    switch (request.command) {
+    case TransferCommand::ERASE:
+        put_le16(body, request.image_length);
+        put_le32(body + 2, request.image_crc32);
+        return UPDATE_TRANSFER_ERASE_LEN;
+    case TransferCommand::DATA:
+        put_le16(body, request.sequence);
+        put_le24(body + 2, request.offset);
+        body[5] = request.chunk_len;
+        memcpy(body + 6, request.chunk, request.chunk_len);
+        return uint8_t(UPDATE_TRANSFER_DATA_FIXED_LEN + request.chunk_len);
+    case TransferCommand::VERIFY:
+    case TransferCommand::RUN:
+        return UPDATE_TRANSFER_HEADER_LEN;
+    }
+    return 0;
+}
+
 static bool start_receiving(UpdateSession &session, uint16_t image_length)
 {
     UpdateSession::OutFrame out;
-    REQUIRE(session.submit_offline_transfer(owner, erase_request(image_length, 0x11223344), 2000));
+    REQUIRE(session.submit_transfer(owner, erase_request(image_length, 0x11223344), 2000));
     REQUIRE(session.next_frame(2000, out));
     REQUIRE(out.request == MAINT_ERASE);
     REQUIRE(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
@@ -223,7 +251,7 @@ static bool send_data(UpdateSession &session, UpdateSession::OutFrame &out,
                       uint8_t status, uint16_t reply_token, uint8_t series,
                       uint32_t now)
 {
-    REQUIRE(session.submit_offline_transfer(owner, data_request(sequence, offset, chunk_len), now));
+    REQUIRE(session.submit_transfer(owner, data_request(sequence, offset, chunk_len), now));
     REQUIRE(session.next_frame(now, out));
     REQUIRE(out.request == MAINT_DATA);
     REQUIRE(reply(session, out, status, reply_token, series, now));
@@ -246,11 +274,12 @@ int main()
         CHECK(out.request == MAINT_LOCK);
         CHECK(reply(session, out, MAINT_ACCEPTED));
         CHECK(session.locked_mask() == 0x01);
-        CHECK(!session.submit_offline_transfer(owner, erase_request(1, 0), 1000));
+        CHECK(!session.submit_transfer(owner, erase_request(1, 0), 1000));
         CHECK(session.state() == UpdateSession::State::LOCKING);
     }
 
-    // ---- the production request parser still has no transfer command
+    // ---- the legacy 9-byte parser still accepts only BEGIN/ABORT/EXIT, and
+    //      the versioned envelope is the only way to express a transfer
     {
         const uint8_t raw[UPDATE_REQUEST_LEN] {
             uint8_t(UpdateCommand::BEGIN), 3, 1, 2, 3, 4, 5, 6, 7
@@ -268,6 +297,19 @@ int main()
             changed[0] = uint8_t(command);
             CHECK(!parse_update_request(changed, sizeof(changed), request));
         }
+
+        TransferRequest transfer;
+        CHECK(!parse_transfer_request(raw, sizeof(raw), transfer));
+        uint8_t envelope[UPDATE_TRANSFER_MAX_LEN + 1] {};
+        const uint8_t len = make_transfer_request(verify_request(), envelope);
+        CHECK(!parse_update_request(envelope, len, request));
+
+        CHECK(UPDATE_TRANSFER_WORD == 0x01E1);
+        CHECK(UPDATE_TRANSFER_MAGIC == 0xE1);
+        CHECK(UPDATE_TRANSFER_VERSION == 0x01);
+        CHECK(UPDATE_TRANSFER_MIN_LEN == 11);
+        CHECK(UPDATE_TRANSFER_ERASE_LEN == 17);
+        CHECK(UPDATE_TRANSFER_MAX_LEN == 39);
         CHECK(UPDATE_MAX_IMAGE_LENGTH == 0xE600);
         CHECK(UPDATE_MAX_CHUNK == MAINT_DATA_MAX_CHUNK);
         CHECK(UPDATE_MAX_CHUNK == 22);
@@ -277,11 +319,300 @@ int main()
         CHECK(uint8_t(TransferCommand::RUN) == 7);
     }
 
+    // ---- every typed request round-trips through the versioned envelope
+    {
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN + 1] {};
+        TransferRequest parsed;
+
+        const TransferRequest erase = erase_request(UPDATE_MAX_IMAGE_LENGTH, 0xCBF43926);
+        uint8_t len = make_transfer_request(erase, raw);
+        CHECK(len == UPDATE_TRANSFER_ERASE_LEN);
+        CHECK(raw[0] == UPDATE_TRANSFER_MAGIC);
+        CHECK(raw[1] == UPDATE_TRANSFER_VERSION);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(parsed.command == TransferCommand::ERASE);
+        CHECK(parsed.node == 3);
+        CHECK(memcmp(parsed.uid, uid, 7) == 0);
+        CHECK(parsed.image_length == UPDATE_MAX_IMAGE_LENGTH);
+        CHECK(parsed.image_crc32 == 0xCBF43926);
+        CHECK(parsed.sequence == 0);
+        CHECK(parsed.offset == 0);
+        CHECK(parsed.chunk_len == 0);
+
+        const TransferRequest data = data_request(0x1234, UPDATE_MAX_IMAGE_LENGTH - UPDATE_MAX_CHUNK,
+                                                  UPDATE_MAX_CHUNK);
+        len = make_transfer_request(data, raw);
+        CHECK(len == UPDATE_TRANSFER_MAX_LEN);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(parsed.command == TransferCommand::DATA);
+        CHECK(parsed.sequence == 0x1234);
+        CHECK(parsed.offset == UPDATE_MAX_IMAGE_LENGTH - UPDATE_MAX_CHUNK);
+        CHECK(parsed.chunk_len == UPDATE_MAX_CHUNK);
+        CHECK(memcmp(parsed.chunk, data.chunk, UPDATE_MAX_CHUNK) == 0);
+
+        len = make_transfer_request(verify_request(), raw);
+        CHECK(len == UPDATE_TRANSFER_MIN_LEN);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(parsed.command == TransferCommand::VERIFY);
+        CHECK(parsed.chunk_len == 0);
+
+        len = make_transfer_request(run_request(), raw);
+        CHECK(len == UPDATE_TRANSFER_MIN_LEN);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(parsed.command == TransferCommand::RUN);
+    }
+
+    // ---- the envelope rejects forged versions, commands, targets and lengths
+    {
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN + 1] {};
+        uint8_t changed[UPDATE_TRANSFER_MAX_LEN + 1] {};
+        TransferRequest parsed;
+        uint8_t len = make_transfer_request(erase_request(44, 0x11223344), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+
+        memcpy(changed, raw, len);
+        changed[0] ^= 0x01;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[1] = UPDATE_TRANSFER_VERSION + 1;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[2] = uint8_t(UpdateCommand::EXIT);
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[2] = 8;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[3] = 0;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[3] = NODE_COUNT + 1;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        memset(changed + 4, 0, 7);
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        CHECK(!parse_transfer_request(nullptr, len, parsed));
+
+        // Exact length per command: trailing bytes are never ignored.
+        CHECK(!parse_transfer_request(raw, uint8_t(len - 1), parsed));
+        CHECK(!parse_transfer_request(raw, uint8_t(len + 1), parsed));
+
+        memcpy(changed, raw, len);
+        put_le16(changed + UPDATE_TRANSFER_HEADER_LEN, 0);
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        put_le16(changed + UPDATE_TRANSFER_HEADER_LEN, UPDATE_MAX_IMAGE_LENGTH + 1);
+        CHECK(!parse_transfer_request(changed, len, parsed));
+
+        TransferRequest data = data_request(1, 0, 1);
+        len = make_transfer_request(data, raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!parse_transfer_request(raw, uint8_t(len - 1), parsed));
+        CHECK(!parse_transfer_request(raw, uint8_t(len + 1), parsed));
+
+        memcpy(changed, raw, len);
+        changed[UPDATE_TRANSFER_HEADER_LEN + 5] = 0;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        changed[UPDATE_TRANSFER_HEADER_LEN + 5] = UPDATE_MAX_CHUNK + 1;
+        CHECK(!parse_transfer_request(changed, len, parsed));
+        memcpy(changed, raw, len);
+        put_le16(changed + UPDATE_TRANSFER_HEADER_LEN, 0);
+        CHECK(!parse_transfer_request(changed, len, parsed));
+
+        // The last DATA block must stay inside the 0xE600 image area.
+        len = make_transfer_request(
+            data_request(1, UPDATE_MAX_IMAGE_LENGTH - 1, 2), raw);
+        CHECK(!parse_transfer_request(raw, len, parsed));
+        len = make_transfer_request(
+            data_request(1, UPDATE_MAX_IMAGE_LENGTH - 2, 2), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+
+        // VERIFY/RUN carry no body at all.
+        len = make_transfer_request(verify_request(), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        raw[len] = 0;
+        CHECK(!parse_transfer_request(raw, uint8_t(len + 1), parsed));
+        CHECK(!parse_transfer_request(raw, uint8_t(len - 1), parsed));
+    }
+
+    // ---- a parsed host request drives exactly one session step
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN] {};
+        TransferRequest parsed;
+        uint8_t len = make_transfer_request(erase_request(4, 0x11223344), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+
+        UpdateSession idle;
+        CHECK(!idle.submit_transfer(owner, parsed, 0));
+        CHECK(!session.submit_transfer(0, parsed, 2000));
+        CHECK(!session.submit_transfer(owner + 1, parsed, 2000));
+        CHECK(session.state() == UpdateSession::State::MAINTENANCE);
+        UpdateSession::OutFrame out;
+        CHECK(!session.next_frame(2000, out));
+
+        // A forged node or UID never matches the admitted target.
+        TransferRequest forged = erase_request(4, 0x11223344);
+        forged.node = 4;
+        len = make_transfer_request(forged, raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        forged = erase_request(4, 0x11223344);
+        forged.uid[6] ^= 0xFF;
+        len = make_transfer_request(forged, raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+
+        // ERASE metadata is what the host sent, and a second request is
+        // refused while the first is pending or outstanding.
+        len = make_transfer_request(erase_request(44, 0x11223344), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_ERASE);
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::RECEIVING);
+        CHECK(session.image_length() == 44);
+        CHECK(session.image_crc32() == 0x11223344);
+
+        // DATA sequence and offset continuity are enforced on the parsed
+        // request: a gap or a replay changes nothing and sends nothing.
+        len = make_transfer_request(data_request(2, 0, 1), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        len = make_transfer_request(data_request(1, 1, 1), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        CHECK(!session.next_frame(2000, out));
+        CHECK(session.next_sequence() == 1);
+        CHECK(session.next_offset() == 0);
+
+        len = make_transfer_request(data_request(1, 0, 22), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_DATA);
+        CHECK(out.node == 3);
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2000));
+        CHECK(session.next_sequence() == 2);
+        CHECK(session.next_offset() == 22);
+    }
+
+    // ---- a parsed VERIFY needs the terminal ACK; CRC_MATCHED is progress only
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 1));
+
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN] {};
+        TransferRequest parsed;
+        uint8_t len = make_transfer_request(data_request(1, 0, 1), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2000));
+
+        len = make_transfer_request(verify_request(), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_VERIFY);
+        CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::VERIFYING);
+        CHECK(!session.verified());
+
+        // RUN is not admissible while VERIFY is still outstanding.
+        len = make_transfer_request(run_request(), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+
+        CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::VERIFIED);
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_RUN);
+        CHECK(reply(session, out, MAINT_COMMITTED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::COMMITTED);
+    }
+
+    // ---- a lost ACK aborts the parsed request; it is never replayed
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN] {};
+        TransferRequest parsed;
+        const uint8_t len = make_transfer_request(data_request(1, 0, 1), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_DATA);
+        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(!session.submit_transfer(owner, parsed, 2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(out.request == MAINT_ABORT);
+        CHECK(out.request != MAINT_DATA);
+
+        // Recovery is still unsafe: ABORT does not unlock, and EXIT after
+        // ABORT terminates in a permanent FAULT with output blocked.
+        CHECK(reply(session, out, MAINT_ACCEPTED, 0, 0,
+                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        CHECK(session.output_blocked());
+        CHECK(!session.request_exit(owner, 3, uid, 2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(session.state() == UpdateSession::State::FAULT);
+        CHECK(session.output_blocked());
+        CHECK(!session.normal_output_allowed());
+        CHECK(!session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        // The failed request cannot be replayed, even after the fault.
+        CHECK(!session.submit_transfer(owner, parsed, 2000 + UPDATE_REPLY_TIMEOUT_MS));
+    }
+
+    // ---- a reply that contradicts the parsed request fails closed
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN] {};
+        TransferRequest parsed;
+        const uint8_t len = make_transfer_request(data_request(1, 0, 1), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(session.submit_transfer(owner, parsed, 2000));
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+
+        // A stale request_seq is not this request's answer: keep waiting.
+        CHECK(reply_with_seq(session, out, uint8_t(out.seq + 1), MAINT_ACCEPTED,
+                             token, 1, 2000));
+        CHECK(session.state() == UpdateSession::State::RECEIVING);
+        CHECK(session.request_outstanding());
+        CHECK(session.next_offset() == 0);
+
+        // A matching envelope with the wrong token contradicts the session
+        // and must abort, not advance the transfer.
+        CHECK(reply(session, out, MAINT_ACCEPTED, uint16_t(token + 1), 1, 2000));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.next_offset() == 0);
+        CHECK(session.next_sequence() == 1);
+    }
+
     // ---- the maximum declared image length is accepted
     {
         UpdateSession session;
         CHECK(setup_maintenance(session));
-        CHECK(session.submit_offline_transfer(
+        CHECK(session.submit_transfer(
             owner, erase_request(UPDATE_MAX_IMAGE_LENGTH, 0), 2000));
         UpdateSession::OutFrame out;
         CHECK(session.next_frame(2000, out));
@@ -300,35 +631,35 @@ int main()
         CHECK(session.locked_mask() == 0x3F);
 
         UpdateSession::OutFrame out;
-        CHECK(!session.submit_offline_transfer(0, erase_request(4, 0), 2000));
-        CHECK(!session.submit_offline_transfer(owner + 1, erase_request(4, 0), 2000));
+        CHECK(!session.submit_transfer(0, erase_request(4, 0), 2000));
+        CHECK(!session.submit_transfer(owner + 1, erase_request(4, 0), 2000));
         TransferRequest bad = erase_request(4, 0);
         bad.node = 4;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         bad = erase_request(4, 0);
         bad.uid[0] ^= 0xFF;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
-        CHECK(!session.submit_offline_transfer(owner, erase_request(0, 0), 2000));
-        CHECK(!session.submit_offline_transfer(owner, erase_request(0xE601, 0), 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, erase_request(0, 0), 2000));
+        CHECK(!session.submit_transfer(owner, erase_request(0xE601, 0), 2000));
         bad = erase_request(4, 0);
         bad.sequence = 1;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         bad = erase_request(4, 0);
         bad.offset = 1;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         bad = erase_request(4, 0);
         bad.chunk_len = 1;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         CHECK(session.state() == UpdateSession::State::MAINTENANCE);
         CHECK(!session.next_frame(2000, out));
         CHECK(!session.request_outstanding());
 
         // One validated request at a time: a second submit is refused before
         // the first frame is even built.
-        CHECK(session.submit_offline_transfer(owner, erase_request(1, 0), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(1, 0), 2000));
         CHECK(session.state() == UpdateSession::State::ERASING);
-        CHECK(!session.submit_offline_transfer(owner, erase_request(1, 0), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(!session.submit_transfer(owner, erase_request(1, 0), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
         CHECK(out.node == 3);
@@ -341,38 +672,38 @@ int main()
         CHECK(le16(frame.payload) == token);
         CHECK(le16(frame.payload + 2) == 1);
         CHECK(le32(frame.payload + 4) == 0);
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::RECEIVING);
         CHECK(session.image_length() == 1);
         CHECK(session.next_sequence() == 1);
         CHECK(session.next_offset() == 0);
 
-        CHECK(!session.submit_offline_transfer(owner, data_request(0, 0, 1), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(2, 0, 1), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 1, 1), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 0, 0), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 0, 23), 2000));
-        CHECK(!session.submit_offline_transfer(owner, data_request(1, 0, 2), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(0, 0, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(2, 0, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 1, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 0, 0), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 0, 23), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(1, 0, 2), 2000));
         bad = data_request(1, 0, 1);
         bad.image_length = 1;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         bad = data_request(1, 0, 1);
         bad.image_crc32 = 1;
-        CHECK(!session.submit_offline_transfer(owner, bad, 2000));
+        CHECK(!session.submit_transfer(owner, bad, 2000));
         CHECK(session.state() == UpdateSession::State::RECEIVING);
         CHECK(!session.next_frame(2000, out));
 
         // VERIFY before the declared image is complete is refused, as is RUN.
-        CHECK(!session.submit_offline_transfer(owner, verify_request(), 2000));
-        CHECK(!session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(!session.submit_transfer(owner, verify_request(), 2000));
+        CHECK(!session.submit_transfer(owner, run_request(), 2000));
         CHECK(session.state() == UpdateSession::State::RECEIVING);
 
-        CHECK(session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         CHECK(out.len == MAINT_DATA_HEADER_LEN + 1 + 8);
-        CHECK(!session.submit_offline_transfer(owner, data_request(2, 1, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(2, 1, 1), 2000));
         CHECK(decode_out(out, frame));
         CHECK(frame.type == MAINT_DATA);
         CHECK(le16(frame.payload) == token);
@@ -384,20 +715,20 @@ int main()
         CHECK(session.next_sequence() == 2);
         CHECK(session.next_offset() == 1);
 
-        CHECK(session.submit_offline_transfer(owner, verify_request(), 2000));
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
         CHECK(session.state() == UpdateSession::State::VERIFYING);
-        CHECK(!session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(!session.submit_transfer(owner, run_request(), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_VERIFY);
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(session.request_outstanding());
         CHECK(!session.verified());
-        CHECK(!session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(!session.submit_transfer(owner, run_request(), 2000));
         CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFIED);
         CHECK(session.verified());
-        CHECK(session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(session.submit_transfer(owner, run_request(), 2000));
         CHECK(session.state() == UpdateSession::State::RUNNING);
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_RUN);
@@ -414,7 +745,7 @@ int main()
         UpdateSession::OutFrame out;
         Frame frame {};
 
-        CHECK(session.submit_offline_transfer(owner, erase_request(44, image_crc32), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(44, image_crc32), 2000));
         CHECK(session.state() == UpdateSession::State::ERASING);
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
@@ -427,7 +758,7 @@ int main()
         CHECK(session.image_length() == 44);
         CHECK(session.image_crc32() == image_crc32);
 
-        CHECK(session.submit_offline_transfer(owner, data_request(1, 0, 22), 2000));
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 22), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         CHECK(decode_out(out, frame));
@@ -441,15 +772,15 @@ int main()
         CHECK(session.next_sequence() == 2);
         CHECK(session.next_offset() == 22);
 
-        CHECK(session.submit_offline_transfer(owner, data_request(2, 22, 22), 2000));
+        CHECK(session.submit_transfer(owner, data_request(2, 22, 22), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 2, 2000));
         CHECK(session.next_sequence() == 3);
         CHECK(session.next_offset() == 44);
-        CHECK(!session.submit_offline_transfer(owner, data_request(3, 44, 1), 2000));
+        CHECK(!session.submit_transfer(owner, data_request(3, 44, 1), 2000));
 
-        CHECK(session.submit_offline_transfer(owner, verify_request(), 2000));
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_VERIFY);
@@ -457,21 +788,21 @@ int main()
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(session.request_outstanding());
         CHECK(!session.verified());
-        CHECK(!session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(!session.submit_transfer(owner, run_request(), 2000));
         CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFIED);
         CHECK(session.verified());
         CHECK(!session.request_outstanding());
 
-        CHECK(session.submit_offline_transfer(owner, run_request(), 2100));
+        CHECK(session.submit_transfer(owner, run_request(), 2100));
         CHECK(session.state() == UpdateSession::State::RUNNING);
         CHECK(session.next_frame(2100, out));
         CHECK(out.request == MAINT_RUN);
         CHECK(reply(session, out, MAINT_COMMITTED, token, 0, 2100));
         CHECK(session.state() == UpdateSession::State::COMMITTED);
         CHECK(session.committed());
-        CHECK(!session.submit_offline_transfer(owner, run_request(), 2200));
-        CHECK(!session.submit_offline_transfer(owner, erase_request(1, 0), 2200));
+        CHECK(!session.submit_transfer(owner, run_request(), 2200));
+        CHECK(!session.submit_transfer(owner, erase_request(1, 0), 2200));
         CHECK(session.output_blocked());
         CHECK(!session.normal_frame_allowed());
         CHECK(!session.normal_output_allowed());
@@ -504,7 +835,7 @@ int main()
         uint32_t now = 2000;
         uint8_t expected_seq = 0;
         for (uint16_t sequence = 1; sequence <= 260; sequence++) {
-            CHECK(session.submit_offline_transfer(
+            CHECK(session.submit_transfer(
                 owner, data_request(sequence, uint32_t(sequence - 1), 1), now));
             CHECK(session.next_frame(now, out));
             CHECK(out.request == MAINT_DATA);
@@ -527,12 +858,12 @@ int main()
         }
         CHECK(session.next_sequence() == 261);
         CHECK(session.next_offset() == 260);
-        CHECK(session.submit_offline_transfer(owner, verify_request(), now));
+        CHECK(session.submit_transfer(owner, verify_request(), now));
         CHECK(session.next_frame(now, out));
         CHECK(out.request == MAINT_VERIFY);
         CHECK(reply(session, out, MAINT_VERIFIED, token, 0, now));
         CHECK(session.state() == UpdateSession::State::VERIFIED);
-        CHECK(session.submit_offline_transfer(owner, run_request(), now));
+        CHECK(session.submit_transfer(owner, run_request(), now));
         CHECK(session.next_frame(now, out));
         CHECK(out.request == MAINT_RUN);
         CHECK(reply(session, out, MAINT_COMMITTED, token, 0, now));
@@ -544,7 +875,7 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, erase_request(4, 0x12345678), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x12345678), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
         const UpdateSession::OutFrame erase_sent = out;
@@ -568,7 +899,7 @@ int main()
         CHECK(setup_maintenance(session));
         CHECK(start_receiving(session, 4));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         const UpdateSession::OutFrame data_sent = out;
@@ -591,7 +922,7 @@ int main()
         CHECK(setup_maintenance(session));
         CHECK(start_receiving(session, 4));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 1,
                     2000 + UPDATE_REPLY_TIMEOUT_MS));
@@ -611,7 +942,7 @@ int main()
         UpdateSession::OutFrame out;
         CHECK(send_data(session, out, 1, 0, 1, MAINT_ACCEPTED, token, 1, 2000));
         CHECK(session.next_offset() == 1);
-        CHECK(session.submit_offline_transfer(owner, verify_request(), 2000));
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_VERIFY);
         CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
@@ -629,7 +960,7 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply_with_seq(session, out, uint8_t(out.seq + 1), MAINT_ACCEPTED,
                              token, 0, 2000));
@@ -647,7 +978,7 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply(session, out, MAINT_ACCEPTED, uint16_t(token + 1), 0, 2000));
         CHECK(session.state() == UpdateSession::State::ABORTING);
@@ -657,7 +988,7 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::ABORTING);
@@ -667,7 +998,7 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply(session, out, MAINT_ERR_TOKEN, 0, 0, 2000));
         CHECK(session.state() == UpdateSession::State::ABORTING);
@@ -699,7 +1030,7 @@ int main()
         CHECK(start_receiving(session, 1));
         UpdateSession::OutFrame out;
         CHECK(send_data(session, out, 1, 0, 1, MAINT_ACCEPTED, token, 1, 2000));
-        CHECK(session.submit_offline_transfer(owner, verify_request(), 2000));
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_VERIFY);
         CHECK(reply(session, out, MAINT_ERR_CRC, 0, 0, 2000));
@@ -713,11 +1044,11 @@ int main()
         CHECK(start_receiving(session, 1));
         UpdateSession::OutFrame out;
         CHECK(send_data(session, out, 1, 0, 1, MAINT_ACCEPTED, token, 1, 2000));
-        CHECK(session.submit_offline_transfer(owner, verify_request(), 2000));
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFIED);
-        CHECK(session.submit_offline_transfer(owner, run_request(), 2000));
+        CHECK(session.submit_transfer(owner, run_request(), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_RUN);
         CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
@@ -736,6 +1067,14 @@ int main()
         UpdateSession::OutFrame out;
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ABORT);
+
+        // A parsed host request cannot re-enter the aborted session.
+        uint8_t raw[UPDATE_TRANSFER_MAX_LEN] {};
+        TransferRequest parsed;
+        const uint8_t len = make_transfer_request(erase_request(4, 0), raw);
+        CHECK(parse_transfer_request(raw, len, parsed));
+        CHECK(!session.submit_transfer(owner, parsed, 2000));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
     }
 
     {
@@ -788,7 +1127,7 @@ int main()
         CHECK(setup_maintenance(session));
         CHECK(start_receiving(session, 4));
         UpdateSession::OutFrame out;
-        CHECK(session.submit_offline_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         session.send_failed(2000);
@@ -798,6 +1137,6 @@ int main()
         CHECK(out.request == MAINT_ABORT);
     }
 
-    printf("%u update-transfer model checks passed\n", checks);
+    printf("%u update-transfer session checks passed\n", checks);
     return 0;
 }

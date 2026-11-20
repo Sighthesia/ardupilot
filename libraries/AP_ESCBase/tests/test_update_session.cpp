@@ -138,10 +138,19 @@ int main()
         CHECK(!parse_update_request(nullptr, UPDATE_REQUEST_LEN, request));
 
         CHECK(valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN));
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MIN_LEN));
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_ERASE_LEN));
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MAX_LEN));
+        CHECK(!valid_update_transport(0, 0, 0, 0));
         CHECK(!valid_update_transport(1, 0, 0, UPDATE_REQUEST_LEN));
         CHECK(!valid_update_transport(0, 115200, 0, UPDATE_REQUEST_LEN));
         CHECK(!valid_update_transport(0, 0, 1, UPDATE_REQUEST_LEN));
         CHECK(!valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN - 1));
+        CHECK(!valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN + 1));
+        CHECK(!valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MAX_LEN + 1));
+        CHECK(!valid_update_transport(1, 0, 0, UPDATE_TRANSFER_MIN_LEN));
+        CHECK(!valid_update_transport(0, 115200, 0, UPDATE_TRANSFER_MIN_LEN));
+        CHECK(!valid_update_transport(0, 0, 1, UPDATE_TRANSFER_MIN_LEN));
     }
 
     UpdateSession::Admission admission;

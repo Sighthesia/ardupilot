@@ -22,6 +22,34 @@
   require a future per-node configuration extension. Parameters take effect
   while disarmed.
 
+## Maintenance requests
+
+The ESC Bus UART is never exposed as a raw `SERIAL_CONTROL` tunnel. Only two
+bounded layouts are accepted on the configured port; `flags`, `baudrate` and
+`timeout` must all be zero and every other length is dropped.
+
+- **Session** (9 bytes): `command` (`1` BEGIN, `2` ABORT, `3` EXIT), `node`,
+  `uid[7]`.
+- **Transfer** (11..39 bytes): little-endian version word `0x01E1` (wire
+  bytes `E1 01`: magic `0xE1`, version `1`), `command` (`4` ERASE, `5` DATA,
+  `6` VERIFY, `7` RUN), `node`, `uid[7]`, then the fixed per-command body:
+  - ERASE: `image_length` (1..0xE600) and `image_crc32` (u32).
+  - DATA: `sequence` (starts at 1), 24-bit app-relative `offset`,
+    `chunk_len` (1..22) and exactly that many data bytes.
+  - VERIFY / RUN: no body.
+
+BEGIN admits one owner (`sysid`/`compid`) only while disarmed, with the safety
+switch not in its engaged position and no emergency stop, and requires all six
+LOCK acknowledgements before the target node is entered. Every transfer request
+must repeat the admitted node and exact UID; the session token stays internal.
+At most one request is outstanding: a second request is dropped rather than
+queued, and a request whose ACK is lost is never retransmitted because it may
+already have erased or written flash. Only a context-matching ACK advances the
+session, `CRC_MATCHED` is progress rather than a completed VERIFY, and any
+failure keeps all outputs at zero. ABORT is the only recovery; EXIT after ABORT
+is currently refused and terminates in a permanent FAULT because no safe
+all-node recovery handshake exists yet.
+
 ## Safety and timing
 
 A dedicated HAL thread targets absolute 1 ms control slots independently of

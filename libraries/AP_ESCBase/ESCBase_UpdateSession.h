@@ -6,10 +6,10 @@
  * It has no HAL, UART, parameter or IAP dependency so the safety policy can be
  * exercised on the host.  It admits one owner, proves the six-node lock
  * barrier, enters the target node's maintenance mode, and keeps output blocked
- * unless a safe recovery sequence can be proven.  The offline transfer model
- * below drives ERASE/DATA/VERIFY/RUN through the same session, but it performs
- * no flash operation itself and is not reachable from the production
- * SERIAL_CONTROL request parser.
+ * unless a safe recovery sequence can be proven.  The typed
+ * ERASE/DATA/VERIFY/RUN transfer below drives the same session and is reachable
+ * from the production SERIAL_CONTROL request parser only through the versioned
+ * bounded envelope; it performs no flash operation itself.
  */
 #pragma once
 
@@ -34,9 +34,9 @@ struct UpdateRequest {
     uint8_t uid[7] {};
 };
 
-// Bounded typed host/model request for one transfer step.  This is not a wire
-// format and no production entry point accepts it: ERASE/DATA/VERIFY/RUN stay
-// unreachable from SERIAL_CONTROL until the session owner is wired explicitly.
+// Bounded typed host request for one transfer step.  This is not a wire
+// format: AP_ESCBase parses the versioned SERIAL_CONTROL envelope below into
+// this structure, so an arbitrary payload can never be forwarded to the UART.
 // The session token is deliberately absent: it is minted by the target during
 // ENTER and remains internal to the admitted session.
 constexpr uint16_t UPDATE_MAX_IMAGE_LENGTH = 0xE600;  // ESCUPDATE_MAX_IMAGE_BYTES
@@ -60,6 +60,27 @@ struct TransferRequest {
     uint8_t chunk_len = 0;       // DATA: 1..UPDATE_MAX_CHUNK
     uint8_t chunk[UPDATE_MAX_CHUNK] {};
 };
+
+// Versioned transfer envelope.  Bytes 0..1 are the little-endian word 0x01E1
+// (wire bytes 0xE1 0x01): 0xE1 can never be a legacy BEGIN/ABORT/EXIT command
+// byte, and 0x01 is the only version accepted.  Byte 2 is the typed command,
+// byte 3 the exact target node and bytes 4..10 the exact 7-byte UID.  Each
+// command then has a fixed body, so the packet can never be reinterpreted as a
+// raw byte tunnel:
+//
+//   ERASE      image_length(2), image_crc32(4)       17 bytes total
+//   DATA       sequence(2), offset(3), chunk_len(1), chunk[n]  17+n, n<=22
+//   VERIFY     none                                  11 bytes total
+//   RUN        none                                  11 bytes total
+constexpr uint8_t UPDATE_TRANSFER_MAGIC = 0xE1;
+constexpr uint8_t UPDATE_TRANSFER_VERSION = 0x01;
+constexpr uint16_t UPDATE_TRANSFER_WORD =
+    uint16_t(UPDATE_TRANSFER_MAGIC) | (uint16_t(UPDATE_TRANSFER_VERSION) << 8);
+constexpr uint8_t UPDATE_TRANSFER_HEADER_LEN = 11; // word(2), command, node, uid[7]
+constexpr uint8_t UPDATE_TRANSFER_ERASE_LEN = UPDATE_TRANSFER_HEADER_LEN + 6;
+constexpr uint8_t UPDATE_TRANSFER_DATA_FIXED_LEN = UPDATE_TRANSFER_HEADER_LEN + 6;
+constexpr uint8_t UPDATE_TRANSFER_MIN_LEN = UPDATE_TRANSFER_HEADER_LEN;
+constexpr uint8_t UPDATE_TRANSFER_MAX_LEN = UPDATE_TRANSFER_DATA_FIXED_LEN + UPDATE_MAX_CHUNK;
 
 inline bool parse_update_request(const uint8_t *data, uint8_t len, UpdateRequest &out)
 {
@@ -85,13 +106,88 @@ inline bool parse_update_request(const uint8_t *data, uint8_t len, UpdateRequest
     return true;
 }
 
-// A SERIAL_CONTROL packet may only carry the bounded request above.  It must
-// not configure the UART or tunnel raw bytes, so every other field is rejected
-// rather than ignored.
+// Strict decoder for the versioned transfer envelope above.  A packet is
+// accepted only when the version word, command, node, nonzero UID and exact
+// per-command length all match; nothing is inferred from extra bytes.  The
+// session still checks owner, target and wire continuity before anything is
+// transmitted.
+inline bool parse_transfer_request(const uint8_t *data, uint8_t len, TransferRequest &out)
+{
+    if (data == nullptr || len < UPDATE_TRANSFER_HEADER_LEN ||
+        le16(data) != UPDATE_TRANSFER_WORD) {
+        return false;
+    }
+
+    const TransferCommand command = TransferCommand(data[2]);
+    if (command != TransferCommand::ERASE && command != TransferCommand::DATA &&
+        command != TransferCommand::VERIFY && command != TransferCommand::RUN) {
+        return false;
+    }
+    if (!maint_node_valid(data[3]) || maint_uid_is_zero(data + 4)) {
+        return false;
+    }
+
+    TransferRequest request;
+    request.command = command;
+    request.node = data[3];
+    memcpy(request.uid, data + 4, sizeof(request.uid));
+
+    const uint8_t *body = data + UPDATE_TRANSFER_HEADER_LEN;
+    switch (command) {
+    case TransferCommand::ERASE:
+        if (len != UPDATE_TRANSFER_ERASE_LEN) {
+            return false;
+        }
+        request.image_length = le16(body);
+        request.image_crc32 = get_le32(body + 2);
+        if (request.image_length == 0 || request.image_length > UPDATE_MAX_IMAGE_LENGTH) {
+            return false;
+        }
+        break;
+    case TransferCommand::DATA: {
+        if (len < UPDATE_TRANSFER_DATA_FIXED_LEN + 1) {
+            return false;
+        }
+        const uint8_t chunk_len = body[5];
+        if (chunk_len == 0 || chunk_len > UPDATE_MAX_CHUNK ||
+            len != uint8_t(UPDATE_TRANSFER_DATA_FIXED_LEN + chunk_len)) {
+            return false;
+        }
+        request.sequence = le16(body);
+        request.offset = get_le24(body + 2);
+        request.chunk_len = chunk_len;
+        memcpy(request.chunk, body + 6, chunk_len);
+        if (request.sequence == 0 ||
+            request.offset + request.chunk_len > UPDATE_MAX_IMAGE_LENGTH) {
+            return false;
+        }
+        break;
+    }
+    case TransferCommand::VERIFY:
+    case TransferCommand::RUN:
+        if (len != UPDATE_TRANSFER_HEADER_LEN) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+
+    out = request;
+    return true;
+}
+
+// A SERIAL_CONTROL packet may only carry one of the two bounded request
+// layouts: the legacy 9-byte BEGIN/ABORT/EXIT request, or the versioned
+// transfer envelope.  It must not configure the UART or tunnel raw bytes, so
+// every other field is rejected rather than ignored.  The exact length for a
+// transfer command is validated by parse_transfer_request().
 inline bool valid_update_transport(uint8_t flags, uint32_t baudrate,
                                    uint16_t timeout, uint8_t count)
 {
-    return flags == 0 && baudrate == 0 && timeout == 0 && count == UPDATE_REQUEST_LEN;
+    return flags == 0 && baudrate == 0 && timeout == 0 &&
+           (count == UPDATE_REQUEST_LEN ||
+            (count >= UPDATE_TRANSFER_MIN_LEN && count <= UPDATE_TRANSFER_MAX_LEN));
 }
 
 // A request has one reply window and is never re-sent automatically: an
@@ -156,12 +252,12 @@ public:
     void tick(uint32_t now_ms, bool disarmed, bool safety_switch_not_engaged,
               bool emergency_stop);
 
-    // Offline/model-only transfer entry point.  AP_ESCBase does not call it,
-    // so ERASE/DATA/VERIFY/RUN remain unreachable from SERIAL_CONTROL.  The
-    // request must name the admitted target, exactly one request may be
-    // outstanding, and next_frame() is what actually puts it on the wire.
-    bool submit_offline_transfer(uint32_t owner, const TransferRequest &request,
-                                 uint32_t now_ms);
+    // Production transfer entry point, reached only through the versioned
+    // SERIAL_CONTROL request.  The request must name the admitted owner, node
+    // and UID; exactly one request may be outstanding, and next_frame() is
+    // what actually puts it on the wire.  A rejected request changes nothing.
+    bool submit_transfer(uint32_t owner, const TransferRequest &request,
+                         uint32_t now_ms);
 
     // Fill the next request to transmit.  The caller must not call this for a
     // frame it cannot write; on a failed write it must call send_failed().
@@ -316,9 +412,9 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
     return true;
 }
 
-inline bool UpdateSession::submit_offline_transfer(uint32_t owner,
-                                                   const TransferRequest &request,
-                                                   uint32_t now_ms)
+inline bool UpdateSession::submit_transfer(uint32_t owner,
+                                           const TransferRequest &request,
+                                           uint32_t now_ms)
 {
     if (owner == 0 || owner != _owner || !same_target(request.node, request.uid) ||
         _outstanding || _transfer_pending || !_safety_ok || _token == 0) {

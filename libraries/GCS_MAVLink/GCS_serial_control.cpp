@@ -34,20 +34,15 @@ extern const AP_HAL::HAL& hal;
 #if AP_ESCBASE_ENABLED
 /*
   The ESC Bus UART is owned by AP_ESCBase and cannot be used as a raw
-  SERIAL_CONTROL tunnel.  The only accepted packet is a fixed-size bounded
-  session request; baudrate, timeout and flow-control fields must stay zero.
+  SERIAL_CONTROL tunnel.  Only two bounded layouts are accepted: the legacy
+  9-byte BEGIN/ABORT/EXIT session request and the versioned typed transfer
+  request.  baudrate, timeout and flow-control fields must stay zero.
  */
 static void handle_escbase_serial_control(const mavlink_serial_control_t &packet,
                                           const mavlink_message_t &msg)
 {
     if (!ESCBus::valid_update_transport(packet.flags, packet.baudrate,
                                         packet.timeout, packet.count)) {
-        return;
-    }
-
-    ESCBus::UpdateRequest request;
-    if (!ESCBus::parse_update_request(reinterpret_cast<const uint8_t *>(packet.data),
-                                      packet.count, request)) {
         return;
     }
 
@@ -59,7 +54,22 @@ static void handle_escbase_serial_control(const mavlink_serial_control_t &packet
     if (srv == nullptr) {
         return;
     }
-    srv->get_escbase().request_update_session(request, owner);
+
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(packet.data);
+
+    ESCBus::UpdateRequest request;
+    if (ESCBus::parse_update_request(data, packet.count, request)) {
+        srv->get_escbase().request_update_session(request, owner);
+        return;
+    }
+
+    // ERASE/DATA/VERIFY/RUN are admitted one at a time by the session.  A
+    // rejected request is dropped, never queued or retried: a request that may
+    // already have modified flash must not be replayed by the transport.
+    ESCBus::TransferRequest transfer;
+    if (ESCBus::parse_transfer_request(data, packet.count, transfer)) {
+        srv->get_escbase().request_transfer(transfer, owner);
+    }
 }
 
 static bool is_escbase_control_target(const mavlink_serial_control_t &packet)

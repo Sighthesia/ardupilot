@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and test the production ESC Bus codec, safety policy, session gate, offline transfer model and UART divider.
+"""Compile and test the production ESC Bus codec, safety policy, session gate, typed transfer session and UART divider.
 
 Reference: https://github.com/ArduPilot/ardupilot
 AP_FLAKE8_CLEAN

@@ -269,6 +269,12 @@ inline uint32_t get_le24(const uint8_t *p)
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
 }
 
+inline uint32_t get_le32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+           (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
 inline bool maint_uid_is_zero(const uint8_t uid[7])
 {
     for (uint8_t i = 0; i < 7; i++) {

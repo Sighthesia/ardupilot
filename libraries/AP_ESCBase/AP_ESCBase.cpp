@@ -95,6 +95,23 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request, ui
     return false;
 }
 
+bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request, uint32_t owner)
+{
+    if (owner == 0) {
+        return false;
+    }
+
+    const uint32_t now_ms = AP_HAL::millis();
+    WITH_SEMAPHORE(_sem);
+    // submit_transfer() sees only the last tick().  Refresh the live safety
+    // gate here so a request that may write flash is never admitted on a stale
+    // disarmed sample; an unsafe sample aborts the session instead.
+    _session.tick(now_ms, !hal.util->get_soft_armed(),
+                  safety_switch_not_engaged(),
+                  SRV_Channels::get_emergency_stop());
+    return _session.submit_transfer(owner, request, now_ms);
+}
+
 bool AP_ESCBase::permitted() const
 {
     return hal.util->get_soft_armed() &&

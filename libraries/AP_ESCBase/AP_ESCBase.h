@@ -19,10 +19,14 @@ public:
     // A zero-output push must not republish the stale SRV output cache.
     void stop_outputs();
 
-    // The only GCS-facing maintenance entry point.  The caller has already
-    // parsed the bounded SERIAL_CONTROL request; raw UART access is not
-    // accepted here and the ESC Bus UART stays owned by this driver.
+    // GCS-facing maintenance entry points.  The caller has already parsed the
+    // bounded SERIAL_CONTROL request; raw UART access is not accepted here and
+    // the ESC Bus UART stays owned by this driver.  BEGIN/ABORT/EXIT use
+    // request_update_session(); ERASE/DATA/VERIFY/RUN use request_transfer(),
+    // which is admitted only while the session is in maintenance and is bound
+    // to the owner, node and UID admitted by BEGIN.
     bool request_update_session(const ESCBus::UpdateRequest &request, uint32_t owner);
+    bool request_transfer(const ESCBus::TransferRequest &request, uint32_t owner);
 
 private:
     void thread();
