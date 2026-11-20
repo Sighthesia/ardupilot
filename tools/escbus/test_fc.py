@@ -7,6 +7,7 @@ AP_FLAKE8_CLEAN
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -14,9 +15,17 @@ def main():
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory(prefix="escbus-fc-") as temp:
         binary = Path(temp) / "test_protocol"
+        # The frame corpus comes from the shared generator, not from a copy
+        # here: the ESC parser decodes the same bytes this encoder produces.
+        header = Path(temp) / "escbus_generated_vectors.h"
+        with open(header, "wb") as output:
+            subprocess.run([
+                sys.executable, str(root / "tools/escbus/gen_vectors.py"), "--emit-c"
+            ], check=True, stdout=output)
         subprocess.run([
             os.environ.get("CXX", "g++"), "-std=c++11", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g",
+            "-I", temp,
             str(root / "libraries/AP_ESCBase/tests/test_protocol.cpp"), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)

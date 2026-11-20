@@ -214,8 +214,26 @@ B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并
 | `0x05` | NODE_CMD | 飞控 → 广播/单节点 | 4 |
 | `0x06` | NODE_INFO | 电调 → 飞控 | 12 |
 | `0x07` | NODE_ACK | 电调 → 飞控 | 4 |
+| `0x08` | MAINT_LOCK | 飞控 → 单节点 | 1 |
+| `0x09` | MAINT_HELLO | 飞控 → 单节点 | 8 |
+| `0x0A` | MAINT_ENTER | 飞控 → 单节点 | 10 |
+| `0x0B` | MAINT_ERASE | 飞控 → 单节点 | 8 |
+| `0x0C` | MAINT_DATA | 飞控 → 单节点 | 8+n, n=1..22 |
+| `0x0D` | MAINT_VERIFY | 飞控 → 单节点 | 2 |
+| `0x0E` | MAINT_RUN | 飞控 → 单节点 | 2 |
+| `0x0F` | MAINT_ABORT | 飞控 → 单节点 | 0 |
+| `0x10` | MAINT_EXIT | 飞控 → 单节点 | 0 |
+| `0x11` | MAINT_ACK | 电调 → 飞控 | 13 |
 
 未定义类型：**静默丢弃**，不回错误帧。
+
+`0x08..0x11` 是维护/更新通道，契约见 §6.4：它与 CTRL/TEL/PARAM/NODE_* 共用
+帧头与 CRC-16，**按 TYPE 分派**。对使用 legacy 解析器接收的节点，维护帧不会
+进入 CTRL 解码路径，CTRL 帧也不会进入维护解码路径。
+
+这条分派保证**不覆盖**紧凑 CTRL：紧凑格式没有 TYPE/dst/LEN，§4.2.1 的
+嵌套用例仍然成立。维护帧与紧凑帧在同一条字节流上如何分派属于运行期集成
+问题，是 §6.4.7 列出的阻塞项，本节不声称已证明。
 
 ### 3.3 地址
 
@@ -324,6 +342,101 @@ t=1000  下一超帧，poll 轮转 +1
 
 > **为什么不用 16 位油门**：6 路 × 2 字节会让 CTRL 变成 22 字节（440 µs），
 > 超帧占用升到 880 µs。1 µs 的量化误差远小于电机本身的死区。
+
+### 4.2.1 紧凑 CTRL（可选格式，12 字节）
+
+16 字节的 CTRL 在 8-O-1 下占 352 µs，是 1 ms 超帧里最大的一笔固定开销。
+一个只接收、不回传的节点根本用不到 `poll`，也用不到 `node` 与 `len` 字段：
+它的地址是编译期常量，载荷长度是固定的。紧凑格式就是把这些字段去掉之后
+剩下的最小集合。
+
+```
+偏移  长度  字段
+  0     2   SYNC   = 0xB5 0xEC
+  2     1   SEQ    发送方自增序号，回绕 0xFF -> 0x00
+  3     1   FLAGS  与 §4.2 的 flags 同一位定义
+  4     6   THR[0..5]   节点 1..6 的油门，0..255
+ 10     2   CRC16  CRC-16/CCITT-FALSE 覆盖 SEQ..THR[5]（8 字节）
+```
+
+固定 12 字节，8-O-1 下 **264 µs**（8N1 下 240 µs），比 16 字节少 88 µs。
+
+设计约束，逐条都是刻意的：
+
+| 约束 | 原因 |
+|---|---|
+| `SYNC = 0xB5 0xEC`，与 legacy 的 `0xB5 0xEB` 不同 | 两个格式的帧长、字段位置全都不同，必须能在第一个字节之后立刻区分 |
+| 没有 `node` 字节 | 紧凑格式**只有广播**，源恒为飞控、目的恒为全部节点 |
+| 没有 `len` 字节 | 长度固定 12，没有第二种可能 |
+| 没有 `poll` 字段 | 紧凑格式**不允许轮询**。接收方不回传，因此不存在 `B` 线冲突 |
+| CRC 覆盖 `SEQ..THR[5]` | 每一个语义字节都在 CRC 内；`SYNC` 不覆盖，只用于重同步 |
+| `FLAGS` 保留位必须为 0 | 收到保留位非 0 的帧整帧丢弃，不按未来语义猜测执行 |
+
+**`0xB5 0xEC` 不是“绝不会误认”的保证。** 载荷里可以出现任意字节，包括
+`0xB5 0xEC` 本身，所以字节流里可能出现看起来像帧头的东西。安全性来自
+**帧长固定 + CRC + 状态机边界**这三件事的组合：
+
+- 状态机只在一帧结束（CRC 判定完成）之后回到找 `SYNC` 的状态，
+  不会在帧中间接受第二个 `SYNC`。
+- CRC 覆盖 8 个语义字节，误判概率是 1/65536 量级，而不是靠 SYNC 的
+  16 位“唯一性”。
+- 校验失败时**只丢 1 字节**再重新扫描（§7.1），所以一个假帧头不会吞掉
+  后面的真帧。
+
+真实帧的载荷里出现 `B5 EC` 只会让解析器多尝试一个候选起点，最终由 CRC
+否定它。这一点有专门的乱流测试覆盖（`test_escbus.c` 的 `test_compact_noise`）。
+
+**SEQ 语义与 legacy 相同：接收方不按 SEQ 过滤。** 重复帧、跳跃帧、回绕帧
+都会被当作一份完整的状态快照接受。理由：紧凑帧没有增量语义，重放同一帧
+是幂等的；而丢一帧不应该让节点多等一个超时周期。这与 legacy 的行为一致，
+不是新的宽松点。飞控侧仍可用 SEQ 做链路质量统计（§7.3）。
+
+**两种格式不能混用。** 一个节点的电机控制只认一种格式：
+
+- 用 legacy CTRL 的节点只解析 `B5 EB` 帧。
+- 用紧凑 CTRL 的节点只解析 `B5 EC` 帧。
+
+没有“自动识别两种格式”的模式。自动双格式会让一个噪声字节有机会把节点
+切到另一种解释上，而两种解释对同一段字节给出完全不同的油门——这正是
+`direct_app.c` 的安全闸门要避免的那类含糊。格式由编译期/重启期配置决定，
+运行期不切换。
+
+这条约束是**单解析器**约束，不是帧来源认证：
+
+- “不混解码”意味着一个节点里只编译一个解析器，不会按字节猜格式；它
+  **不**意味着另一种格式的字节流一定被拒绝。紧凑帧没有 TYPE、目的地址
+  和 LEN，解析器只看到一段连续字节，所以只要**任意**载荷里有一组
+  12 字节满足 `0xB5 0xEC` + 保留位为 0 + CRC 正确，它就会被当成一帧
+  CTRL。CRC 只证明这 12 字节彼此自洽，**不提供来源、类型或容器归属
+  的认证**。
+- 因此“旧 legacy 帧绝不能被紧凑节点接收”“管理帧绝不可能解锁紧凑节点”
+  这类绝对断言**只对用 legacy 解析器接收的节点成立**：那里有 TYPE、
+  dst、LEN 三重字段可以拒绝。紧凑节点没有这些字段可用。
+- 已确认的最小例子：生产编码器构造的合法 legacy `PARAM_RSP`（`LEN=32`，
+  帧长 40 字节）若其载荷开头内嵌一帧全零油门的 compact CTRL，紧凑解析器
+  会接受它。两侧宿主测试都断言了这个行为
+  （FC `test_protocol.cpp`、ESC `test_escbus.c` 的
+  `test_compact_inside_legacy_mgmt`），并注明这是已知解析器行为，不是
+  安全接受检查。
+- 混合 legacy 任意载荷不受支持。本节不声称已枚举所有 `B5 EC` 可行位置：
+  一个 16 字节的合法 legacy CTRL 内部是否存在能满足 CRC 的起点属于构造
+  问题，尚未证实；能确定的是“单解析器”本身不构成对 legacy 字节流的拒绝
+  保证。
+- 结论：**把管理帧发给只认紧凑 CTRL 的节点属于不受支持的配置。**
+  成对升级的前提是两端同为 legacy，或两端同为紧凑（紧凑节点不参与管理
+  事务），不存在混合格式的可用组合。
+
+**管理通道仍然只用 legacy 格式。** PARAM_REQ/RSP、NODE_CMD/INFO/ACK、TEL
+都带地址与长度，紧凑格式表达不了，也不需要：它们不是 1 kHz 热路径。
+一个用紧凑 CTRL 的节点如果要参与管理事务，管理帧仍按 §3 的 legacy 格式
+收发。对用 legacy 解析器接收的节点，管理帧**不能**产生解锁效果——只有
+CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
+
+**解锁本身仍需零油门握手。** 即使某一帧被当作 CTRL 接受，`ARM` 位也只是
+“允许解锁”，`direct_app.c` 的零输入计数与 `directAppMotorEnablePermitted()`
+仍要满足才进入 `ARMED`（§4.4）。所以任何外来帧都不能单凭自己让电机转起来；
+但“只影响油门、不影响解锁”这句话也不能引申成“外来帧完全无害”——把一个
+已被接受的帧当作状态快照应用，本身就不是认证过的来源。
 
 ### 4.3 TEL 帧（`TYPE=0x02`）
 
@@ -558,6 +671,216 @@ t=1000  下一超帧，poll 轮转 +1
 
 ---
 
+## 6.4 维护 / 更新通道（MAINT）
+
+这一节定义**线格式**。它不包含 IAP 操作、UART 细节或飞控运行期状态：
+载荷的语义判定（nonce、token、块顺序、镜像范围、提交）属于
+`escupdate_session_accept()` 与会话状态机，运行期接线属于后续任务。
+
+**本节只是软件契约。** 它不表示总线电气可用、不表示已刷写、不表示可以上机。
+§2.2/§2.3 的电气结论（尤其是 `B` 线回传）仍然只能由另行授权的测量确认。
+
+### 6.4.1 隔离与寻址
+
+| 规则 | 内容 |
+|---|---|
+| TYPE 隔离 | 维护帧的 TYPE 只有 `0x08..0x11`。legacy 解码器按 TYPE 分派，TYPE=`0x01` 才进 CTRL 解码器，所以维护载荷不可能被当成油门；反向也不成立。**此条对紧凑格式无效**，见 §6.4.7 |
+| 紧凑格式 | 紧凑 CTRL（`B5 EC`）没有 TYPE/dst/LEN，进不了 legacy 解析器，因此**也到不了维护层**。反过来，按 §4.2.1，紧凑解析器对 12 字节窗口的接受是已知行为，本节不声称它能拒绝维护帧 |
+| 单播 | 维护帧**没有广播**：请求 `src=0x0`、`dst=1..6`；ACK `src=1..6`、`dst=0x0`。收到 `dst=0x0F` 的维护帧必须丢弃 |
+| 来源 | 只有飞控发请求；节点之间、节点到飞控都不发请求 |
+| 回环 | §2.3 的 `src == 本机` 丢弃规则对维护帧同样适用 |
+| 应答 | **只有被寻址的节点回 `MAINT_ACK`**；没有独立的 ERR 帧，失败也是 ACK |
+| 全体锁 | 没有“广播 LOCK”。先把六个节点都锁死是**调用方（飞控）策略**：逐个单播 `MAINT_LOCK` 并收齐六个 ACK 之后才允许复位目标节点。线格式不能把这件事表达成一条广播 |
+
+### 6.4.2 请求载荷
+
+多字节字段**小端**，与其余帧一致。`LEN` 必须等于下表的值，否则整帧丢弃。
+
+**MAINT_LOCK（`0x08`，1 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 1 | `node` | 目标节点 1..6，必须等于帧头 `dst` |
+
+**MAINT_HELLO（`0x09`，8 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 1 | `node` | 目标节点 1..6，必须等于帧头 `dst` |
+| 1 | 7 | `uid[7]` | 目标 `CHIPID0..6`，全 0 非法 |
+
+**MAINT_ENTER（`0x0A`，10 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 1 | `node` | 目标节点 1..6，必须等于帧头 `dst` |
+| 1 | 7 | `uid[7]` | 目标 `CHIPID0..6`，全 0 非法 |
+| 8 | 2 | `nonce` | 本次握手随机数；0 由会话层拒绝（`ERR_NONCE`） |
+
+**MAINT_ERASE（`0x0B`，8 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 2 | `token` | 会话 token |
+| 2 | 2 | `image_length` | 期望镜像字节数，与 CRC 是**两个独立字段** |
+| 4 | 4 | `image_crc32` | 期望镜像 CRC32/ISO-HDLC |
+
+`image_crc32` 在线格式上就叫 CRC，**永远不写成地址**。语义层把 CRC 放在
+32 位 `offset` 字段里传递（§6.4.6），那是进程内结构体的复用，不是线格式。
+
+**MAINT_DATA（`0x0C`，8+n 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 2 | `token` | 会话 token |
+| 2 | 2 | `sequence` | 块序号，从 1 开始，逐块 +1 |
+| 4 | 3 | `offset` | 应用区偏移（24 位）；`0` 对应 `0xFF1000`，不是绝对地址 |
+| 7 | 1 | `chunk_len` | `n`，1..22 |
+| 8 | n | `chunk[n]` | 块数据 |
+
+`n` 上限是 22（`ESCUPDATE_MAX_CHUNK_BYTES`）：8 字节头 + 22 字节数据 = 30，
+在 `ESCBUS_MAX_PAYLOAD = 32` 以内。`LEN` 与 `chunk_len` 必须一致
+（`LEN == 8 + chunk_len`），否则整帧丢弃。
+
+**MAINT_VERIFY（`0x0D`）/ MAINT_RUN（`0x0E`，各 2 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 2 | `token` | 会话 token |
+
+**MAINT_ABORT（`0x0F`）/ MAINT_EXIT（`0x10`，各 0 字节）**
+
+没有载荷。`ABORT` 放弃会话并保持零输出；`EXIT` 是退出维护模式的唯一命令
+（重启也退出）。两者都不携带 token：任何能寻址到本节点的故障恢复命令都
+应该能生效。
+
+### 6.4.3 状态码
+
+`ACK.status` 只有下表的值。**未知状态码整帧拒绝**，不允许按“小于 0x10 即成功”
+去猜一个将来新增的值。
+
+| 值 | 名称 | 含义 |
+|---|---|---|
+| `0x00` | `ACCEPTED` | 请求已受理；**不证明**擦除/写入/提交已完成 |
+| `0x01` | `CRC_MATCHED` | 仅 VERIFY：整幅镜像 CRC 相符，但 manifest 提交未确认 |
+| `0x02` | `VERIFIED` | 仅 VERIFY：CRC 相符**且**已提交的 16 字节 manifest 回读一致 |
+| `0x03` | `COMMITTED` | 仅 RUN：提交已确认，允许启动应用 |
+| `0x10` | `ERR_KIND` | 未知请求 TYPE |
+| `0x11` | `ERR_NODE` | 帧头 dst / 载荷 node 与本机不符 |
+| `0x12` | `ERR_UID` | UID 不匹配 |
+| `0x13` | `ERR_STATE` | 当前状态不允许该命令 |
+| `0x14` | `ERR_NONCE` | nonce 为 0 或与上一次相同 |
+| `0x15` | `ERR_TOKEN` | 会话 token 缺失或不符 |
+| `0x16` | `ERR_SEQUENCE` | 块序号重复或跳号 |
+| `0x17` | `ERR_OFFSET` | offset 不是下一个连续偏移 |
+| `0x18` | `ERR_LENGTH` | 载荷长度或 `chunk_len` 非法 |
+| `0x19` | `ERR_RANGE` | offset/chunk 超出应用区 |
+| `0x1A` | `ERR_CRC` | VERIFY 时镜像 CRC 不符 |
+| `0x1B` | `ERR_MANIFEST` | manifest 非法或回读不符 |
+
+**成功阶梯是单调的**：`ACCEPTED < CRC_MATCHED < VERIFIED < COMMITTED`。
+`status >= 0x10` 一律是失败。
+
+**每个请求只有一个成功状态**，收到别的档位都算“还没有成功”，必须继续等待
+或中止：
+
+| 请求 | 唯一算成功的 status | 其它档位的含义 |
+|---|---|---|
+| `MAINT_LOCK` / `MAINT_HELLO` / `MAINT_ENTER` / `MAINT_ERASE` / `MAINT_DATA` / `MAINT_ABORT` / `MAINT_EXIT` | `ACCEPTED`（`0x00`） | `CRC_MATCHED`/`VERIFIED`/`COMMITTED` 不是本操作的语义，按异常处理 |
+| `MAINT_VERIFY` | `VERIFIED`（`0x02`） | `ACCEPTED`/`CRC_MATCHED` 只表示已受理或 CRC 相符，**不是成功** |
+| `MAINT_RUN` | `COMMITTED`（`0x03`） | `ACCEPTED`/`CRC_MATCHED`/`VERIFIED` 都**不是**“可以启动” |
+
+**CRC 相符不等于已刷写。** `0x00`/`0x01` 都不允许被读成“镜像已提交”。
+只有 `VERIFIED`（`0x02`）与 `COMMITTED`（`0x03`）是在 loader 写入并回读
+确认了完整 16 字节 manifest 之后才允许出现的状态；`RUN` 的成功应答是
+`COMMITTED`，在此之前必须拒绝。
+
+### 6.4.4 ACK 载荷（`0x11`，14 字节）
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 1 | `request` | 被应答的请求 TYPE（`0x08..0x10`） |
+| 1 | 1 | `status` | §6.4.3 |
+| 2 | 1 | `node` | 应答节点地址 1..6，等于帧头 `src` |
+| 3 | 1 | `request_seq` | 被应答请求帧的 `SEQ`，原样回显 |
+| 4 | 1 | `series` | DATA：被处理块的 `sequence` 低字节；其余为 0 |
+| 5 | 2 | `token` | 会话相关请求（ENTER/DATA/VERIFY/RUN）回显会话 token；LOCK/HELLO/ABORT/EXIT 为 0；`ERR_TOKEN` 为 0 |
+| 7 | 7 | `uid[7]` | 仅 HELLO/ENTER 成功时为节点 UID；其余全 0 |
+
+固定 14 字节，长度不符整帧丢弃。未知 `request`（不在 `0x08..0x10` 内）或未知
+`status` 整帧丢弃。
+
+**应答必须逐项对上请求**，缺一项都不能算作这次请求的回复：
+
+| 检查 | 规则 |
+|---|---|
+| 类型 | `ack.request` 等于刚发出的请求 TYPE |
+| 节点 | 帧头 `src` == `ack.node` == 该请求的帧头 `dst`（1..6） |
+| 目的 | 帧头 `dst` == `0x0`（飞控） |
+| 序号 | `ack.request_seq` == 该请求帧的 `SEQ`；陈旧/重复应答在这里被拒 |
+| token | ENTER/DATA/VERIFY/RUN 要求 `ack.token` == 会话 token；其它请求忽略 |
+| 状态 | 只有 §6.4.3 表中该请求对应的成功状态才算完成 |
+
+`request_seq` 只有 8 位，长期运行会回绕；比较时必须和发送窗口一起判断——
+只接受最近一个已发送且未确认的 `SEQ`，不能把任意 8 位相等当成匹配。
+
+### 6.4.5 会话流程（飞控侧策略）
+
+线格式只定义消息；下面这条顺序是**飞控侧策略**，两侧必须一致才有安全意义：
+
+1. 飞控确认 Disarmed 且安全开关允许，六个输出槽位写 0。
+2. 对每个节点单播 `MAINT_LOCK(node)`，收齐六个 `ACCEPTED`。任一超时或失败
+   则整次更新放弃，输出保持 0。**这就是全体锁屏障，它不是一条广播帧。**
+3. 对目标节点发 `MAINT_HELLO(node, uid)`；UID 不符则停止。
+4. `MAINT_ENTER(node, uid, nonce)`；ACK 携带 ESC 生成的**非零**会话 token。
+5. `MAINT_ERASE(token, image_length, image_crc32)`；ACK 为 `ACCEPTED` 才进入
+   数据阶段。
+6. `MAINT_DATA(token, sequence, offset, chunk)`，从 `sequence = 1`、
+   `offset = 0` 开始逐块连续。每块的 ACK 必须 `ACCEPTED`、`series` 与
+   发送的 `sequence` 低字节一致、`request_seq` 与本帧 SEQ 一致、`token`
+   与会话 token 一致，否则重发或中止。
+7. `MAINT_VERIFY(token)`。`VERIFIED` 才算完成；`CRC_MATCHED` 只表示 CRC
+   相符、提交未确认，必须继续等待或中止。
+8. `MAINT_RUN(token)`；只有 `COMMITTED` 表示可以启动应用。`VERIFIED`
+   不是 RUN 的成功状态。
+9. 任何异常 → `MAINT_ABORT`（或直接 `MAINT_EXIT`），输出保持 0。
+   恢复需要显式 `MAINT_EXIT` 或重启。
+
+维护模式下该节点不得解释任何 CTRL（含 `ARM` 位），也不得回 TEL；正常控制
+路径要等 `MAINT_EXIT` 之后才重新可用。**这条是运行期行为，本节只定义线格式
+上的入口与出口，具体实现与测试属于后续任务。**
+
+### 6.4.6 与会话语义（Task 2）的映射
+
+| 线格式 | `escupdate_message_t` |
+|---|---|
+| `MAINT_LOCK` | `ESCUPDATE_KIND_LOCK`，`node = dst` |
+| `MAINT_HELLO` | 无对应语义（身份探测，不进会话状态机） |
+| `MAINT_ENTER` | `ESCUPDATE_KIND_ENTER`，`node`/`uid`/`nonce`；会话 token 来自 ACK |
+| `MAINT_ERASE` | `ESCUPDATE_KIND_ERASE_APP`，`length = image_length`，`offset = image_crc32`（CRC 载体，**不是地址**） |
+| `MAINT_DATA` | `ESCUPDATE_KIND_DATA`，`token`/`sequence`/`offset`/`length = chunk_len` |
+| `MAINT_VERIFY` | `ESCUPDATE_KIND_VERIFY` |
+| `MAINT_RUN` | `ESCUPDATE_KIND_RUN` |
+| `MAINT_ABORT` | `ESCUPDATE_KIND_ABORT` |
+| `MAINT_EXIT` | 无对应语义（退出维护模式） |
+
+`DATA` 的 `offset` 是应用区内偏移：`应用绝对地址 = 0xFF1000 + offset`，
+有效范围 `0 <= offset < 0xE600`（`ESCUPDATE_MAX_IMAGE_BYTES`）。
+
+### 6.4.7 本节**不**证明的事（运行期阻塞项）
+
+- **混合流分派未验证。** §4.2.1 已确认紧凑解析器没有 TYPE/dst/LEN：任意
+  12 字节窗口满足 `B5 EC` + 保留位 0 + CRC 就会被当成一帧 CTRL。因此
+  “维护帧不会变成油门”只对 legacy 解析器成立。把 legacy 维护通道与紧凑
+  CTRL 放在同一个节点上如何分派、能否分派，必须在合并后的实际字节流上
+  测试，这之前属于运行期阻塞项。
+- **本节的向量只是逐帧语料。** 语料全部通过只说明每一帧编解码自洽，不说明
+  多条流混在一起时解析器仍然正确。
+- **没有电气结论。** `B` 线回传、`A`/`B` 同时驱动、27 mA 环路电流等仍按
+  §12.2 处理，软件测试不能替代测量。
+- **没有运行期实现。** 维护模式接管 CTRL、强制零输出、屏蔽 TEL、超时
+  fail-closed 全部属于后续任务；本节只固定线格式。
+
 ## 7. 错误处理
 
 ### 7.1 接收方（两侧通用）
@@ -615,6 +938,38 @@ SYNC，此时按 LEN 跳会跳过真正的帧头。
 | 默认波特率 | `500`（即 500000） |
 | `SERIAL3_PROTOCOL` | `52` |
 | RX/TX buffer | RX 128 / TX 64（RX 要能放下一个超帧的所有 TEL） |
+
+### 8.1.1 控制帧格式选择
+
+参数 `SERVO_ESCB_FMT`（`AP_ESCBase` 的 `FMT`）：
+
+| 值 | 含义 |
+|---|---|
+| 0 | legacy 16 字节 CTRL（默认） |
+| 1 | compact 12 字节 CTRL |
+
+约束：
+
+- **重启生效。** 工作线程在第一次 `update()` 时把参数值锁存到自己的
+  格式字段，之后不再读参数。运行期改参数不会切换格式——否则一次
+  意外的参数写入就能在飞行中改变线格式。
+- **compact 强制 poll=0。** 紧凑帧没有 `poll` 字段，所以 `FMT=1` 时
+  `POLL` 参数被忽略；工作线程不发送 legacy CTRL，也就不存在
+  “用紧凑格式但要求回传”这种自相矛盾的组合。
+- **不混解码。** 工作线程只实例化一个解析器，只接受与自己发送格式
+  匹配的帧类型：compact 模式下不解析任何接收帧（节点不回传），
+  legacy 模式下只接受 §3 的 legacy 帧。上电或参数变更后 UART 里
+  可能残留上一个格式的字节，因此工作线程在 `begin()` 之后重置解析器
+  并丢弃一次接收缓冲，不把残留字节当作新格式的第一帧。这是“单解析器”
+  约束，不是帧来源认证：紧凑格式本身没有 TYPE/dst/LEN 可查，详见
+  §4.2.1。
+- **成对配置是前提。** 飞控的 `SERVO_ESCB_FMT` 与电调编译变体必须一致；
+  混协议发送不受支持，两端格式不同的组合不在验证范围内。
+- **紧凑模式下不排空 RX 是已知未测负载。** `FMT=1` 时工作线程不读接收
+  队列，而 R30 又把 A 与 B 桥接（§2.3），所以自己发出的帧会不断写入
+  DMA 环形缓冲，溢出后只计在 UART 驱动的丢字节统计里（不打印、不影响
+  发送）。这条路径的 CPU/内存压力**未测**，只作为已知负载记录，不是
+  已量化的开销。
 
 ### 8.2 发送时机
 
@@ -832,6 +1187,88 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 每个语料帧都要能往返解码回原始字段（`parse_frame()` 已断言）。
 
+### 10.4 紧凑帧语料（12 字节）
+
+同样是 8-O-1、22.0 µs/字节。生成器与文档一致性由 `check_sync.py` 断言。
+
+| 帧 | 字节 | 长度 | 线上时间 |
+|---|---|---|---|
+| compact CTRL 50% node3, ARM | `B5 EC 10 01 00 00 80 00 00 00 69 D3` | 12 | 264 µs |
+| compact CTRL disarmed | `B5 EC 11 00 00 00 00 00 00 00 4B 59` | 12 | 264 µs |
+| compact CTRL all slots, ARM+BRAKE+DIR_REV | `B5 EC 12 07 FF FF FF FF FF FF 0D B7` | 12 | 264 µs |
+| compact CTRL slot edges, ARM, seq 0xFF | `B5 EC FF 01 01 02 03 04 05 06 C4 1C` | 12 | 264 µs |
+
+### 10.5 紧凑帧解码校验
+
+| 帧 | seq | flags | thr |
+|---|---|---|---|
+| compact CTRL 50% node3, ARM | `0x10` | `0x01` | `00 00 80 00 00 00` |
+| compact CTRL disarmed | `0x11` | `0x00` | `00 00 00 00 00 00` |
+| compact CTRL all slots, ARM+BRAKE+DIR_REV | `0x12` | `0x07` | `FF FF FF FF FF FF` |
+| compact CTRL slot edges, ARM, seq 0xFF | `0xFF` | `0x01` | `01 02 03 04 05 06` |
+
+### 10.6 跨实现测试的做法
+
+两侧的宿主机测试**不各自维护一份算法副本**。两边都用
+`tools/escbus/gen_vectors.py --emit-c` 生成同一个 C 头文件：
+
+```
+飞控：tools/escbus/test_fc.py     -> 编译 production ESCBase_Protocol.h + 生成的头
+电调：tools/escbus/run_host_tests.py -> 编译 production escbus.c + 生成的头
+```
+
+飞控侧的编码器把字段编成字节，断言等于生成器的字节；电调侧的解析器
+把同一批字节解回字段，断言等于生成器记下的字段。两边都通过，才说明
+“飞控真的能编出电调真的能解的东西”，而不是两边各自自洽。
+
+### 10.7 维护 / 更新帧语料
+
+同样是 8-O-1、22.0 µs/字节，生成器与文档一致性由 `check_sync.py` 断言。
+
+| 帧 | 字节 | 长度 | 线上时间 |
+|---|---|---|---|
+| MAINT_LOCK node3 | `B5 EB 48 03 50 01 03 C4 09` | 9 | 198 us |
+| MAINT_HELLO node3 | `B5 EB 49 03 51 08 03 11 22 33 44 55 66 77 3C 1C` | 16 | 352 us |
+| MAINT_ENTER node3 | `B5 EB 4A 03 52 0A 03 11 22 33 44 55 66 77 34 12 40 E8` | 18 | 396 us |
+| MAINT_ERASE node3 | `B5 EB 4B 03 53 08 02 01 00 E6 26 39 F4 CB 7C 47` | 16 | 352 us |
+| MAINT_DATA node3 4 bytes at 0 | `B5 EB 4C 03 54 0C 02 01 01 00 00 00 00 04 DE AD BE EF 76 FD` | 20 | 440 us |
+| MAINT_DATA node3 22 bytes at 0xE5EA | `B5 EB 4C 03 55 1E 02 01 02 00 EA E5 00 16 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 A6 38` | 38 | 836 us |
+| MAINT_VERIFY node3 | `B5 EB 4D 03 56 02 02 01 8E 10` | 10 | 220 us |
+| MAINT_RUN node3 | `B5 EB 4E 03 57 02 02 01 36 44` | 10 | 220 us |
+| MAINT_ABORT node3 | `B5 EB 4F 03 58 00 E0 F4` | 8 | 176 us |
+| MAINT_EXIT node3 | `B5 EB 50 03 59 00 1C 8C` | 8 | 176 us |
+| MAINT_ACK lock accepted | `B5 EB 51 30 5A 0E 08 00 03 50 00 00 00 00 00 00 00 00 00 00 6E 05` | 22 | 484 us |
+| MAINT_ACK hello ok | `B5 EB 51 30 5B 0E 09 00 03 51 00 00 00 11 22 33 44 55 66 77 08 C8` | 22 | 484 us |
+| MAINT_ACK enter ok | `B5 EB 51 30 5C 0E 0A 00 03 52 00 02 01 11 22 33 44 55 66 77 14 BA` | 22 | 484 us |
+| MAINT_ACK verify crc matched | `B5 EB 51 30 5D 0E 0D 01 03 56 00 02 01 00 00 00 00 00 00 00 B5 7D` | 22 | 484 us |
+| MAINT_ACK verify verified | `B5 EB 51 30 5E 0E 0D 02 03 56 00 02 01 00 00 00 00 00 00 00 92 95` | 22 | 484 us |
+| MAINT_ACK data accepted | `B5 EB 51 30 5F 0E 0C 00 03 54 01 02 01 00 00 00 00 00 00 00 04 E0` | 22 | 484 us |
+| MAINT_ACK run committed | `B5 EB 51 30 60 0E 0E 03 03 57 00 02 01 00 00 00 00 00 00 00 36 3C` | 22 | 484 us |
+| MAINT_ACK data token error | `B5 EB 51 30 61 0E 0C 15 03 54 01 00 00 00 00 00 00 00 00 00 67 0E` | 22 | 484 us |
+
+### 10.8 维护 / 更新帧字段校验
+
+| 帧 | type | src | dst | seq | 字段 |
+|---|---|---|---|---|---|
+| MAINT_LOCK node3 | `0x08` | 0 | `0x3` | `0x50` | node=0x03 |
+| MAINT_HELLO node3 | `0x09` | 0 | `0x3` | `0x51` | node=0x03, uid=11 22 33 44 55 66 77 |
+| MAINT_ENTER node3 | `0x0A` | 0 | `0x3` | `0x52` | node=0x03, uid=11 22 33 44 55 66 77, nonce=0x1234 |
+| MAINT_ERASE node3 | `0x0B` | 0 | `0x3` | `0x53` | token=0x0102, image_length=0xE600, image_crc32=0xCBF43926 |
+| MAINT_DATA node3 4 bytes at 0 | `0x0C` | 0 | `0x3` | `0x54` | token=0x0102, sequence=0x0001, offset=0x000000, chunk_len=0x04, chunk=DE AD BE EF |
+| MAINT_DATA node3 22 bytes at 0xE5EA | `0x0C` | 0 | `0x3` | `0x55` | token=0x0102, sequence=0x0002, offset=0x00E5EA, chunk_len=0x16, chunk=01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 |
+| MAINT_VERIFY node3 | `0x0D` | 0 | `0x3` | `0x56` | token=0x0102 |
+| MAINT_RUN node3 | `0x0E` | 0 | `0x3` | `0x57` | token=0x0102 |
+| MAINT_ABORT node3 | `0x0F` | 0 | `0x3` | `0x58` |  |
+| MAINT_EXIT node3 | `0x10` | 0 | `0x3` | `0x59` |  |
+| MAINT_ACK lock accepted | `0x11` | 3 | `0x0` | `0x5A` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0000, request=0x08, status=0x00, request_seq=0x50, series=0x00 |
+| MAINT_ACK hello ok | `0x11` | 3 | `0x0` | `0x5B` | node=0x03, uid=11 22 33 44 55 66 77, token=0x0000, request=0x09, status=0x00, request_seq=0x51, series=0x00 |
+| MAINT_ACK enter ok | `0x11` | 3 | `0x0` | `0x5C` | node=0x03, uid=11 22 33 44 55 66 77, token=0x0102, request=0x0A, status=0x00, request_seq=0x52, series=0x00 |
+| MAINT_ACK verify crc matched | `0x11` | 3 | `0x0` | `0x5D` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0D, status=0x01, request_seq=0x56, series=0x00 |
+| MAINT_ACK verify verified | `0x11` | 3 | `0x0` | `0x5E` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0D, status=0x02, request_seq=0x56, series=0x00 |
+| MAINT_ACK data accepted | `0x11` | 3 | `0x0` | `0x5F` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0C, status=0x00, request_seq=0x54, series=0x01 |
+| MAINT_ACK run committed | `0x11` | 3 | `0x0` | `0x60` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0E, status=0x03, request_seq=0x57, series=0x00 |
+| MAINT_ACK data token error | `0x11` | 3 | `0x0` | `0x61` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0000, request=0x0C, status=0x15, request_seq=0x54, series=0x01 |
+
 ---
 
 ## 11. 两侧实现清单
@@ -840,23 +1277,22 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 | 项 | 文件 | 状态 |
 |---|---|---|
-| 帧编解码 + CRC | 新增 `libraries/AP_ESCBase/AP_ESCBase.cpp` | 待实现 |
-| 超帧调度（1 kHz 门限） | `AP_ESCBase::update()` | 待实现 |
-| 参数事务串行化 | `AP_ESCBase` | 待实现 |
-| 节点发现 / 地址分配 | `AP_ESCBase` | 待实现 |
-| `SerialProtocol_ESCBase = 52` | `libraries/AP_SerialManager/AP_SerialManager.h` | 待实现 |
-| 默认协议 + 500 kbaud | `hwdef/UluluDriveDayun/hwdef.dat` | 待实现 |
-| `AP_ESC_Telem` 接入 | `AP_ESCBase` → `update_telem_data()` | 待实现 |
-| 打开 `HAL_WITH_ESC_TELEM` | hwdef | 待实现 |
-| 发送点 | `SRV_Channels::push()` 里调用 `escbase.update()` | 待实现 |
-| 单元测试 | `libraries/AP_ESCBase/tests/test_escbase.cpp` | 待实现 |
+| 帧编解码 + CRC | `libraries/AP_ESCBase/ESCBase_Protocol.h` | ✅ 已实现 |
+| 超帧调度（1 kHz 门限） | `AP_ESCBase::thread()` 的 `Cadence` | ✅ 已实现 |
+| 控制帧格式选择 | `AP_ESCBase` 的 `SERVO_ESCB_FMT` | ✅ 已实现（§8.1.1） |
+| 参数事务串行化 | `AP_ESCBase` | ⬜ 待实现 |
+| 节点发现 / 地址分配 | `AP_ESCBase` | ⬜ 待实现 |
+| `SerialProtocol_ESCBase = 52` | `libraries/AP_SerialManager/AP_SerialManager.h` | ✅ 已实现 |
+| 默认协议 + 500 kbaud | `hwdef/UluluDriveDayun/hwdef.dat` | ✅ 已实现 |
+| `AP_ESC_Telem` 接入 | `AP_ESCBase` → `update_telem_data()` | ✅ 已实现 |
+| 打开 `HAL_WITH_ESC_TELEM` | hwdef | ✅ 已实现 |
+| 发送点 | `SRV_Channels::push()` 里调用 `escbase.update()` | ✅ 已实现 |
+| 单元测试 | `libraries/AP_ESCBase/tests/test_protocol.cpp` | ✅ 已实现 |
+| 维护/更新帧编解码 | `libraries/AP_ESCBase/ESCBase_Protocol.h`（纯协议层） | ✅ 已实现（§6.4） |
+| 维护会话与全体锁屏障运行期 | `AP_ESCBase` / GCS SERIAL_CONTROL | ⬜ 待实现 |
 
-**要改的既有代码只有一处**：`SRV_Channels::push()` 加 3 行（与现有
-`am32kiss.update()` 并列）。
-
-飞控侧**一行代码都还没写**：`libraries/AP_ESCBase/` 不存在，
-`SerialProtocol_ESCBase = 52` 未定义，`SERIAL3_PROTOCOL` 仍是
-`AM32Kiss` / 115200。当前能编译的固件是原有的 AM32 KISS 单向广播。
+要改的既有代码只有一处：`SRV_Channels::push()` 调用 `escbase.update()`，
+与现有 `am32kiss.update()` 并列。
 
 > **飞控侧的构建前提**：`./waf copter` 缺 `empy`/`pexpect` 会直接退出
 > （`Tools/AP_Periph/wscript` 在加载时硬性 import，即使只编 copter）。
@@ -877,6 +1313,10 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | `signaltimeout` 接管 | `escbus_app.c` 的 `escbusAppEnterTimeout()` | ✅ 已实现 |
 | `ESC_BUS_ENABLED` 开关 | `firmware/Inc/targets.h` | ✅ 已实现（默认 0）|
 | 单元测试（宿主机）| `tools/escbus/test_escbus.c` + `run_host_tests.py` | ✅ 130 checks |
+| 紧凑 CTRL 解析 | `firmware/Inc/escbus.h` 的 `escbus_compact_*` | ✅ 已实现 |
+| 紧凑格式路由 | `ESC_BUS_COMPACT_CTRL`，见 `docs/ESC_BUS_EXTERNAL_RX.md` | ✅ 已实现 |
+| 维护/更新载荷编解码 | `firmware/Inc/escbus.h` + `firmware/Src/escbus.c`（纯协议层） | ✅ 已实现（§6.4） |
+| 维护模式接管 CTRL / 零输出 | `firmware/Src/escbus_app.c` | ⬜ 待实现 |
 | 静态校验 | `verify_direct_app.py` 的 `E-01..E-07` | ✅ 33 checks |
 | 参数读写 | 复用 `eepromBuffer` + `saveEEpromSettings()` | ⬜ 待实现 |
 | NODE_CMD / NODE_INFO | 地址分配、识别、清故障 | ⬜ 待实现 |
