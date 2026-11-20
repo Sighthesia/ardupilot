@@ -750,9 +750,16 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 
 **MAINT_ABORT（`0x0F`）/ MAINT_EXIT（`0x10`，各 0 字节）**
 
-没有载荷。`ABORT` 放弃会话并保持零输出；`EXIT` 是退出维护模式的唯一命令
-（重启也退出）。两者都不携带 token：任何能寻址到本节点的故障恢复命令都
-应该能生效。
+没有载荷，也不携带 token：任何能寻址到本节点的故障恢复命令都应该能生效。
+
+- `ABORT` 放弃会话并保持零输出。它**不**恢复普通控制，也不是 `EXIT` 的替代。
+- `EXIT` 是**唯一**能让节点重新解释 CTRL 的命令，而且只能在会话已经停止、
+  输出为零、并且重新握手成功之后使用。它不是 `ABORT` 的捷径：出错时必须
+  先 `ABORT`，再按流程 `EXIT`。
+- **`ABORT`、超时、链路丢失、复位本身都不会解锁。** 这些事件之后节点仍然
+  不得解释 CTRL，必须重新握手并收到显式 `EXIT` 才恢复。
+- “复位后仍锁”是**目标语义**。当前没有持久化标记，运行期必须在无法证明
+  已 `EXIT` 时保持 fail-closed（见 §6.4.7）；本文不声称固件现在已经做到。
 
 ### 6.4.3 状态码
 
@@ -795,6 +802,12 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 确认了完整 16 字节 manifest 之后才允许出现的状态；`RUN` 的成功应答是
 `COMMITTED`，在此之前必须拒绝。
 
+**`ACCEPTED` 只能在操作已经持久完成之后发出。** 对 `MAINT_ERASE` 与
+`MAINT_DATA`，节点不得在“已受理 / 已排队”时提前回 `ACCEPTED`：只有擦除或
+写入真正完成、并且可以回读确认，才允许回 `ACCEPTED`。否则飞控会把 ACK 当成
+落盘保证，而实际数据可能还在缓冲区里。`VERIFY` 的 `ACCEPTED` 只表示请求已被
+受理，不是 CRC 结论。
+
 ### 6.4.4 ACK 载荷（`0x11`，14 字节）
 
 | 偏移 | 长度 | 字段 | 含义 |
@@ -804,7 +817,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | 2 | 1 | `node` | 应答节点地址 1..6，等于帧头 `src` |
 | 3 | 1 | `request_seq` | 被应答请求帧的 `SEQ`，原样回显 |
 | 4 | 1 | `series` | DATA：被处理块的 `sequence` 低字节；其余为 0 |
-| 5 | 2 | `token` | 会话相关请求（ENTER/DATA/VERIFY/RUN）回显会话 token；LOCK/HELLO/ABORT/EXIT 为 0；`ERR_TOKEN` 为 0 |
+| 5 | 2 | `token` | ENTER 成功时为节点**新签发**的非零会话 token（发送请求时未知）；ERASE/DATA/VERIFY/RUN 的有效应答回显现有 token；LOCK/HELLO/ABORT/EXIT 为 0；`ERR_TOKEN` 为 0 |
 | 7 | 7 | `uid[7]` | 仅 HELLO/ENTER 成功时为节点 UID；其余全 0 |
 
 固定 14 字节，长度不符整帧丢弃。未知 `request`（不在 `0x08..0x10` 内）或未知
@@ -818,11 +831,21 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | 节点 | 帧头 `src` == `ack.node` == 该请求的帧头 `dst`（1..6） |
 | 目的 | 帧头 `dst` == `0x0`（飞控） |
 | 序号 | `ack.request_seq` == 该请求帧的 `SEQ`；陈旧/重复应答在这里被拒 |
-| token | ENTER/DATA/VERIFY/RUN 要求 `ack.token` == 会话 token；其它请求忽略 |
-| 状态 | 只有 §6.4.3 表中该请求对应的成功状态才算完成 |
+| UID | HELLO/ENTER 成功应答的 `uid[7]` 必须等于请求携带的目标 UID；HELLO/ENTER 的失败应答不得携带 UID；其它请求的 `uid` 必须全 0 |
+| token（ENTER） | ENTER 成功应答必须携带**新的非零** token，它就是后续会话 token；发送 ENTER 时无法预先知道它，只能从这条应答里取 |
+| token（ERASE/DATA/VERIFY/RUN） | 有效（非 `ERR_TOKEN`）应答必须回显现有会话 token；`ERR_TOKEN` 应答的 token 为 0，**永远不算成功** |
+| 块序号 | DATA 应答的 `series` 必须等于该块的 `sequence` 低字节；其它请求的 `series` 必须为 0 |
+| 状态 | 只有 §6.4.3 表中该请求对应的成功状态才算完成；VERIFY 的 `CRC_MATCHED` 是进度，不是完成 |
+| 失配（类型/节点/序号） | 帧根本不是本请求的应答（陈旧、重复、别人的）：丢弃并继续等，不能计为成功 |
+| 失配（UID/token/series/状态） | 已经对上类型/节点/序号的应答却与请求上下文矛盾：一律 fail-closed 中止，不能当成进度或成功 |
 
 `request_seq` 只有 8 位，长期运行会回绕；比较时必须和发送窗口一起判断——
 只接受最近一个已发送且未确认的 `SEQ`，不能把任意 8 位相等当成匹配。
+
+**进度与终态是两件事。** VERIFY 收到 `ACCEPTED`/`CRC_MATCHED` 时，飞控必须
+保持该请求未完成，继续等同一个 `request_seq` 的终态应答（`VERIFIED` 或错误）；
+在这之前不得发 `RUN`。若超时仍无终态应答，按失败处理（fail-closed），而不是
+把最后一次进度当成结论。
 
 ### 6.4.5 会话流程（飞控侧策略）
 
@@ -832,23 +855,27 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 2. 对每个节点单播 `MAINT_LOCK(node)`，收齐六个 `ACCEPTED`。任一超时或失败
    则整次更新放弃，输出保持 0。**这就是全体锁屏障，它不是一条广播帧。**
 3. 对目标节点发 `MAINT_HELLO(node, uid)`；UID 不符则停止。
-4. `MAINT_ENTER(node, uid, nonce)`；ACK 携带 ESC 生成的**非零**会话 token。
+4. `MAINT_ENTER(node, uid, nonce)`；ACK 必须回显请求 `SEQ` 与目标 UID，并携带
+   ESC 新生成的**非零**会话 token。该 token 在发送 ENTER 之前无法知道，只能
+   从这条应答里取；取不到（为 0）就按失败处理。
 5. `MAINT_ERASE(token, image_length, image_crc32)`；ACK 为 `ACCEPTED` 才进入
    数据阶段。
 6. `MAINT_DATA(token, sequence, offset, chunk)`，从 `sequence = 1`、
    `offset = 0` 开始逐块连续。每块的 ACK 必须 `ACCEPTED`、`series` 与
    发送的 `sequence` 低字节一致、`request_seq` 与本帧 SEQ 一致、`token`
    与会话 token 一致，否则重发或中止。
-7. `MAINT_VERIFY(token)`。`VERIFIED` 才算完成；`CRC_MATCHED` 只表示 CRC
-   相符、提交未确认，必须继续等待或中止。
+7. `MAINT_VERIFY(token)`。`VERIFIED` 才算完成；`CRC_MATCHED` 只是进度：保持
+   同一请求等待终态应答，不得据此发 `RUN`；没有终态应答就按失败处理。
 8. `MAINT_RUN(token)`；只有 `COMMITTED` 表示可以启动应用。`VERIFIED`
    不是 RUN 的成功状态。
-9. 任何异常 → `MAINT_ABORT`（或直接 `MAINT_EXIT`），输出保持 0。
-   恢复需要显式 `MAINT_EXIT` 或重启。
+9. 任何异常 → `MAINT_ABORT`，**不要用 `EXIT` 代替 `ABORT`**，输出保持 0。
+   `ABORT`、超时、链路丢失、复位都不会自己恢复普通控制。只有在会话已经
+   停止、输出为零、并且重新握手成功之后，才允许发 `MAINT_EXIT`。
 
 维护模式下该节点不得解释任何 CTRL（含 `ARM` 位），也不得回 TEL；正常控制
-路径要等 `MAINT_EXIT` 之后才重新可用。**这条是运行期行为，本节只定义线格式
-上的入口与出口，具体实现与测试属于后续任务。**
+路径只有在**重新握手 + 显式 `MAINT_EXIT`** 之后才重新可用。`EXIT` 不是
+`ABORT` 的替代品，复位也不是解锁手段。**这条是运行期行为，本节只定义线格式
+上的入口与出口；持久化与运行期实现及测试属于后续任务。**
 
 ### 6.4.6 与会话语义（Task 2）的映射
 
@@ -880,6 +907,11 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
   §12.2 处理，软件测试不能替代测量。
 - **没有运行期实现。** 维护模式接管 CTRL、强制零输出、屏蔽 TEL、超时
   fail-closed 全部属于后续任务；本节只固定线格式。
+- **锁的持久化没有实现。** 没有 EEPROM/回归标记，所以“复位后仍然锁住”目前
+  只是目标语义。运行期必须在无法证明已 `EXIT` 时保持 fail-closed（例如上电
+  后仍要求一次握手 + 显式 `EXIT` 才解释 CTRL），并由后续任务实现与测试。
+- **`ACCEPTED` 的持久性没有实现。** 本文要求 ERASE/DATA 的 `ACCEPTED` 只在
+  落盘并可回读之后发出；当前两侧都还没有运行期代码，所以这条只有契约意义。
 
 ## 7. 错误处理
 

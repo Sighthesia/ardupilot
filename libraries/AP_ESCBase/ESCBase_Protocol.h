@@ -428,87 +428,238 @@ inline bool decode_maint_data(const Frame &f, MaintData &out)
     return true;
 }
 
-// Contextual reply matching.  An ACK only answers a request when every field
-// lines up; a stale reply, a reply from another node, or one carrying an old
-// session token is not this request's answer.  request_seq is 8-bit and wraps,
-// so the caller must also only offer the most recent outstanding sequence.
+// Outcome of offering a frame to a matcher.  Anything other than COMPLETED is
+// not permission to move on: IGNORED/PROGRESS keep the request outstanding and
+// FAILED means the caller must abort the session (fail closed).
+enum class MaintReply : uint8_t {
+    IGNORED = 0,   // not this request's reply (stale, foreign, malformed)
+    PROGRESS,      // this request's reply, non-terminal (VERIFY ACCEPTED/CRC_MATCHED)
+    COMPLETED,     // this request's reply carrying its terminal success status
+    FAILED         // this request's reply contradicts the request or carries an error
+};
+
+// Contextual reply matching.  The context a reply must carry differs per
+// request, so there are three entry points and a caller cannot pass a token
+// where a UID belongs:
+//
+//   expect()          LOCK / ERASE / VERIFY / RUN / ABORT / EXIT
+//   expect_identity() HELLO / ENTER (target UID known, session token not)
+//   expect_data()     DATA (session token + block sequence low byte)
+//
+// ENTER is the one request whose reply introduces a value the sender could not
+// know: the node mints a fresh nonzero session token and returns it.  The
+// matcher therefore requires "nonzero", not a specific token, and exposes the
+// accepted reply so the caller can pick the token up.
 class MaintReplyMatcher {
 public:
-    // Arm with the request just sent.  `token` is significant only for
-    // ENTER/DATA/VERIFY/RUN; other requests pass 0 and the token is ignored.
     void expect(uint8_t request, uint8_t node, uint8_t seq, uint16_t token)
     {
-        _request = request;
-        _node = node;
-        _seq = seq;
+        if (request == MAINT_HELLO || request == MAINT_ENTER || request == MAINT_DATA) {
+            reset();                    // needs its dedicated entry point
+            return;
+        }
+        if (request == MAINT_LOCK || request == MAINT_ABORT || request == MAINT_EXIT) {
+            if (token != 0) {
+                reset();                // these replies never carry a token
+                return;
+            }
+        } else if (token == 0) {
+            reset();                    // session requests need the minted token
+            return;
+        }
+        arm(request, node, seq);
         _token = token;
-        _armed = is_maint_request(request) && maint_node_valid(node);
     }
 
-    void reset() { _armed = false; }
-
-    bool armed() const { return _armed; }
-
-    bool accept(const Frame &f)
+    void expect_identity(uint8_t request, uint8_t node, uint8_t seq, const uint8_t uid[7])
     {
-        if (!_armed || f.dst != 0 || f.src != _node) {
-            return false;
+        if ((request != MAINT_HELLO && request != MAINT_ENTER) || maint_uid_is_zero(uid)) {
+            reset();
+            return;
+        }
+        arm(request, node, seq);
+        memcpy(_uid, uid, 7);
+        _identity = true;
+    }
+
+    void expect_data(uint8_t node, uint8_t seq, uint16_t token, uint16_t chunk_sequence)
+    {
+        if (token == 0) {
+            reset();
+            return;
+        }
+        arm(MAINT_DATA, node, seq);
+        _token = token;
+        _series = uint8_t(chunk_sequence & 0xFF);
+    }
+
+    void reset()
+    {
+        _pending = false;
+        _identity = false;
+        _request = 0;
+        _node = 0;
+        _seq = 0;
+        _token = 0;
+        _series = 0;
+    }
+
+    bool pending() const { return _pending; }
+    uint8_t request() const { return _request; }
+    // Decoded reply; meaningful after PROGRESS/COMPLETED/FAILED.
+    const MaintAck &ack() const { return _ack; }
+
+    MaintReply consume(const Frame &f)
+    {
+        if (!_pending || f.dst != 0 || f.src != _node) {
+            return MaintReply::IGNORED;
         }
         MaintAck ack;
         if (!decode_maint_ack(f, ack)) {
-            return false;
+            return MaintReply::IGNORED;
         }
         if (ack.request != _request || ack.node != _node || ack.request_seq != _seq) {
-            return false;
+            return MaintReply::IGNORED;   // stale, duplicate or foreign reply
         }
-        if (_request == MAINT_ENTER || _request == MAINT_DATA ||
-            _request == MAINT_VERIFY || _request == MAINT_RUN) {
-            if (ack.token != _token) {
-                return false;
+
+        // Identity: HELLO/ENTER must name the node we addressed; every other
+        // reply must leave the UID field empty.
+        if (_identity) {
+            if (memcmp(ack.uid, _uid, 7) != 0) {
+                return finish(MaintReply::FAILED, ack);
             }
+        } else if (!maint_uid_is_zero(ack.uid)) {
+            return finish(MaintReply::FAILED, ack);
         }
-        _armed = false;   // one reply per request, including across seq wrap
-        return true;
+
+        // Block sequence: only a DATA reply may carry one, and it must be the
+        // block that was sent.
+        if (_request == MAINT_DATA) {
+            if (ack.series != _series) {
+                return finish(MaintReply::FAILED, ack);
+            }
+        } else if (ack.series != 0) {
+            return finish(MaintReply::FAILED, ack);
+        }
+
+        // ERR_TOKEN always means failure and always carries a zero token, so it
+        // is classified before any token comparison.
+        if (ack.status == MAINT_ERR_TOKEN) {
+            return finish(MaintReply::FAILED, ack);
+        }
+        if (_request == MAINT_ENTER) {
+            // The reply mints the session token; a success without one is unusable.
+            if (!maint_status_is_failure(ack.status) && ack.token == 0) {
+                return finish(MaintReply::FAILED, ack);
+            }
+        } else if (_request == MAINT_ERASE || _request == MAINT_DATA ||
+                   _request == MAINT_VERIFY || _request == MAINT_RUN) {
+            if (ack.token != _token) {
+                return finish(MaintReply::FAILED, ack);
+            }
+        } else if (ack.token != 0) {
+            return finish(MaintReply::FAILED, ack);   // LOCK/HELLO/ABORT/EXIT
+        }
+
+        if (maint_status_is_failure(ack.status)) {
+            return finish(MaintReply::FAILED, ack);
+        }
+        if (maint_status_is_success_for(_request, ack.status)) {
+            return finish(MaintReply::COMPLETED, ack);
+        }
+        if (_request == MAINT_VERIFY && ack.status <= MAINT_CRC_MATCHED) {
+            // Progress only: stay pending for the terminal reply.  The caller
+            // must not treat this as verified and must not send RUN yet.
+            _ack = ack;
+            return MaintReply::PROGRESS;
+        }
+        return finish(MaintReply::FAILED, ack);
     }
 
 private:
+    void arm(uint8_t request, uint8_t node, uint8_t seq)
+    {
+        reset();
+        _request = request;
+        _node = node;
+        _seq = seq;
+        _pending = is_maint_request(request) && maint_node_valid(node);
+    }
+
+    MaintReply finish(MaintReply result, const MaintAck &ack)
+    {
+        _ack = ack;
+        _pending = false;
+        _identity = false;
+        return result;
+    }
+
     uint8_t _request = 0;
     uint8_t _node = 0;
     uint8_t _seq = 0;
     uint16_t _token = 0;
-    bool _armed = false;
+    uint8_t _series = 0;
+    uint8_t _uid[7] {};
+    bool _pending = false;
+    bool _identity = false;
+    MaintAck _ack {};
 };
 
 // All-node lock barrier.  The protocol has no broadcast LOCK, so a session may
-// only proceed after every node acknowledged its own unicast LOCK addressed to
-// it.  Anything else (wrong source, wrong request, non-ACCEPTED status, node
-// that is not 1..6) leaves the barrier closed.
+// only proceed after every node acknowledged its own unicast LOCK.  The barrier
+// owns a matcher, so a reply only counts when it is the contextual answer to
+// the LOCK that was armed: same node, dst=0, echoed request SEQ, ACCEPTED
+// status, and no token/UID/series payload.  Stale or foreign replies leave the
+// barrier closed; an error reply is reported so the caller aborts the update.
 class MaintLockBarrier {
 public:
-    void reset() { _acked = 0; }
-
-    bool accept(const Frame &f, uint8_t expected_node)
+    void reset()
     {
-        MaintAck ack;
-        if (!maint_node_valid(expected_node) || f.src != expected_node) {
+        _acked = 0;
+        _armed_node = 0;
+        _matcher.reset();
+    }
+
+    // Arm for the next unicast LOCK.  Refuses an invalid node, a node that is
+    // already locked, or a second arm before the outstanding reply arrives.
+    bool arm(uint8_t node, uint8_t seq)
+    {
+        if (_matcher.pending() || !maint_node_valid(node) ||
+            (_acked & node_bit(node)) != 0) {
             return false;
         }
-        if (!decode_maint_ack(f, ack)) {
+        _matcher.expect(MAINT_LOCK, node, seq, 0);
+        if (!_matcher.pending()) {
             return false;
         }
-        if (ack.request != MAINT_LOCK || ack.node != expected_node ||
-            ack.status != MAINT_ACCEPTED) {
-            return false;
-        }
-        _acked = uint8_t(_acked | (1U << (expected_node - 1)));
+        _armed_node = node;
         return true;
+    }
+
+    // Offer a candidate reply.  Only COMPLETED sets a bit; FAILED is returned
+    // so the caller aborts the whole update (the barrier stays closed).
+    MaintReply consume(const Frame &f)
+    {
+        const MaintReply reply = _matcher.consume(f);
+        if (reply == MaintReply::COMPLETED) {
+            _acked = uint8_t(_acked | node_bit(_armed_node));
+            _armed_node = 0;
+        } else if (reply == MaintReply::FAILED) {
+            _armed_node = 0;
+        }
+        return reply;
     }
 
     bool all_locked() const { return _acked == uint8_t((1U << NODE_COUNT) - 1U); }
     uint8_t acked() const { return _acked; }
+    uint8_t armed_node() const { return _armed_node; }
 
 private:
+    static uint8_t node_bit(uint8_t node) { return uint8_t(1U << (node - 1)); }
+
     uint8_t _acked = 0;
+    uint8_t _armed_node = 0;
+    MaintReplyMatcher _matcher;
 };
 
 struct Snapshot {

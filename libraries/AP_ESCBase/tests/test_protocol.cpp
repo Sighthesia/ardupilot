@@ -40,7 +40,8 @@ static bool decode_gen_ack(uint8_t index, Frame &frame)
 }
 
 static bool build_ack_frame(uint8_t node, uint8_t request, uint8_t status, uint8_t request_seq,
-                            uint8_t series, uint16_t token, Frame &frame)
+                            uint8_t series, uint16_t token, Frame &frame,
+                            const uint8_t *uid = nullptr)
 {
     uint8_t payload[MAINT_ACK_LEN] {};
     payload[0] = request;
@@ -50,6 +51,9 @@ static bool build_ack_frame(uint8_t node, uint8_t request, uint8_t status, uint8
     payload[4] = series;
     payload[5] = uint8_t(token & 0xFF);
     payload[6] = uint8_t(token >> 8);
+    if (uid != nullptr) {
+        memcpy(payload + 7, uid, 7);
+    }
     uint8_t bytes[MAX_FRAME] {};
     const uint8_t len = encode(MAINT_ACK, node, 0, 0x71, payload, MAINT_ACK_LEN, bytes);
     if (len == 0) {
@@ -348,66 +352,177 @@ int main()
         CHECK(!any);
     }
 
-    // Contextual reply matching: type + node + request SEQ + session token.
+    // Contextual reply matching.  ENTER issues the session token, so it must be
+    // learned from the reply instead of being required up front.
     {
-        Frame lock_reply {}, enter_reply {}, verify_crc {}, data_reply {};
+        Frame lock_reply {}, hello_reply {}, enter_reply {}, verify_crc {}, verify_ok {}, data_reply {};
         CHECK(decode_gen_ack(10, lock_reply));
+        CHECK(decode_gen_ack(11, hello_reply));
         CHECK(decode_gen_ack(12, enter_reply));
         CHECK(decode_gen_ack(13, verify_crc));
+        CHECK(decode_gen_ack(14, verify_ok));
         CHECK(decode_gen_ack(15, data_reply));
 
         MaintReplyMatcher matcher;
-        matcher.expect(MAINT_DATA, 3, 0x54, ESCBUS_GEN_MAINT_TOKEN);
-        CHECK(matcher.accept(data_reply));
-        CHECK(!matcher.accept(data_reply)); // one reply per request
 
-        matcher.expect(MAINT_DATA, 3, 0x55, ESCBUS_GEN_MAINT_TOKEN);
-        CHECK(!matcher.accept(data_reply)); // stale request SEQ
-        matcher.expect(MAINT_DATA, 4, 0x54, ESCBUS_GEN_MAINT_TOKEN);
-        CHECK(!matcher.accept(data_reply)); // wrong node
-        matcher.expect(MAINT_DATA, 3, 0x54, uint16_t(ESCBUS_GEN_MAINT_TOKEN + 1));
-        CHECK(!matcher.accept(data_reply)); // wrong session token
+        // HELLO: identity only, no token.
+        matcher.expect_identity(MAINT_HELLO, 3, 0x51, uid);
+        CHECK(matcher.pending());
+        CHECK(matcher.consume(hello_reply) == MaintReply::COMPLETED);
+        CHECK(!matcher.pending());
+        CHECK(matcher.ack().token == 0);
+        CHECK(memcmp(matcher.ack().uid, uid, 7) == 0);
+
+        // ENTER: the node mints a fresh nonzero token the request cannot know.
+        matcher.expect_identity(MAINT_ENTER, 3, 0x52, uid);
+        CHECK(matcher.consume(enter_reply) == MaintReply::COMPLETED);
+        const uint16_t session_token = matcher.ack().token;
+        CHECK(session_token == ESCBUS_GEN_MAINT_TOKEN);
+        CHECK(session_token != 0);
+        CHECK(matcher.consume(enter_reply) == MaintReply::IGNORED); // one reply only
+
+        // An ENTER success with a zero token is a protocol violation.
+        Frame zero_token_enter {};
+        CHECK(build_ack_frame(3, MAINT_ENTER, MAINT_ACCEPTED, 0x52, 0, 0, zero_token_enter, uid));
+        matcher.expect_identity(MAINT_ENTER, 3, 0x52, uid);
+        CHECK(matcher.consume(zero_token_enter) == MaintReply::FAILED);
+
+        // A reply naming a different UID is a fail-closed contradiction.
+        uint8_t other_uid[7] {};
+        memcpy(other_uid, uid, 7);
+        other_uid[0] = uint8_t(other_uid[0] ^ 0xFF);
+        Frame wrong_uid {};
+        CHECK(build_ack_frame(3, MAINT_HELLO, MAINT_ACCEPTED, 0x51, 0, 0, wrong_uid, other_uid));
+        matcher.expect_identity(MAINT_HELLO, 3, 0x51, uid);
+        CHECK(matcher.consume(wrong_uid) == MaintReply::FAILED);
+
+        // Session requests echo the token learned from ENTER.
+        matcher.expect(MAINT_VERIFY, 3, 0x56, session_token);
+        CHECK(matcher.consume(verify_crc) == MaintReply::PROGRESS);
+        CHECK(matcher.pending());                      // progress is not completion
+        CHECK(matcher.ack().status == MAINT_CRC_MATCHED);
+        CHECK(!maint_status_is_success_for(MAINT_VERIFY, matcher.ack().status));
+        CHECK(matcher.consume(verify_ok) == MaintReply::COMPLETED);
+        CHECK(matcher.ack().status == MAINT_VERIFIED);
+
+        // CRC_MATCHED alone never completes a VERIFY request.
+        matcher.expect(MAINT_VERIFY, 3, 0x56, session_token);
+        CHECK(matcher.consume(verify_crc) == MaintReply::PROGRESS);
+        matcher.reset();
+        CHECK(!matcher.pending());
+
+        // Wrong or zero tokens never complete, even with a terminal status.
+        matcher.expect(MAINT_VERIFY, 3, 0x56, uint16_t(session_token + 1));
+        CHECK(matcher.consume(verify_ok) == MaintReply::FAILED);
+        matcher.expect(MAINT_VERIFY, 3, 0x56, session_token);
+        Frame zero_token_verify {};
+        CHECK(build_ack_frame(3, MAINT_VERIFY, MAINT_VERIFIED, 0x56, 0, 0, zero_token_verify));
+        CHECK(matcher.consume(zero_token_verify) == MaintReply::FAILED);
+
+        // ERR_TOKEN carries a zero token and must never read as success.
+        Frame err_token {};
+        CHECK(decode_gen_ack(17, err_token));
+        matcher.expect_data(3, 0x54, session_token, 1);
+        CHECK(matcher.consume(err_token) == MaintReply::FAILED);
+        CHECK(!maint_status_is_success_for(matcher.ack().request, matcher.ack().status));
+
+        // DATA also matches the block sequence low byte.
+        matcher.expect_data(3, 0x54, session_token, 1);
+        CHECK(matcher.consume(data_reply) == MaintReply::COMPLETED);
+        matcher.expect_data(3, 0x54, session_token, 2);
+        CHECK(matcher.consume(data_reply) == MaintReply::FAILED);       // wrong series
+        matcher.expect_data(3, 0x55, session_token, 1);
+        CHECK(matcher.consume(data_reply) == MaintReply::IGNORED);      // stale request SEQ
+
+        // RUN completes only on COMMITTED.
+        Frame run_verified {}, run_committed {};
+        CHECK(build_ack_frame(3, MAINT_RUN, MAINT_VERIFIED, 0x57, 0, session_token, run_verified));
+        CHECK(build_ack_frame(3, MAINT_RUN, MAINT_COMMITTED, 0x57, 0, session_token, run_committed));
+        matcher.expect(MAINT_RUN, 3, 0x57, session_token);
+        CHECK(matcher.consume(run_verified) == MaintReply::FAILED);
+        matcher.expect(MAINT_RUN, 3, 0x57, session_token);
+        CHECK(matcher.consume(run_committed) == MaintReply::COMPLETED);
+
+        // Arming guards: dedicated entry points and token presence.
+        matcher.expect(MAINT_ENTER, 3, 1, session_token);
+        CHECK(!matcher.pending());
+        matcher.expect(MAINT_DATA, 3, 1, session_token);
+        CHECK(!matcher.pending());
+        matcher.expect(MAINT_ERASE, 3, 1, 0);
+        CHECK(!matcher.pending());
+        matcher.expect(MAINT_LOCK, 3, 1, session_token);
+        CHECK(!matcher.pending());
+        matcher.expect_identity(MAINT_HELLO, 3, 1, zero_uid);
+        CHECK(!matcher.pending());
+        matcher.expect_identity(MAINT_LOCK, 3, 1, uid);
+        CHECK(!matcher.pending());
+        matcher.expect_data(3, 1, 0, 1);
+        CHECK(!matcher.pending());
+
+        // Envelope guards: wrong dst or wrong src are ignored, never completed.
+        Frame wrong_dst {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, wrong_dst));
+        wrong_dst.dst = 1;
         matcher.expect(MAINT_LOCK, 3, 0x50, 0);
-        CHECK(matcher.accept(lock_reply));  // token is not significant for LOCK
-        matcher.expect(MAINT_ENTER, 3, 0x52, ESCBUS_GEN_MAINT_TOKEN);
-        CHECK(matcher.accept(enter_reply));
-        matcher.expect(MAINT_VERIFY, 3, 0x56, ESCBUS_GEN_MAINT_TOKEN);
-        CHECK(matcher.accept(verify_crc));
-        CHECK(!maint_status_is_success_for(verify_crc.payload[0], verify_crc.payload[1]));
-        matcher.expect(CTRL, 3, 1, 0);
-        CHECK(!matcher.armed());
-        CHECK(!matcher.accept(lock_reply));
+        CHECK(matcher.consume(wrong_dst) == MaintReply::IGNORED);
+        wrong_dst.dst = 0;
+        wrong_dst.src = 4;
+        CHECK(matcher.consume(wrong_dst) == MaintReply::IGNORED);
+        CHECK(matcher.pending());
     }
 
-    // All-node lock barrier: six unicast LOCKs, nothing less.
+    // All-node lock barrier: only contextual, matched LOCK replies count.
     {
         MaintLockBarrier barrier;
         CHECK(!barrier.all_locked());
         for (uint8_t node = 1; node <= NODE_COUNT; node++) {
+            CHECK(barrier.arm(node, 0x50));
             Frame reply {};
             CHECK(build_ack_frame(node, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, reply));
-            CHECK(barrier.accept(reply, node));
+            CHECK(barrier.consume(reply) == MaintReply::COMPLETED);
+            CHECK(barrier.armed_node() == 0);
         }
         CHECK(barrier.all_locked());
         CHECK(barrier.acked() == 0x3F);
 
         barrier.reset();
-        Frame reply {};
-        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, reply));
-        CHECK(!barrier.accept(reply, 4));                  // ACK from another node
-        CHECK(!barrier.accept(reply, 0));                  // no node 0
-        CHECK(!barrier.accept(reply, 15));                 // broadcast is not a node
-        Frame hello_ack {};
-        CHECK(build_ack_frame(3, MAINT_HELLO, MAINT_ACCEPTED, 0x51, 0, 0, hello_ack));
-        CHECK(!barrier.accept(hello_ack, 3));              // not a LOCK ack
-        Frame error_ack {};
-        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ERR_STATE, 0x50, 0, 0, error_ack));
-        CHECK(!barrier.accept(error_ack, 3));              // error status never counts
-        Frame good_ack {};
-        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, good_ack));
-        CHECK(barrier.accept(good_ack, 3));
-        CHECK(barrier.accept(good_ack, 3));                // duplicate is idempotent
+        CHECK(barrier.arm(3, 0x50));
+        CHECK(!barrier.arm(4, 0x50));                    // already waiting for 3
+        Frame stale {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x4F, 0, 0, stale));
+        CHECK(barrier.consume(stale) == MaintReply::IGNORED);   // stale request SEQ
+        CHECK(barrier.acked() == 0);
+        CHECK(barrier.armed_node() == 3);                // still waiting for 0x50
+        Frame foreign {};
+        CHECK(build_ack_frame(4, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, foreign));
+        CHECK(barrier.consume(foreign) == MaintReply::IGNORED); // another node
+        CHECK(barrier.acked() == 0);
+        Frame wrong_dst {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0, wrong_dst));
+        wrong_dst.dst = 2;
+        CHECK(barrier.consume(wrong_dst) == MaintReply::IGNORED);   // not addressed to the FC
+        CHECK(barrier.acked() == 0);
+        // A FAILED reply disarms the barrier, so each failure case re-arms first.
+        Frame token_lock {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x50, 0, 0xBEEF, token_lock));
+        barrier.reset();
+        CHECK(barrier.arm(3, 0x50));
+        CHECK(barrier.consume(token_lock) == MaintReply::FAILED);   // LOCK has no token
+        CHECK(barrier.acked() == 0);
+        CHECK(barrier.armed_node() == 0);
+        CHECK(barrier.consume(token_lock) == MaintReply::IGNORED);  // disarmed after failure
+        Frame error_reply {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ERR_STATE, 0x50, 0, 0, error_reply));
+        CHECK(barrier.arm(3, 0x50));   // disarmed by the previous FAILED
+        CHECK(barrier.consume(error_reply) == MaintReply::FAILED);
+        CHECK(barrier.acked() == 0);
+        CHECK(!barrier.arm(15, 0x50));                   // broadcast is not a node
+        CHECK(barrier.arm(3, 0x51));
+        Frame good {};
+        CHECK(build_ack_frame(3, MAINT_LOCK, MAINT_ACCEPTED, 0x51, 0, 0, good));
+        CHECK(barrier.consume(good) == MaintReply::COMPLETED);
         CHECK(barrier.acked() == 0x04);
+        CHECK(!barrier.arm(3, 0x52));                    // already locked
         CHECK(!barrier.all_locked());
     }
 
