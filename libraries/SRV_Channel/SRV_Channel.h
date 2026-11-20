@@ -602,6 +602,12 @@ public:
         return _singleton;
     }
 
+#if AP_ESCBASE_ENABLED
+    // The ESC Bus UART is owned by AP_ESCBase.  Callers may only submit the
+    // bounded update-session request; raw UART access bypasses its ownership.
+    AP_ESCBase &get_escbase() { return escbase; }
+#endif
+
     static void zero_rc_outputs();
 
     // initialize before any call to push

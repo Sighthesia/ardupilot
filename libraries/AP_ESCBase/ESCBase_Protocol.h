@@ -620,6 +620,15 @@ public:
         _matcher.reset();
     }
 
+    // Cancel only the outstanding arm.  Locks that were already acknowledged
+    // stay set, so an aborted session still knows every node that must be
+    // explicitly exited before normal control can resume.
+    void cancel()
+    {
+        _armed_node = 0;
+        _matcher.reset();
+    }
+
     // Arm for the next unicast LOCK.  Refuses an invalid node, a node that is
     // already locked, or a second arm before the outstanding reply arrives.
     bool arm(uint8_t node, uint8_t seq)

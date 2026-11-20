@@ -40,10 +40,65 @@ AP_ESCBase::AP_ESCBase()
     AP_Param::setup_object_defaults(this, var_info);
 }
 
+uint16_t AP_ESCBase::next_nonce()
+{
+    _nonce++;
+    if (_nonce == 0) {
+        _nonce++;
+    }
+    return _nonce;
+}
+
+bool AP_ESCBase::safety_switch_not_engaged() const
+{
+    // AP_HAL names the switch from the output's point of view: SAFETY_DISARMED
+    // is the engaged/safe position.  This matches AP_Arming's
+    // is_armed_and_safety_off(), and SAFETY_NONE is accepted for boards without
+    // a switch.  Maintenance admission follows the same policy as output.
+    return hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED;
+}
+
+bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request, uint32_t owner)
+{
+    if (owner == 0) {
+        return false;
+    }
+
+    const uint32_t now_ms = AP_HAL::millis();
+    WITH_SEMAPHORE(_sem);
+
+    switch (request.command) {
+    case ESCBus::UpdateCommand::BEGIN: {
+        ESCBus::UpdateSession::Admission admission;
+        admission.owner = owner;
+        admission.node = request.node;
+        memcpy(admission.uid, request.uid, sizeof(admission.uid));
+        admission.nonce = next_nonce();
+        const bool disarmed = !hal.util->get_soft_armed();
+        const bool safety_switch_not_engaged = this->safety_switch_not_engaged();
+        const bool emergency_stop = SRV_Channels::get_emergency_stop();
+        if (!_session.begin(admission, disarmed, safety_switch_not_engaged, emergency_stop, now_ms)) {
+            return false;
+        }
+        // Admission is an output inhibition even before the first maintenance
+        // frame leaves the UART.
+        _snapshot.permitted = false;
+        memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
+        _suppress_push = true;
+        return true;
+    }
+    case ESCBus::UpdateCommand::ABORT:
+        return _session.request_abort(owner, request.node, request.uid, now_ms);
+    case ESCBus::UpdateCommand::EXIT:
+        return _session.request_exit(owner, request.node, request.uid, now_ms);
+    }
+    return false;
+}
+
 bool AP_ESCBase::permitted() const
 {
     return hal.util->get_soft_armed() &&
-           hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED &&
+           safety_switch_not_engaged() &&
            !SRV_Channels::get_emergency_stop();
 }
 
@@ -80,6 +135,16 @@ void AP_ESCBase::update()
         return;
     }
 
+    const uint32_t now_ms = AP_HAL::millis();
+    bool session_blocked = false;
+    {
+        WITH_SEMAPHORE(_sem);
+        _session.tick(now_ms, !hal.util->get_soft_armed(),
+                      safety_switch_not_engaged(),
+                      SRV_Channels::get_emergency_stop());
+        session_blocked = _session.output_blocked();
+    }
+
     ESCBus::Snapshot next;
     next.produced_us = AP_HAL::micros();
     next.generation = ++_generation;
@@ -112,6 +177,11 @@ void AP_ESCBase::update()
         }
     }
     next.permitted &= have_output;
+    if (session_blocked) {
+        next.permitted = false;
+        next.poll = false;
+        memset(next.slots, 0, sizeof(next.slots));
+    }
     {
         WITH_SEMAPHORE(_sem);
         if (_suppress_push) {
@@ -145,12 +215,48 @@ void AP_ESCBase::thread()
         // appear to originate in the future and underflow the age calculation.
         const uint32_t now = AP_HAL::micros();
         receive(snapshot, now);
+        const uint32_t now_ms = AP_HAL::millis();
+        {
+            WITH_SEMAPHORE(_sem);
+            _session.tick(now_ms, !hal.util->get_soft_armed(),
+                          safety_switch_not_engaged(),
+                          SRV_Channels::get_emergency_stop());
+        }
         if (cadence.due(now)) {
             if (_reply.node) {
                 _missed_replies++;
                 _reply.node = 0;
             }
-            if (!_uart->tx_pending() && _uart->txspace() >= 16) {
+
+            bool sent_maintenance = false;
+            if (!_uart->tx_pending() && _uart->txspace() >= ESCBus::MAX_FRAME) {
+                ESCBus::UpdateSession::OutFrame out;
+                bool have_maintenance = false;
+                {
+                    WITH_SEMAPHORE(_sem);
+                    have_maintenance = _session.next_frame(now_ms, out);
+                }
+                if (have_maintenance) {
+                    if (_uart->write(out.bytes, out.len) == out.len) {
+                        _sent_frames++;
+                        sent_maintenance = true;
+                    } else {
+                        _tx_errors++;
+                        // A partial packet is not repaired by queueing stale bytes.
+                        _parser.reset();
+                        WITH_SEMAPHORE(_sem);
+                        _session.send_failed(now_ms);
+                    }
+                }
+            }
+
+            bool normal_frame_allowed = false;
+            {
+                WITH_SEMAPHORE(_sem);
+                normal_frame_allowed = _session.normal_frame_allowed();
+            }
+            if (!sent_maintenance && normal_frame_allowed &&
+                !_uart->tx_pending() && _uart->txspace() >= 16) {
                 uint8_t payload[8];
                 const uint8_t poll = snapshot.poll ? _next_node : 0;
                 _safety.payload(snapshot, now, permitted(), poll, payload);
@@ -163,12 +269,15 @@ void AP_ESCBase::thread()
                     if (poll) {
                         _next_node = poll % ESCBus::NODE_COUNT + 1;
                     }
+                    const uint32_t sequence = ++_normal_frame_sequence;
+                    WITH_SEMAPHORE(_sem);
+                    _session.note_normal_frame(sequence);
                 } else {
                     _tx_errors++;
                     // A partial packet is not repaired by queueing stale bytes.
                     _parser.reset();
                 }
-            } else {
+            } else if (!sent_maintenance) {
                 _tx_errors++;
             }
         }
@@ -187,7 +296,15 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
     const ssize_t count = wanted ? _uart->read(buf, wanted) : 0;
     ESCBus::Frame frame;
     for (ssize_t i = 0; i < count; i++) {
-        if (!_parser.feed(buf[i], now, frame) || !_reply.accept(frame, now)) {
+        if (!_parser.feed(buf[i], now, frame)) {
+            continue;
+        }
+        if (frame.type == ESCBus::MAINT_ACK) {
+            WITH_SEMAPHORE(_sem);
+            _session.consume(frame, AP_HAL::millis());
+            continue;
+        }
+        if (!_reply.accept(frame, now)) {
             continue;
         }
         _received_frames++;

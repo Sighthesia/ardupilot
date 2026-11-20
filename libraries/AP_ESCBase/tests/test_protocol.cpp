@@ -523,6 +523,17 @@ int main()
         CHECK(barrier.consume(good) == MaintReply::COMPLETED);
         CHECK(barrier.acked() == 0x04);
         CHECK(!barrier.arm(3, 0x52));                    // already locked
+
+        // Cancelling an outstanding arm preserves every acknowledged lock, so
+        // an aborted session still knows which nodes must be exited.
+        barrier.cancel();
+        CHECK(barrier.armed_node() == 0);
+        CHECK(barrier.acked() == 0x04);
+        CHECK(barrier.arm(4, 0x53));
+        Frame after_cancel {};
+        CHECK(build_ack_frame(4, MAINT_LOCK, MAINT_ACCEPTED, 0x53, 0, 0, after_cancel));
+        CHECK(barrier.consume(after_cancel) == MaintReply::COMPLETED);
+        CHECK(barrier.acked() == 0x0C);
         CHECK(!barrier.all_locked());
     }
 

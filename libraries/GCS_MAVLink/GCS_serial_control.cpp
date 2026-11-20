@@ -24,8 +24,86 @@
 #include <AP_HAL/AP_HAL.h>
 #include "GCS.h"
 #include <AP_GPS/AP_GPS.h>
+#include <AP_ESCBase/AP_ESCBase_config.h>
+#if AP_ESCBASE_ENABLED
+#include <SRV_Channel/SRV_Channel.h>
+#endif
 
 extern const AP_HAL::HAL& hal;
+
+#if AP_ESCBASE_ENABLED
+/*
+  The ESC Bus UART is owned by AP_ESCBase and cannot be used as a raw
+  SERIAL_CONTROL tunnel.  The only accepted packet is a fixed-size bounded
+  session request; baudrate, timeout and flow-control fields must stay zero.
+ */
+static void handle_escbase_serial_control(const mavlink_serial_control_t &packet,
+                                          const mavlink_message_t &msg)
+{
+    if (!ESCBus::valid_update_transport(packet.flags, packet.baudrate,
+                                        packet.timeout, packet.count)) {
+        return;
+    }
+
+    ESCBus::UpdateRequest request;
+    if (!ESCBus::parse_update_request(reinterpret_cast<const uint8_t *>(packet.data),
+                                      packet.count, request)) {
+        return;
+    }
+
+    if (msg.sysid == 0) {
+        return;
+    }
+    const uint32_t owner = (uint32_t(msg.sysid) << 8) | msg.compid;
+    SRV_Channels *srv = SRV_Channels::get_singleton();
+    if (srv == nullptr) {
+        return;
+    }
+    srv->get_escbase().request_update_session(request, owner);
+}
+
+static bool is_escbase_control_target(const mavlink_serial_control_t &packet)
+{
+    AP_HAL::UARTDriver *candidate = nullptr;
+    switch (packet.device) {
+    case SERIAL_CONTROL_DEV_TELEM1: {
+        GCS_MAVLINK *link = gcs().chan(1);
+        candidate = link != nullptr ? link->get_uart() : nullptr;
+        break;
+    }
+    case SERIAL_CONTROL_DEV_TELEM2: {
+        GCS_MAVLINK *link = gcs().chan(2);
+        candidate = link != nullptr ? link->get_uart() : nullptr;
+        break;
+    }
+    case SERIAL_CONTROL_DEV_GPS1:
+        candidate = hal.serial(3);
+        break;
+    case SERIAL_CONTROL_DEV_GPS2:
+        candidate = hal.serial(4);
+        break;
+    case SERIAL_CONTROL_SERIAL0 ... SERIAL_CONTROL_SERIAL9: {
+        const uint8_t id = packet.device - SERIAL_CONTROL_SERIAL0;
+        const AP_SerialManager::UARTState *state = AP::serialmanager().get_state_by_id(id);
+        if (state != nullptr &&
+            state->get_protocol() == AP_SerialManager::SerialProtocol_ESCBase) {
+            // Reject on the configured protocol even if the UART has not been
+            // discovered yet, so a null candidate cannot fall through to the
+            // generic raw path.
+            return true;
+        }
+        candidate = AP::serialmanager().get_serial_by_id(id);
+        break;
+    }
+    default:
+        return false;
+    }
+    if (candidate == nullptr) {
+        return false;
+    }
+    return candidate == AP::serialmanager().find_serial(AP_SerialManager::SerialProtocol_ESCBase, 0);
+}
+#endif  // AP_ESCBASE_ENABLED
 
 /**
    handle a SERIAL_CONTROL message
@@ -44,6 +122,13 @@ void GCS_MAVLINK::handle_serial_control(const mavlink_message_t &msg)
     }
 
     bool exclusive = (packet.flags & SERIAL_CONTROL_FLAG_EXCLUSIVE) != 0;
+
+#if AP_ESCBASE_ENABLED
+    if (is_escbase_control_target(packet)) {
+        handle_escbase_serial_control(packet, msg);
+        return;
+    }
+#endif
 
     switch (packet.device) {
     case SERIAL_CONTROL_DEV_TELEM1: {
