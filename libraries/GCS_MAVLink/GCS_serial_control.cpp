@@ -39,14 +39,15 @@ extern const AP_HAL::HAL& hal;
   request.  baudrate, timeout and flow-control fields must stay zero.
  */
 static void handle_escbase_serial_control(const mavlink_serial_control_t &packet,
-                                          const mavlink_message_t &msg)
+                                          const mavlink_message_t &msg,
+                                          mavlink_channel_t chan)
 {
     if (!ESCBus::valid_update_transport(packet.flags, packet.baudrate,
                                         packet.timeout, packet.count)) {
         return;
     }
 
-    if (msg.sysid == 0) {
+    if (msg.sysid == 0 || msg.compid == 0) {
         return;
     }
     const uint32_t owner = (uint32_t(msg.sysid) << 8) | msg.compid;
@@ -55,20 +56,23 @@ static void handle_escbase_serial_control(const mavlink_serial_control_t &packet
         return;
     }
 
+    AP_ESCBase::UpdateRequestContext context(
+        owner, uint8_t(chan - MAVLINK_COMM_0), packet.device);
     const uint8_t *data = reinterpret_cast<const uint8_t *>(packet.data);
 
     ESCBus::UpdateRequest request;
     if (ESCBus::parse_update_request(data, packet.count, request)) {
-        srv->get_escbase().request_update_session(request, owner);
+        srv->get_escbase().request_update_session(request, context);
         return;
     }
 
     // ERASE/DATA/VERIFY/RUN are admitted one at a time by the session.  A
-    // rejected request is dropped, never queued or retried: a request that may
-    // already have modified flash must not be replayed by the transport.
+    // rejected request is never queued or retried: a request that may already
+    // have modified flash must not be replayed by the transport.  AP_ESCBase
+    // reports the rejection back through the bounded result queue.
     ESCBus::TransferRequest transfer;
     if (ESCBus::parse_transfer_request(data, packet.count, transfer)) {
-        srv->get_escbase().request_transfer(transfer, owner);
+        srv->get_escbase().request_transfer(transfer, context);
     }
 }
 
@@ -115,6 +119,31 @@ static bool is_escbase_control_target(const mavlink_serial_control_t &packet)
 }
 #endif  // AP_ESCBASE_ENABLED
 
+bool GCS_MAVLINK::send_serial_control_reply(uint8_t device, const uint8_t *data, uint8_t count)
+{
+    if (data == nullptr || count == 0) {
+        return false;
+    }
+    mavlink_serial_control_t packet {};
+    if (count > sizeof(packet.data)) {
+        return false;
+    }
+    if (!HAVE_PAYLOAD_SPACE(chan, SERIAL_CONTROL)) {
+        return false;
+    }
+    packet.device = device;
+    packet.flags = SERIAL_CONTROL_FLAG_REPLY;
+    packet.count = count;
+    memcpy(packet.data, data, count);
+    _mav_finalize_message_chan_send(chan,
+                                    MAVLINK_MSG_ID_SERIAL_CONTROL,
+                                    (const char *)&packet,
+                                    MAVLINK_MSG_ID_SERIAL_CONTROL_MIN_LEN,
+                                    MAVLINK_MSG_ID_SERIAL_CONTROL_LEN,
+                                    MAVLINK_MSG_ID_SERIAL_CONTROL_CRC);
+    return true;
+}
+
 /**
    handle a SERIAL_CONTROL message
  */
@@ -135,7 +164,7 @@ void GCS_MAVLINK::handle_serial_control(const mavlink_message_t &msg)
 
 #if AP_ESCBASE_ENABLED
     if (is_escbase_control_target(packet)) {
-        handle_escbase_serial_control(packet, msg);
+        handle_escbase_serial_control(packet, msg, chan);
         return;
     }
 #endif

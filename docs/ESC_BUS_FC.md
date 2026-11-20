@@ -50,6 +50,34 @@ failure keeps all outputs at zero. ABORT is the only recovery; EXIT after ABORT
 is currently refused and terminates in a permanent FAULT because no safe
 all-node recovery handshake exists yet.
 
+### Result replies
+
+Every accepted request produces a bounded result event; a refused request
+produces one `REJECTED` result. `AP_ESCBase` sends each result back over the
+admitting GCS link as a `SERIAL_CONTROL` reply: `flags=SERIAL_CONTROL_FLAG_REPLY`,
+the request's `device` echoed, and a fixed 20-byte `data` payload. The request
+itself must still use zero `flags`, `baudrate` and `timeout`.
+
+The result payload is little-endian: word `0x01E2` (magic `0xE2`, version `1`),
+`command`, `node`, `uid[7]`, `status`, `sequence` (u16), `offset` (u24),
+`length` (u16) and the raw ESC `esc_status` (`0xFF` when not applicable).
+`length` is the ERASE image length or DATA chunk length. `status` is one of
+`QUEUED`, `COMPLETED`, `REJECTED`, `FAILED`, `TIMEOUT` or `ABORTED`.
+`QUEUED` only means the request was admitted and will be offered to the wire;
+it is never a flash completion. `COMPLETED` is emitted only for the protocol's
+terminal durable ACK: `ACCEPTED` for ERASE/DATA, `VERIFIED` for VERIFY and
+`COMMITTED` for RUN. `CRC_MATCHED` is progress, not a result. `FAILED` carries
+the ESC error in `esc_status`; `TIMEOUT` and `ABORTED` are fail-closed and the
+request is never replayed. The host correlates a result by command, node, UID,
+sequence, offset and length; the FC delivers it only to the `sysid`/`compid`
+that admitted the session and only over that session's GCS link.
+
+ERASE and VERIFY use a provisional 5000 ms bounded transfer deadline instead of
+the 20 ms maintenance reply window. The ESC-side erase/verify duration is still
+unmeasured; expiry aborts the session, keeps outputs at zero and never resends
+the request. The result and reply queues are fixed-size; overflow drops the
+oldest event, which is fail-closed because the host then sees no completion.
+
 ## Safety and timing
 
 A dedicated HAL thread targets absolute 1 ms control slots independently of

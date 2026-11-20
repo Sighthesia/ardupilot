@@ -229,6 +229,13 @@ public:
                                      mission_type);
     }
 
+#if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
+    // Send a bounded SERIAL_CONTROL reply on this link.  Returns false when
+    // the link has no payload space, so the caller can keep the result queued
+    // instead of dropping it.
+    bool send_serial_control_reply(uint8_t device, const uint8_t *data, uint8_t count);
+#endif
+
     // packetReceived is called on any successful decode of a mavlink
     // message where the framing is correct (so CRC matches, for
     // example).

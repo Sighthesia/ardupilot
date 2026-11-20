@@ -879,18 +879,18 @@ int main()
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
         const UpdateSession::OutFrame erase_sent = out;
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS - 1, true, true, false);
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
         CHECK(session.state() == UpdateSession::State::ERASING);
         CHECK(session.request_outstanding());
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(!session.request_outstanding());
         CHECK(session.output_blocked());
         // A late ERASE ACK cannot turn the timeout into a success.
         CHECK(reply(session, erase_sent, MAINT_ACCEPTED, token, 0,
-                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+                    2000 + UPDATE_TRANSFER_TIMEOUT_MS));
         CHECK(session.state() == UpdateSession::State::ABORTING);
-        CHECK(session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(session.next_frame(2000 + UPDATE_TRANSFER_TIMEOUT_MS, out));
         CHECK(out.request == MAINT_ABORT);
     }
 
@@ -948,10 +948,10 @@ int main()
         CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(!session.verified());
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(!session.verified());
-        CHECK(session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(session.next_frame(2000 + UPDATE_TRANSFER_TIMEOUT_MS, out));
         CHECK(out.request == MAINT_ABORT);
     }
 
@@ -1126,15 +1126,390 @@ int main()
         UpdateSession session;
         CHECK(setup_maintenance(session));
         CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
         UpdateSession::OutFrame out;
         CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         session.send_failed(2000);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.next_offset() == 0);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::FAILED);
+        CHECK(result.node == 3);
+        CHECK(memcmp(result.uid, uid, 7) == 0);
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ABORT);
+    }
+
+    // ---- host-facing result wire format and bounded queues
+    {
+        UpdateResult result;
+        result.owner = 0x1234;
+        result.command = uint8_t(TransferCommand::DATA);
+        result.node = 3;
+        memcpy(result.uid, uid, sizeof(result.uid));
+        result.status = UpdateResultStatus::COMPLETED;
+        result.sequence = 0x1234;
+        result.offset = 0x00E5EA;
+        result.length = 22;
+        result.esc_status = MAINT_ACCEPTED;
+
+        uint8_t data[UPDATE_RESULT_LEN] {};
+        CHECK(encode_update_result(result, data) == UPDATE_RESULT_LEN);
+        CHECK(le16(data) == UPDATE_RESULT_WORD);
+        CHECK(data[0] == UPDATE_RESULT_MAGIC);
+        CHECK(data[1] == UPDATE_RESULT_VERSION);
+        CHECK(UPDATE_RESULT_WORD == 0x01E2);
+        CHECK(UPDATE_RESULT_LEN == 20);
+
+        UpdateResult parsed;
+        CHECK(decode_update_result(data, sizeof(data), parsed));
+        CHECK(parsed.command == result.command);
+        CHECK(parsed.node == result.node);
+        CHECK(memcmp(parsed.uid, result.uid, 7) == 0);
+        CHECK(parsed.status == result.status);
+        CHECK(parsed.sequence == result.sequence);
+        CHECK(parsed.offset == result.offset);
+        CHECK(parsed.length == result.length);
+        CHECK(parsed.esc_status == result.esc_status);
+
+        uint8_t changed[UPDATE_RESULT_LEN] {};
+        memcpy(changed, data, sizeof(changed));
+        changed[0] ^= 0x01;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[1] = UPDATE_RESULT_VERSION + 1;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[2] = 0;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[2] = 8;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[3] = 0;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[3] = NODE_COUNT + 1;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        memset(changed + 4, 0, 7);
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        memcpy(changed, data, sizeof(changed));
+        changed[11] = uint8_t(UpdateResultStatus::ABORTED) + 1;
+        CHECK(!decode_update_result(changed, sizeof(changed), parsed));
+        CHECK(!decode_update_result(data, UPDATE_RESULT_LEN - 1, parsed));
+        CHECK(!decode_update_result(data, UPDATE_RESULT_LEN + 1, parsed));
+        CHECK(!decode_update_result(nullptr, sizeof(data), parsed));
+    }
+
+    {
+        // Results keep their order and the queue drops the oldest event on
+        // overflow rather than growing without limit.
+        UpdateResultQueue queue;
+        for (uint8_t i = 0; i < UPDATE_RESULT_QUEUE_SIZE + 2; i++) {
+            UpdateResult result;
+            result.sequence = i;
+            queue.push(result);
+        }
+        CHECK(queue.dropped() == 2);
+        UpdateResult result;
+        for (uint8_t i = 2; i < UPDATE_RESULT_QUEUE_SIZE + 2; i++) {
+            CHECK(queue.pop(result));
+            CHECK(result.sequence == i);
+        }
+        CHECK(!queue.pop(result));
+        CHECK(queue.empty());
+    }
+
+    {
+        // A reply carries the requesting GCS channel and device; another
+        // channel can never observe it through the queue.
+        UpdateReplyQueue queue;
+        UpdateReply first;
+        first.channel = 1;
+        first.device = 103; // SERIAL_CONTROL_SERIAL3, echoed from the request
+        first.result.command = uint8_t(TransferCommand::ERASE);
+        first.result.status = UpdateResultStatus::COMPLETED;
+        queue.push(first);
+
+        UpdateReply second;
+        second.channel = 2;
+        second.device = 104; // SERIAL_CONTROL_SERIAL4
+        second.result.command = uint8_t(TransferCommand::VERIFY);
+        second.result.status = UpdateResultStatus::REJECTED;
+        queue.push(second);
+
+        UpdateReply peeked;
+        CHECK(queue.peek(peeked));
+        CHECK(peeked.channel == 1);
+        CHECK(peeked.device == 103);
+        CHECK(queue.pop(peeked));
+        CHECK(peeked.result.status == UpdateResultStatus::COMPLETED);
+        CHECK(queue.peek(peeked));
+        CHECK(peeked.channel == 2);
+        CHECK(peeked.device == 104);
+        CHECK(queue.pop(peeked));
+        CHECK(!queue.peek(peeked));
+        CHECK(queue.empty());
+    }
+
+    // ---- result events: admission is QUEUED, never a flash completion
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateResult result;
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::BEGIN));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+        CHECK(result.node == 3);
+        CHECK(memcmp(result.uid, uid, 7) == 0);
+        CHECK(result.esc_status == 0xFF);
+
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::BEGIN));
+        CHECK(result.status == UpdateResultStatus::COMPLETED);
+        CHECK(result.esc_status == MAINT_ACCEPTED);
+        CHECK(!session.pop_result(result));
+    }
+
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateResult result;
+        CHECK(session.pop_result(result)); // BEGIN QUEUED
+        CHECK(session.pop_result(result)); // BEGIN COMPLETED
+
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::ERASE));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+        CHECK(result.length == 4);
+        CHECK(result.esc_status == 0xFF);
+
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::ERASE));
+        CHECK(result.status == UpdateResultStatus::COMPLETED);
+        CHECK(result.length == 4);
+        CHECK(result.esc_status == MAINT_ACCEPTED);
+        CHECK(!session.pop_result(result));
+
+        // A duplicate request is refused without a second QUEUED event.
+        CHECK(!session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(!session.pop_result(result));
+    }
+
+    // ---- VERIFY progress is not COMPLETED; only VERIFIED is
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateResult result;
+        CHECK(session.pop_result(result)); // BEGIN QUEUED
+        CHECK(session.pop_result(result)); // BEGIN COMPLETED
+
+        CHECK(session.submit_transfer(owner, erase_request(1, 0x11223344), 2000));
+        CHECK(session.pop_result(result)); // ERASE QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
+        CHECK(session.pop_result(result)); // ERASE COMPLETED
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2000));
+        CHECK(session.pop_result(result)); // DATA COMPLETED
+
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::VERIFY));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_VERIFY);
+        CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::VERIFYING);
+        CHECK(!session.verified());
+        CHECK(!session.pop_result(result)); // progress is not a result
+
+        CHECK(reply(session, out, MAINT_VERIFIED, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::VERIFIED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::VERIFY));
+        CHECK(result.status == UpdateResultStatus::COMPLETED);
+        CHECK(result.esc_status == MAINT_VERIFIED);
+    }
+
+    // ---- an ESC error reports FAILED with the raw status
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ERR_CRC, 0, 0, 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::FAILED);
+        CHECK(result.esc_status == MAINT_ERR_CRC);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+    }
+
+    // ---- lost ACK is TIMEOUT, never a replay or a late success
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        const UpdateSession::OutFrame sent = out;
+        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+
+        // A late ACK cannot change the result or advance the transfer.
+        CHECK(reply(session, sent, MAINT_ACCEPTED, token, 1,
+                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(!session.pop_result(result));
+        CHECK(session.next_offset() == 0);
+        CHECK(session.next_sequence() == 1);
+    }
+
+    // ---- ERASE and VERIFY use the larger bounded transfer deadline
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, erase_request(4, 0x11223344), 2000));
+        CHECK(session.pop_result(result)); // ERASE QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        CHECK(session.request_outstanding());
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        CHECK(session.request_outstanding());
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::ERASE));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+    }
+
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 1));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2000));
+        CHECK(session.pop_result(result)); // DATA COMPLETED
+
+        CHECK(session.submit_transfer(owner, verify_request(), 2000));
+        CHECK(session.pop_result(result)); // VERIFY QUEUED
+        CHECK(session.next_frame(2000, out));
+        CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
+        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::VERIFYING);
+        CHECK(session.request_outstanding());
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::VERIFY));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+    }
+
+    // ---- ABORT reports the outstanding transfer, then the ABORT command
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        CHECK(session.request_abort(owner, 3, uid, 2000));
+
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::ABORTED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_ABORT);
+        CHECK(reply(session, out, MAINT_ACCEPTED, 0, 0, 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::COMPLETED);
+        CHECK(result.esc_status == MAINT_ACCEPTED);
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+    }
+
+    // ---- safety violation reports ABORTED and keeps output blocked
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+        session.tick(2000, false, true, false); // armed
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.output_blocked());
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::ABORTED);
+    }
+
+    // ---- raw ESC Bus bytes are never a typed request
+    {
+        const uint8_t raw[] { 0xB5, 0xEB, 0x40, 0x03, 0x50, 0x01, 0x03, 0x00, 0x00 };
+        UpdateRequest request;
+        TransferRequest transfer;
+        CHECK(!parse_update_request(raw, sizeof(raw), request));
+        CHECK(!parse_transfer_request(raw, sizeof(raw), transfer));
+        CHECK(!valid_update_transport(1, 0, 0, UPDATE_REQUEST_LEN));
+        CHECK(!valid_update_transport(0, 115200, 0, UPDATE_REQUEST_LEN));
+        CHECK(!valid_update_transport(0, 0, 1, UPDATE_REQUEST_LEN));
+        CHECK(!valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MAX_LEN + 1));
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN));
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MIN_LEN));
     }
 
     printf("%u update-transfer session checks passed\n", checks);

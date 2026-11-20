@@ -58,46 +58,86 @@ bool AP_ESCBase::safety_switch_not_engaged() const
     return hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED;
 }
 
-bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request, uint32_t owner)
+static ESCBus::UpdateResult rejected_session_result(const ESCBus::UpdateRequest &request,
+                                                     uint32_t owner)
 {
-    if (owner == 0) {
+    ESCBus::UpdateResult result;
+    result.owner = owner;
+    result.command = uint8_t(request.command);
+    result.node = request.node;
+    memcpy(result.uid, request.uid, sizeof(result.uid));
+    result.status = ESCBus::UpdateResultStatus::REJECTED;
+    return result;
+}
+
+static ESCBus::UpdateResult rejected_transfer_result(const ESCBus::TransferRequest &request,
+                                                      uint32_t owner)
+{
+    ESCBus::UpdateResult result;
+    result.owner = owner;
+    result.command = uint8_t(request.command);
+    result.node = request.node;
+    memcpy(result.uid, request.uid, sizeof(result.uid));
+    result.status = ESCBus::UpdateResultStatus::REJECTED;
+    result.sequence = request.sequence;
+    result.offset = request.offset;
+    result.length =
+        request.command == ESCBus::TransferCommand::ERASE ? request.image_length :
+        (request.command == ESCBus::TransferCommand::DATA ? request.chunk_len : 0);
+    return result;
+}
+
+bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
+                                        const UpdateRequestContext &context)
+{
+    if (context.owner == 0) {
         return false;
     }
 
     const uint32_t now_ms = AP_HAL::millis();
     WITH_SEMAPHORE(_sem);
 
+    bool accepted = false;
     switch (request.command) {
     case ESCBus::UpdateCommand::BEGIN: {
         ESCBus::UpdateSession::Admission admission;
-        admission.owner = owner;
+        admission.owner = context.owner;
         admission.node = request.node;
         memcpy(admission.uid, request.uid, sizeof(admission.uid));
         admission.nonce = next_nonce();
         const bool disarmed = !hal.util->get_soft_armed();
         const bool safety_switch_not_engaged = this->safety_switch_not_engaged();
         const bool emergency_stop = SRV_Channels::get_emergency_stop();
-        if (!_session.begin(admission, disarmed, safety_switch_not_engaged, emergency_stop, now_ms)) {
-            return false;
+        accepted = _session.begin(admission, disarmed, safety_switch_not_engaged,
+                                  emergency_stop, now_ms);
+        if (accepted) {
+            _reply_context = context;
+            // Admission is an output inhibition even before the first
+            // maintenance frame leaves the UART.
+            _snapshot.permitted = false;
+            memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
+            _suppress_push = true;
         }
-        // Admission is an output inhibition even before the first maintenance
-        // frame leaves the UART.
-        _snapshot.permitted = false;
-        memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
-        _suppress_push = true;
-        return true;
+        break;
     }
     case ESCBus::UpdateCommand::ABORT:
-        return _session.request_abort(owner, request.node, request.uid, now_ms);
+        accepted = _session.request_abort(context.owner, request.node, request.uid, now_ms);
+        break;
     case ESCBus::UpdateCommand::EXIT:
-        return _session.request_exit(owner, request.node, request.uid, now_ms);
+        accepted = _session.request_exit(context.owner, request.node, request.uid, now_ms);
+        break;
     }
-    return false;
+
+    if (!accepted) {
+        queue_reply(rejected_session_result(request, context.owner), context);
+    }
+    return accepted;
 }
 
-bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request, uint32_t owner)
+bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
+                                  const UpdateRequestContext &context)
 {
-    if (owner == 0) {
+    if (context.owner == 0) {
         return false;
     }
 
@@ -109,7 +149,74 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request, uint32
     _session.tick(now_ms, !hal.util->get_soft_armed(),
                   safety_switch_not_engaged(),
                   SRV_Channels::get_emergency_stop());
-    return _session.submit_transfer(owner, request, now_ms);
+    const bool accepted = _session.submit_transfer(context.owner, request, now_ms);
+    if (!accepted) {
+        queue_reply(rejected_transfer_result(request, context.owner), context);
+    }
+    return accepted;
+}
+
+void AP_ESCBase::queue_reply(const ESCBus::UpdateResult &result,
+                             const UpdateRequestContext &context)
+{
+    ESCBus::UpdateReply reply;
+    reply.result = result;
+    reply.channel = context.channel;
+    reply.device = context.device;
+    WITH_SEMAPHORE(_reply_sem);
+    _replies.push(reply);
+}
+
+void AP_ESCBase::send_pending_replies()
+{
+    // Move session results into the outbound queue under the session lock.
+    // A result is only ever delivered to the owner that admitted it; a
+    // mismatch is a programming error, not something to leak to another GCS.
+    {
+        WITH_SEMAPHORE(_sem);
+        ESCBus::UpdateResult result;
+        while (_session.pop_result(result)) {
+            if (result.owner == 0 || result.owner != _reply_context.owner) {
+                continue;
+            }
+            ESCBus::UpdateReply reply;
+            reply.result = result;
+            reply.channel = _reply_context.channel;
+            reply.device = _reply_context.device;
+            WITH_SEMAPHORE(_reply_sem);
+            _replies.push(reply);
+        }
+    }
+
+    // Send outside the session lock.  Keep a result queued when MAVLink has
+    // no payload space so transient back-pressure does not lose a completion.
+    while (true) {
+        ESCBus::UpdateReply reply;
+        {
+            WITH_SEMAPHORE(_reply_sem);
+            if (!_replies.peek(reply)) {
+                break;
+            }
+        }
+
+        GCS_MAVLINK *link = gcs().chan(reply.channel);
+        if (link == nullptr) {
+            // The requesting GCS link is gone; the result cannot be delivered.
+            WITH_SEMAPHORE(_reply_sem);
+            _replies.pop(reply);
+            continue;
+        }
+
+#if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
+        uint8_t data[ESCBus::UPDATE_RESULT_LEN];
+        const uint8_t len = ESCBus::encode_update_result(reply.result, data);
+        if (!link->send_serial_control_reply(reply.device, data, len)) {
+            break;
+        }
+#endif
+        WITH_SEMAPHORE(_reply_sem);
+        _replies.pop(reply);
+    }
 }
 
 bool AP_ESCBase::permitted() const
@@ -129,6 +236,10 @@ void AP_ESCBase::stop_outputs()
 
 void AP_ESCBase::update()
 {
+    // Deliver bounded result events even if the UART was never found: a
+    // refused request still gets an explicit answer.
+    send_pending_replies();
+
     if (!_attempted) {
         _uart = AP::serialmanager().find_serial(AP_SerialManager::SerialProtocol_ESCBase, 0);
         if (_uart == nullptr) {

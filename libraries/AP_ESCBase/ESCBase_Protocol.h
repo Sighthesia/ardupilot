@@ -668,6 +668,8 @@ public:
     bool all_locked() const { return _acked == uint8_t((1U << NODE_COUNT) - 1U); }
     uint8_t acked() const { return _acked; }
     uint8_t armed_node() const { return _armed_node; }
+    // Last decoded reply, meaningful after a FAILED result.
+    const MaintAck &ack() const { return _matcher.ack(); }
 
 private:
     static uint8_t node_bit(uint8_t node) { return uint8_t(1U << (node - 1)); }
