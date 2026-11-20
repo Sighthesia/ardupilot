@@ -230,19 +230,6 @@ static bool send_data(UpdateSession &session, UpdateSession::OutFrame &out,
     return true;
 }
 
-static bool drive_exit(UpdateSession &session, uint32_t now)
-{
-    UpdateSession::OutFrame out;
-    while (session.state() == UpdateSession::State::EXITING) {
-        if (!session.next_frame(now, out)) {
-            return session.state() != UpdateSession::State::EXITING;
-        }
-        REQUIRE(out.request == MAINT_EXIT);
-        REQUIRE(reply(session, out, MAINT_ACCEPTED, 0, 0, now));
-    }
-    return session.state() == UpdateSession::State::WAIT_NORMAL_LINK;
-}
-
 int main()
 {
     // ---- no transfer is reachable before all six LOCK ACKs
@@ -490,9 +477,10 @@ int main()
         CHECK(!session.normal_output_allowed());
         CHECK(!session.request_exit(owner, 3, uid, 2200));
 
-        // RUN success is still not a way back to normal control: ABORT, then
-        // EXIT, then a fresh normal-link frame are all required.
-        session.note_normal_frame(10);
+        // RUN success is still not a way back to normal control.  ABORT
+        // clears the ESC handshake, and EXIT needs a fresh LOCK/HELLO/ENTER
+        // for every locked node.  The FC only has the target UID, so the
+        // session terminates permanently blocked without sending MAINT_EXIT.
         CHECK(session.request_abort(owner, 3, uid, 2200));
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.next_frame(2200, out));
@@ -500,17 +488,11 @@ int main()
         CHECK(reply(session, out, MAINT_ACCEPTED, 0, 0, 2200));
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.output_blocked());
-        CHECK(session.request_exit(owner, 3, uid, 2300));
-        CHECK(drive_exit(session, 2300));
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
+        CHECK(!session.request_exit(owner, 3, uid, 2300));
+        CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
-        session.note_normal_frame(10);
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
-        session.tick(2400, true, true, false);
-        session.note_normal_frame(11);
-        CHECK(session.state() == UpdateSession::State::IDLE);
-        CHECK(session.normal_output_allowed());
-        CHECK(!session.output_blocked());
+        CHECK(!session.normal_output_allowed());
+        CHECK(!session.next_frame(2300, out));
     }
 
     // ---- DATA sequence and 8-bit series wrap across 260 chunks
@@ -790,22 +772,14 @@ int main()
         CHECK(reply(session, out, MAINT_ERR_STATE, 0, 0, 2000));
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.output_blocked());
-        session.note_normal_frame(10);
         CHECK(!session.request_exit(0xBAD, 3, uid, 2100));
         CHECK(!session.request_exit(owner, 4, uid, 2100));
         CHECK(!session.request_exit(owner, 3, nullptr, 2100));
-        CHECK(session.request_exit(owner, 3, uid, 2100));
-        CHECK(drive_exit(session, 2100));
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        CHECK(!session.request_exit(owner, 3, uid, 2100));
+        CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
-        session.tick(2200, false, true, false);
-        session.note_normal_frame(10);
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
-        session.tick(2210, true, true, false);
-        session.note_normal_frame(10);
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
-        session.note_normal_frame(11);
-        CHECK(session.state() == UpdateSession::State::IDLE);
+        CHECK(!session.next_frame(2100, out));
     }
 
     // ---- a failed write is a fault, not a retry

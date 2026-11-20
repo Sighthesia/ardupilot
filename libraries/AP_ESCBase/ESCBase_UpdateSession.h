@@ -5,10 +5,11 @@
  * frames the caller writes to the ESC Bus UART, and consumes decoded frames.
  * It has no HAL, UART, parameter or IAP dependency so the safety policy can be
  * exercised on the host.  It admits one owner, proves the six-node lock
- * barrier, enters the target node's maintenance mode, and governs the way back
- * to normal output.  The offline transfer model below drives ERASE/DATA/VERIFY/
- * RUN through the same session, but it performs no flash operation itself and
- * is not reachable from the production SERIAL_CONTROL request parser.
+ * barrier, enters the target node's maintenance mode, and keeps output blocked
+ * unless a safe recovery sequence can be proven.  The offline transfer model
+ * below drives ERASE/DATA/VERIFY/RUN through the same session, but it performs
+ * no flash operation itself and is not reachable from the production
+ * SERIAL_CONTROL request parser.
  */
 #pragma once
 
@@ -120,6 +121,9 @@ public:
         COMMITTED,
         ABORTING,
         ABORTED,
+        // Reserved for a future all-node recovery implementation.  request_exit()
+        // cannot enter these states until a safe fresh handshake exists for
+        // every node that may have received LOCK.
         EXITING,
         WAIT_NORMAL_LINK,
         FAULT,
@@ -170,11 +174,17 @@ public:
 
     // Owner commands.  They must name the same node and UID that were admitted.
     bool request_abort(uint32_t owner, uint8_t node, const uint8_t uid[7], uint32_t now_ms);
+    // EXIT after ABORT is refused: the ESC clears its handshake on ABORT, and
+    // EXIT requires a fresh LOCK/HELLO/ENTER handshake in session ACTIVE.  The
+    // FC only knows the target UID, so it cannot prove recovery for the other
+    // locked nodes; a correct attempt terminates in FAULT instead of sending
+    // an unsafe MAINT_EXIT.
     bool request_exit(uint32_t owner, uint8_t node, const uint8_t uid[7], uint32_t now_ms);
 
     // Call after a normal CTRL frame has actually been written.  While waiting
     // for a fresh normal link after EXIT, a sequence newer than the one current
     // at EXIT completion releases the output block.  Sequence 0 is invalid.
+    // The EXIT path is unreachable until all-node recovery is implemented.
     void note_normal_frame(uint32_t sequence);
 
     // The UART rejected an outstanding request.  This is a fault, not a retry:
@@ -186,6 +196,7 @@ public:
     bool normal_output_allowed() const { return _state == State::IDLE; }
     // Zero-valued CTRL frames are still needed while waiting for the fresh
     // post-exit link handshake; throttle/output permission remains blocked.
+    // WAIT_NORMAL_LINK is unreachable until recovery is implemented.
     bool normal_frame_allowed() const
     {
         return _state == State::IDLE || _state == State::WAIT_NORMAL_LINK;
@@ -810,7 +821,7 @@ inline bool UpdateSession::request_abort(uint32_t owner, uint8_t node,
 }
 
 inline bool UpdateSession::request_exit(uint32_t owner, uint8_t node,
-                                        const uint8_t uid[7], uint32_t now_ms)
+                                        const uint8_t uid[7], uint32_t /*now_ms*/)
 {
     if (owner == 0 || owner != _owner || !same_target(node, uid)) {
         return false;
@@ -819,18 +830,17 @@ inline bool UpdateSession::request_exit(uint32_t owner, uint8_t node,
         return false;
     }
 
-    _outstanding = false;
-    _transfer_pending = false;
-    _pending = TransferRequest {};
-    _matcher.reset();
-    _exit_acked = 0;
-    _exit_mask = _locks.acked();
-    // The target is included even if it was never acknowledged as locked: it
-    // is the only node that could have received ENTER.
-    _exit_mask = uint8_t(_exit_mask | node_bit(_target));
-    _state = State::EXITING;
-    _last_activity_ms = now_ms;
-    return true;
+    // ABORT does not unlock a node.  The ESC adapter clears the handshake on
+    // ABORT, and EXIT is accepted only in LOCKED with a fresh LOCK/HELLO/ENTER
+    // handshake and a session that never started an erase.  The FC only holds
+    // the target UID, so it cannot fresh-handshake the five non-target nodes
+    // that also received LOCK.  Sending EXIT here would leave them locked (or
+    // be rejected) while claiming a recovery that cannot be proven.  Stay
+    // permanently blocked instead; recovery needs an all-node UID registry and
+    // a per-node LOCK/HELLO/ENTER/EXIT sequence, or a wire-level unlock
+    // decision that does not relax the ESC gate.
+    fail_closed();
+    return false;
 }
 
 inline void UpdateSession::note_normal_frame(uint32_t sequence)

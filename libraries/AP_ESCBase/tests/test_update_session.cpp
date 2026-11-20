@@ -97,22 +97,6 @@ static bool abort_session(UpdateSession &session, uint32_t owner, const uint8_t 
     return session.state() == UpdateSession::State::ABORTED;
 }
 
-static bool drive_exit(UpdateSession &session)
-{
-    UpdateSession::OutFrame out;
-    while (session.state() == UpdateSession::State::EXITING) {
-        if (!session.next_frame(1000, out)) {
-            if (session.state() == UpdateSession::State::EXITING) {
-                return false;
-            }
-            break;
-        }
-        REQUIRE(out.request == MAINT_EXIT);
-        REQUIRE(reply(session, out, MAINT_ACCEPTED));
-    }
-    return session.state() == UpdateSession::State::WAIT_NORMAL_LINK;
-}
-
 int main()
 {
     const uint8_t uid[7] {1, 2, 3, 4, 5, 6, 7};
@@ -317,7 +301,7 @@ int main()
         CHECK(zero.output_blocked());
     }
 
-    // ---- bounded timeouts abort, and a failed ABORT still requires EXIT
+    // ---- bounded timeouts abort and stay permanently blocked
     {
         UpdateSession session;
         CHECK(session.begin(admission, true, true, false, 0));
@@ -343,6 +327,10 @@ int main()
         }
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.output_blocked());
+        CHECK(!session.request_exit(admission.owner, 3, uid, now));
+        CHECK(session.state() == UpdateSession::State::FAULT);
+        CHECK(session.output_blocked());
+        CHECK(!session.next_frame(now, out));
 
         UpdateSession admission_timeout;
         CHECK(admission_timeout.begin(admission, true, true, false, 0));
@@ -355,61 +343,59 @@ int main()
         CHECK(armed.state() == UpdateSession::State::ABORTING);
     }
 
-    // ---- explicit EXIT, then a fresh normal frame, is the only way back
+    // ---- EXIT after ABORT is refused: no safe all-node recovery exists
     {
         UpdateSession session;
         CHECK(session.begin(admission, true, true, false, 0));
         CHECK(enter_maintenance(session, uid, 0xBEEF));
-        session.note_normal_frame(10);
-        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));
+        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));  // only ABORTED
 
         CHECK(abort_session(session, admission.owner, uid));
         CHECK(session.output_blocked());
         CHECK(!session.request_abort(0xBAD, 3, uid, 1000));
         CHECK(!session.request_abort(admission.owner, 4, uid, 1000));
         CHECK(!session.request_abort(admission.owner, 3, other_uid, 1000));
+
+        // Wrong context cannot escalate the session or send a frame.
         CHECK(!session.request_exit(0xBAD, 3, uid, 1000));
         CHECK(!session.request_exit(admission.owner, 4, uid, 1000));
         CHECK(!session.request_exit(admission.owner, 3, other_uid, 1000));
-        CHECK(session.request_exit(admission.owner, 3, uid, 1000));
-        CHECK(drive_exit(session));
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        UpdateSession::OutFrame out;
+        CHECK(!session.next_frame(1000, out));
+
+        // ABORT cleared the ESC handshake, and EXIT needs a fresh
+        // LOCK/HELLO/ENTER for every locked node.  The FC has only the target
+        // UID, so a correct EXIT attempt terminates permanently blocked
+        // instead of putting MAINT_EXIT on the wire.
+        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
-
-        session.note_normal_frame(10);
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
-        session.tick(1500, false, true, false);
-        session.note_normal_frame(11);
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
-        session.tick(1510, true, true, false);
-        session.note_normal_frame(11);
-        CHECK(session.state() == UpdateSession::State::IDLE);
-        CHECK(session.normal_output_allowed());
-        CHECK(!session.output_blocked());
-
-        // The owner is released, but the last accepted ENTER nonce is not
-        // reusable.
-        CHECK(!session.begin(admission, true, true, false, 3000));
-        admission.nonce = 0x56;
-        CHECK(session.begin(admission, true, true, false, 3000));
-        admission.nonce = 0x55;
+        CHECK(!session.normal_output_allowed());
+        CHECK(!session.normal_frame_allowed());
+        CHECK(!session.next_frame(1000, out));
+        CHECK(!session.request_exit(admission.owner, 3, uid, 1100));
+        CHECK(!session.request_abort(admission.owner, 3, uid, 1100));
+        session.tick(1200, true, true, false);
+        CHECK(session.state() == UpdateSession::State::FAULT);
+        CHECK(session.output_blocked());
+        CHECK(!session.begin(admission, true, true, false, 1300));
     }
 
-    // ---- an aborted admission never accepted ENTER, so its nonce may be reused
+    // ---- an aborted admission cannot be reused or exited
     {
         UpdateSession::Admission nonce_admission = admission;
         nonce_admission.nonce = 0x77;
         UpdateSession session;
         CHECK(session.begin(nonce_admission, true, true, false, 0));
         CHECK(abort_session(session, nonce_admission.owner, uid));
-        CHECK(session.request_exit(nonce_admission.owner, 3, uid, 1000));
-        CHECK(drive_exit(session));
-        session.note_normal_frame(1);
-        CHECK(session.state() == UpdateSession::State::IDLE);
-        CHECK(session.begin(nonce_admission, true, true, false, 2000));
+        CHECK(!session.request_exit(nonce_admission.owner, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::FAULT);
+        CHECK(session.output_blocked());
+        CHECK(!session.begin(nonce_admission, true, true, false, 2000));
     }
 
-    // ---- abort before the barrier completes exits both locked and target nodes
+    // ---- abort before the barrier completes also refuses EXIT
     {
         UpdateSession session;
         CHECK(session.begin(admission, true, true, false, 0));
@@ -428,16 +414,13 @@ int main()
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.locked_mask() == 0x01);
 
-        CHECK(session.request_exit(admission.owner, 3, uid, 1000));
-        CHECK(session.next_frame(1000, out));
-        CHECK(out.request == MAINT_EXIT);
-        CHECK(out.node == 1);
-        CHECK(reply(session, out, MAINT_ACCEPTED));
-        CHECK(session.next_frame(1000, out));
-        CHECK(out.request == MAINT_EXIT);
-        CHECK(out.node == 3);
-        CHECK(reply(session, out, MAINT_ACCEPTED));
-        CHECK(session.state() == UpdateSession::State::WAIT_NORMAL_LINK);
+        // Node 1 was locked but never entered; node 3 may have received
+        // ABORT.  Neither can be EXITed without a fresh LOCK/HELLO/ENTER, and
+        // the FC has no UID for node 1, so no EXIT frame may be sent.
+        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::FAULT);
+        CHECK(session.output_blocked());
+        CHECK(!session.next_frame(1000, out));
     }
 
     // ---- a write failure aborts but preserves acknowledged lock state
