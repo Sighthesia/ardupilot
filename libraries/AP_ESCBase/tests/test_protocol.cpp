@@ -218,20 +218,17 @@ int main()
     CHECK(mlen == escbus_gen_maint_len[1] && memcmp(mf, escbus_gen_maint[1], mlen) == 0);
     mlen = encode_maint_enter(0x52, escbus_gen_maint_dst[2], uid, ESCBUS_GEN_MAINT_NONCE, mf);
     CHECK(mlen == escbus_gen_maint_len[2] && memcmp(mf, escbus_gen_maint[2], mlen) == 0);
-    // The version 2 ERASE golden is fixed by G6_BYTE_CONTRACT_DRAFT.md §2.3.
-    // tools/escbus/gen_vectors.py still carries the v1 corpus until the parent
-    // performs the paired protocol/document sync, so this one vector is
-    // checked locally instead of against escbus_gen_maint[3].
-    const uint8_t erase_v2[] = {
-        0xB5,0xEB,0x4B,0x03,0x53,0x0E,
-        0x02,0x01,0x00,0xE6,0x26,0x39,0xF4,0xCB,
-        0x00,0x10,0xFF,0x00,0x01,0x00,
-        0x92,0x60
-    };
+    // The version 2 ERASE golden is shared through the generator: token,
+    // image length/CRC, absolute origin and image ABI are all encoded on the
+    // wire, and an 8-byte legacy ERASE can never satisfy the 14-byte length.
+    CHECK(escbus_gen_maint_len[3] == 6 + MAINT_ERASE_LEN + 2);
+    CHECK(escbus_gen_maint_payload_len[3] == MAINT_ERASE_LEN);
     mlen = encode_maint_erase(0x53, escbus_gen_maint_dst[3], ESCBUS_GEN_MAINT_TOKEN,
                               ESCBUS_GEN_MAINT_IMAGE_LENGTH, ESCBUS_GEN_MAINT_IMAGE_CRC,
-                              0xFF1000U, 1, mf);
-    CHECK(mlen == sizeof(erase_v2) && memcmp(mf, erase_v2, mlen) == 0);
+                              ESCBUS_GEN_MAINT_IMAGE_ORIGIN,
+                              ESCBUS_GEN_MAINT_IMAGE_ABI, mf);
+    CHECK(mlen == escbus_gen_maint_len[3] &&
+          memcmp(mf, escbus_gen_maint[3], mlen) == 0);
     const uint8_t chunk4[4] {0xDE, 0xAD, 0xBE, 0xEF};
     mlen = encode_maint_data(0x54, escbus_gen_maint_dst[4], ESCBUS_GEN_MAINT_TOKEN, 0x0001,
                              0x000000, chunk4, 4, mf);

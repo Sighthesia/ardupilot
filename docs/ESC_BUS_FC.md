@@ -59,9 +59,9 @@ At most one request is outstanding: a second request is dropped rather than
 queued, and a request whose ACK is lost is never retransmitted because it may
 already have erased or written flash. Only a context-matching ACK advances the
 session, `CRC_MATCHED` is progress rather than a completed VERIFY, and any
-failure keeps all outputs at zero. ABORT is the only recovery; EXIT after ABORT
-is currently refused and terminates in a permanent FAULT because no safe
-all-node recovery handshake exists yet.
+failure keeps all outputs at zero. ABORT ends the transfer and keeps outputs
+blocked in `ABORTED` after cleanup. The v2 GCS interface refuses EXIT, and a
+new BEGIN requires `IDLE`. All-node recovery remains open.
 
 ### Result replies
 

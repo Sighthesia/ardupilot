@@ -217,13 +217,13 @@ B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并
 | `0x08` | MAINT_LOCK | 飞控 → 单节点 | 1 |
 | `0x09` | MAINT_HELLO | 飞控 → 单节点 | 8 |
 | `0x0A` | MAINT_ENTER | 飞控 → 单节点 | 10 |
-| `0x0B` | MAINT_ERASE | 飞控 → 单节点 | 8 |
+| `0x0B` | MAINT_ERASE | 飞控 → 单节点 | 14 |
 | `0x0C` | MAINT_DATA | 飞控 → 单节点 | 8+n, n=1..22 |
 | `0x0D` | MAINT_VERIFY | 飞控 → 单节点 | 2 |
 | `0x0E` | MAINT_RUN | 飞控 → 单节点 | 2 |
 | `0x0F` | MAINT_ABORT | 飞控 → 单节点 | 0 |
 | `0x10` | MAINT_EXIT | 飞控 → 单节点 | 0 |
-| `0x11` | MAINT_ACK | 电调 → 飞控 | 13 |
+| `0x11` | MAINT_ACK | 电调 → 飞控 | 14 |
 
 未定义类型：**静默丢弃**，不回错误帧。
 
@@ -717,16 +717,87 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | 1 | 7 | `uid[7]` | 目标 `CHIPID0..6`，全 0 非法 |
 | 8 | 2 | `nonce` | 本次握手随机数；0 由会话层拒绝（`ERR_NONCE`） |
 
-**MAINT_ERASE（`0x0B`，8 字节）**
+**MAINT_ERASE（`0x0B`，14 字节）**
 
 | 偏移 | 长度 | 字段 | 含义 |
 |---|---|---|---|
 | 0 | 2 | `token` | 会话 token |
 | 2 | 2 | `image_length` | 期望镜像字节数，与 CRC 是**两个独立字段** |
 | 4 | 4 | `image_crc32` | 期望镜像 CRC32/ISO-HDLC |
+| 8 | 4 | `target_origin` | 声明的目标绝对地址，必须等于 `0xFF1000` |
+| 12 | 2 | `image_abi` | 声明的镜像 ABI，必须等于 `1` |
 
 `image_crc32` 在线格式上就叫 CRC，**永远不写成地址**。语义层把 CRC 放在
 32 位 `offset` 字段里传递（§6.4.6），那是进程内结构体的复用，不是线格式。
+
+`LEN` 必须**正好**是 14。旧的 8 字节载荷和任何其它长度都在载荷解码阶段
+整帧丢弃：新电调解 8 字节帧失败，旧电调解 14 字节帧失败，两个方向都不能
+把一种布局读成另一种。载荷长度在帧头里是显式的，所以不存在“前缀解析”
+或补零的可能。被丢弃的维护请求不产生 ACK；飞控侧的有界等待把它变成失败，
+**不能**变成成功，也**不能**自动重试或降级。
+
+### 6.4.2.1 更新声明、镜像 ABI 与 manifest v2
+
+ERASE 里的 `target_origin` / `image_abi` 不是提示字段，而是更新契约的一部分。
+当前批准的布局是：应用起点 `APP_ORIGIN = 0xFF1000`，镜像上限
+`APP_LIMIT = 0xFFF600`，最大镜像 `APP_LIMIT - APP_ORIGIN = 0xE600`，
+镜像 ABI `1`。这些值同时约束飞控、电调和上传器；任何一方都不得用本地默认
+值替换对方声明的值。
+
+**BootApp identity record（16 字节，位于 `APP_ORIGIN + 0x200`）**
+
+| 偏移 | 长度 | 字段 | 规则 |
+|---|---|---|---|
+| 0 | 4 | `magic` | `0x52494241`，线上字节 `41 42 49 52` |
+| 4 | 1 | `record_format` | `1`；其它值拒绝，不重新解释 |
+| 5 | 1 | `reserved` | `0`；非 0 拒绝 |
+| 6 | 2 | `image_abi` | `1` |
+| 8 | 4 | `link_origin` | 绝对地址，必须等于 `0xFF1000` |
+| 12 | 4 | `record_crc32` | CRC32/ISO-HDLC，只覆盖字节 `0..11` |
+
+`IDENTITY_OFFSET = 0x200` 使记录避开 C251 的中断向量窗口，并让记录结束于
+`origin + 0x210`；因此 `0x210` 是任何合法镜像的最小长度。记录只作为普通
+镜像 DATA 写入，由整幅镜像 CRC 覆盖；loader 不得单独生成、修补或改写它。
+
+**manifest record v2（24 字节，位于 `APP_LIMIT`）**
+
+| 偏移 | 长度 | 字段 | 规则 |
+|---|---|---|---|
+| 0 | 4 | `magic` | `0x314D4241`（v1 起未变） |
+| 4 | 2 | `manifest_format` | `2`；`1` 和其它值拒绝 |
+| 6 | 2 | `image_length` | `0x210 .. 0xE600` |
+| 8 | 4 | `image_crc32` | 覆盖 `[origin, origin + image_length)` |
+| 12 | 2 | `generation` | 生成器提供，含义不变 |
+| 14 | 4 | `target_origin` | 绝对地址，必须等于 identity record 与 loader 的 `0xFF1000` |
+| 18 | 2 | `image_abi` | 必须等于 identity record 与 loader 的 `1` |
+| 20 | 2 | `reserved` | `0`；非 0 拒绝 |
+| 22 | 2 | `commit` | 已提交 `0xA55A`（线上 `5A A5`）；未提交 `0xFFFF` |
+
+v1 的 16 字节 manifest、以及 24 字节但 `manifest_format = 1` 的记录都必须
+拒绝；不能因为长度够了就把 v1 当 v2 读。提交字段只有**一个**位置 `22`，
+commit 时只改写 `[22, 24)`，其余 22 字节不再编程。manifest 地址、设置区与
+保护尾部不变。
+
+**门限顺序**
+
+1. **擦除前**：在 `escupdate_session_accept()` 之前、任何持久回调之前检查
+   `0x210 <= image_length <= 0xE600`、`target_origin == 0xFF1000` 和
+   `image_abi == 1`。长度不合法回 `ERR_LENGTH`，origin/ABI 不匹配回
+   `ERR_DECLARATION`。拒绝不改变会话状态、manifest 或应用字节。
+2. **提交时**：在 VERIFY 内、编程 commit 字段之前，重新检查长度下限；从
+   flash 的 `origin + 0x200` 读取 identity record（**不是**从发送方缓冲区），
+   校验 magic/format/reserved/image ABI/origin/record CRC；要求 manifest 的
+   origin 与 image ABI 等于该记录；再校验复位 `LJMP` 和整幅镜像 CRC；最后
+   只编程 `[22, 24)` 并回读整个 24 字节 manifest。
+3. **每次启动**：校验 manifest 的格式/长度/origin/image ABI、identity
+   record 的 magic/format/ABI/origin/CRC、整幅镜像 CRC，以及 `origin` 处的
+   复位目标。复位目标检查是控制流合理性检查，不是身份检查。
+
+提交字段编程之前的失败保持已确认的 pending manifest 为 pending，不产生
+`VERIFIED`。**编程尝试本身或回读失败属于持久状态未知**：不得回成功 ACK、
+不得放行 `RUN`、不得重发、不得自动做“修复擦除”；只能由之后一次独立启动
+按完整校验决定。ACK 也不回显 origin/ABI，所以成功只证明“那一个未完成
+请求里的声明被接受”，不能证明电调接受过另一份声明。
 
 **MAINT_DATA（`0x0C`，8+n 字节）**
 
@@ -753,13 +824,15 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 没有载荷，也不携带 token：任何能寻址到本节点的故障恢复命令都应该能生效。
 
 - `ABORT` 放弃会话并保持零输出。它**不**恢复普通控制，也不是 `EXIT` 的替代。
-- `EXIT` 是**唯一**能让节点重新解释 CTRL 的命令，而且只能在会话已经停止、
-  输出为零、并且重新握手成功之后使用。它不是 `ABORT` 的捷径：出错时必须
-  先 `ABORT`，再按流程 `EXIT`。
+- `EXIT` 是线格式上唯一能让节点重新解释 CTRL 的命令，但前提是会话已经
+  停止、输出为零，并且重新握手成功。它不是 `ABORT` 的捷径：出错时必须
+  先 `ABORT`，不能直接发 `EXIT`。
+- **当前飞控的 v2 GCS 接口拒绝 `EXIT`。** `ABORT` 清理结束后会话保持
+  `ABORTED`，普通控制仍被阻断。全节点安全恢复流程仍待验证。
 - **`ABORT`、超时、链路丢失、复位本身都不会解锁。** 这些事件之后节点仍然
-  不得解释 CTRL，必须重新握手并收到显式 `EXIT` 才恢复。
+  不得解释 CTRL；无法证明已安全退出时必须保持 fail-closed（见 §6.4.7）。
 - “复位后仍锁”是**目标语义**。当前没有持久化标记，运行期必须在无法证明
-  已 `EXIT` 时保持 fail-closed（见 §6.4.7）；本文不声称固件现在已经做到。
+  已 `EXIT` 时保持 fail-closed。
 
 ### 6.4.3 状态码
 
@@ -770,7 +843,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 |---|---|---|
 | `0x00` | `ACCEPTED` | 请求已受理；**不证明**擦除/写入/提交已完成 |
 | `0x01` | `CRC_MATCHED` | 仅 VERIFY：整幅镜像 CRC 相符，但 manifest 提交未确认 |
-| `0x02` | `VERIFIED` | 仅 VERIFY：CRC 相符**且**已提交的 16 字节 manifest 回读一致 |
+| `0x02` | `VERIFIED` | 仅 VERIFY：CRC 相符**且**已提交的 24 字节 v2 manifest 回读一致 |
 | `0x03` | `COMMITTED` | 仅 RUN：提交已确认，允许启动应用 |
 | `0x10` | `ERR_KIND` | 未知请求 TYPE |
 | `0x11` | `ERR_NODE` | 帧头 dst / 载荷 node 与本机不符 |
@@ -784,6 +857,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | `0x19` | `ERR_RANGE` | offset/chunk 超出应用区 |
 | `0x1A` | `ERR_CRC` | VERIFY 时镜像 CRC 不符 |
 | `0x1B` | `ERR_MANIFEST` | manifest 非法或回读不符 |
+| `0x1C` | `ERR_DECLARATION` | ERASE 声明的 origin 或 image ABI 与本地不符 |
 
 **成功阶梯是单调的**：`ACCEPTED < CRC_MATCHED < VERIFIED < COMMITTED`。
 `status >= 0x10` 一律是失败。
@@ -799,7 +873,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 
 **CRC 相符不等于已刷写。** `0x00`/`0x01` 都不允许被读成“镜像已提交”。
 只有 `VERIFIED`（`0x02`）与 `COMMITTED`（`0x03`）是在 loader 写入并回读
-确认了完整 16 字节 manifest 之后才允许出现的状态；`RUN` 的成功应答是
+确认了完整 24 字节 v2 manifest 之后才允许出现的状态；`RUN` 的成功应答是
 `COMMITTED`，在此之前必须拒绝。
 
 **`ACCEPTED` 只能在操作已经持久完成之后发出。** 对 `MAINT_ERASE` 与
@@ -847,6 +921,11 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 在这之前不得发 `RUN`。若超时仍无终态应答，按失败处理（fail-closed），而不是
 把最后一次进度当成结论。
 
+**ACK 不回显 ERASE 声明。** ACK 没有 origin/image ABI 字段，所以 `ACCEPTED`
+只证明“那一个未完成 ERASE 请求里的声明被接受”，不能证明电调接受过任何其它
+声明。要证明具体声明，只能依赖“每个请求只有一个在途、ACK 精确对上请求”
+这条规则；不能从 ACK 内容反推另一份声明。
+
 ### 6.4.5 会话流程（飞控侧策略）
 
 线格式只定义消息；下面这条顺序是**飞控侧策略**，两侧必须一致才有安全意义：
@@ -858,24 +937,32 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 4. `MAINT_ENTER(node, uid, nonce)`；ACK 必须回显请求 `SEQ` 与目标 UID，并携带
    ESC 新生成的**非零**会话 token。该 token 在发送 ENTER 之前无法知道，只能
    从这条应答里取；取不到（为 0）就按失败处理。
-5. `MAINT_ERASE(token, image_length, image_crc32)`；ACK 为 `ACCEPTED` 才进入
-   数据阶段。
+5. `MAINT_ERASE(token, image_length, image_crc32, target_origin, image_abi)`；
+   飞控要求 `0x210 <= image_length <= 0xE600`、`target_origin == 0xFF1000`、
+   `image_abi == 1`，并把声明原样转发，不用本地值替换。ACK 为 `ACCEPTED`
+   才进入数据阶段；`ERR_LENGTH` / `ERR_DECLARATION` 都是失败。
 6. `MAINT_DATA(token, sequence, offset, chunk)`，从 `sequence = 1`、
    `offset = 0` 开始逐块连续。每块的 ACK 必须 `ACCEPTED`、`series` 与
    发送的 `sequence` 低字节一致、`request_seq` 与本帧 SEQ 一致、`token`
-   与会话 token 一致，否则重发或中止。
+   与会话 token 一致，否则 **fail-closed 中止，不得重发**：DATA 可能已经
+   写入 flash，静默重放会重复写。
 7. `MAINT_VERIFY(token)`。`VERIFIED` 才算完成；`CRC_MATCHED` 只是进度：保持
    同一请求等待终态应答，不得据此发 `RUN`；没有终态应答就按失败处理。
 8. `MAINT_RUN(token)`；只有 `COMMITTED` 表示可以启动应用。`VERIFIED`
    不是 RUN 的成功状态。
 9. 任何异常 → `MAINT_ABORT`，**不要用 `EXIT` 代替 `ABORT`**，输出保持 0。
-   `ABORT`、超时、链路丢失、复位都不会自己恢复普通控制。只有在会话已经
-   停止、输出为零、并且重新握手成功之后，才允许发 `MAINT_EXIT`。
+   `ABORT` 结束传输并保持输出锁定。v2 GCS 接口拒绝 `EXIT`，而新的
+   `BEGIN` 只在 `IDLE` 可受理。
 
-维护模式下该节点不得解释任何 CTRL（含 `ARM` 位），也不得回 TEL；正常控制
-路径只有在**重新握手 + 显式 `MAINT_EXIT`** 之后才重新可用。`EXIT` 不是
-`ABORT` 的替代品，复位也不是解锁手段。**这条是运行期行为，本节只定义线格式
-上的入口与出口；持久化与运行期实现及测试属于后续任务。**
+维护模式下一次只有一个请求在途；ACK 丢失的 ERASE/DATA/VERIFY/RUN 一律按
+失败处理并且**永不自动重发**，因为请求可能已经改变 flash。若提交字段编程
+或其后回读失败，持久状态未知：不发成功 ACK、不放行 `RUN`、不重发、不做
+自动修复擦除。只能由之后一次独立启动按完整校验决定。
+
+维护模式下该节点不得解释任何 CTRL（含 `ARM` 位），也不得回 TEL。线格式把
+**重新握手 + 显式 `MAINT_EXIT`** 定义为正常控制的唯一出口，但当前运行期没有
+可用的全节点恢复流程。飞控在 `ABORT` 清理结束后保持 `ABORTED` 和零输出，
+v2 GCS 接口拒绝 `EXIT`。持久化和启动恢复仍待验证。
 
 ### 6.4.6 与会话语义（Task 2）的映射
 
@@ -884,7 +971,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | `MAINT_LOCK` | `ESCUPDATE_KIND_LOCK`，`node = dst` |
 | `MAINT_HELLO` | 无对应语义（身份探测，不进会话状态机） |
 | `MAINT_ENTER` | `ESCUPDATE_KIND_ENTER`，`node`/`uid`/`nonce`；会话 token 来自 ACK |
-| `MAINT_ERASE` | `ESCUPDATE_KIND_ERASE_APP`，`length = image_length`，`offset = image_crc32`（CRC 载体，**不是地址**） |
+| `MAINT_ERASE` | `ESCUPDATE_KIND_ERASE_APP`，`length = image_length`，`offset = image_crc32`（CRC 载体，**不是地址**），`target_origin = target_origin`，`image_abi = image_abi` |
 | `MAINT_DATA` | `ESCUPDATE_KIND_DATA`，`token`/`sequence`/`offset`/`length = chunk_len` |
 | `MAINT_VERIFY` | `ESCUPDATE_KIND_VERIFY` |
 | `MAINT_RUN` | `ESCUPDATE_KIND_RUN` |
@@ -905,13 +992,17 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
   多条流混在一起时解析器仍然正确。
 - **没有电气结论。** `B` 线回传、`A`/`B` 同时驱动、27 mA 环路电流等仍按
   §12.2 处理，软件测试不能替代测量。
-- **没有运行期实现。** 维护模式接管 CTRL、强制零输出、屏蔽 TEL、超时
-  fail-closed 全部属于后续任务；本节只固定线格式。
+- **没有上机结论。** 维护模式接管 CTRL、强制零输出、屏蔽 TEL、超时
+  fail-closed 目前只有宿主测试；线格式正确不等于硬件行为已验证。
 - **锁的持久化没有实现。** 没有 EEPROM/回归标记，所以“复位后仍然锁住”目前
-  只是目标语义。运行期必须在无法证明已 `EXIT` 时保持 fail-closed（例如上电
-  后仍要求一次握手 + 显式 `EXIT` 才解释 CTRL），并由后续任务实现与测试。
-- **`ACCEPTED` 的持久性没有实现。** 本文要求 ERASE/DATA 的 `ACCEPTED` 只在
-  落盘并可回读之后发出；当前两侧都还没有运行期代码，所以这条只有契约意义。
+  只是目标语义。软件测试覆盖的是 `ABORT` 清理结束后飞控在 `ABORTED`
+  保持输出阻断。启动恢复需要独立验证。
+- **`ACCEPTED` 的持久性没有上机证明。** 本文要求 ERASE/DATA 的 `ACCEPTED`
+  只在落盘并可回读之后发出；宿主测试能证明状态机顺序，不能证明 flash 时序、
+  掉电或回读结果。
+- **v2 manifest 提交只有编码/校验夹具。** 24 字节布局、commit 字段位置和
+  “编程后回读失败即状态未知”已由宿主测试固定，但 C251 目标上的实际 flash
+  行为仍属于后续验证。
 
 ## 7. 错误处理
 
@@ -1257,12 +1348,12 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 同样是 8-O-1、22.0 µs/字节，生成器与文档一致性由 `check_sync.py` 断言。
 
-| 帧 | 字节 | 长度 | 线上时间 |
+| frame | bytes | len | wire time |
 |---|---|---|---|
 | MAINT_LOCK node3 | `B5 EB 48 03 50 01 03 C4 09` | 9 | 198 us |
 | MAINT_HELLO node3 | `B5 EB 49 03 51 08 03 11 22 33 44 55 66 77 3C 1C` | 16 | 352 us |
 | MAINT_ENTER node3 | `B5 EB 4A 03 52 0A 03 11 22 33 44 55 66 77 34 12 40 E8` | 18 | 396 us |
-| MAINT_ERASE node3 | `B5 EB 4B 03 53 08 02 01 00 E6 26 39 F4 CB 7C 47` | 16 | 352 us |
+| MAINT_ERASE node3 | `B5 EB 4B 03 53 0E 02 01 00 E6 26 39 F4 CB 00 10 FF 00 01 00 92 60` | 22 | 484 us |
 | MAINT_DATA node3 4 bytes at 0 | `B5 EB 4C 03 54 0C 02 01 01 00 00 00 00 04 DE AD BE EF 76 FD` | 20 | 440 us |
 | MAINT_DATA node3 22 bytes at 0xE5EA | `B5 EB 4C 03 55 1E 02 01 02 00 EA E5 00 16 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 A6 38` | 38 | 836 us |
 | MAINT_VERIFY node3 | `B5 EB 4D 03 56 02 02 01 8E 10` | 10 | 220 us |
@@ -1280,12 +1371,12 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 ### 10.8 维护 / 更新帧字段校验
 
-| 帧 | type | src | dst | seq | 字段 |
+| frame | type | src | dst | seq | fields |
 |---|---|---|---|---|---|
 | MAINT_LOCK node3 | `0x08` | 0 | `0x3` | `0x50` | node=0x03 |
 | MAINT_HELLO node3 | `0x09` | 0 | `0x3` | `0x51` | node=0x03, uid=11 22 33 44 55 66 77 |
 | MAINT_ENTER node3 | `0x0A` | 0 | `0x3` | `0x52` | node=0x03, uid=11 22 33 44 55 66 77, nonce=0x1234 |
-| MAINT_ERASE node3 | `0x0B` | 0 | `0x3` | `0x53` | token=0x0102, image_length=0xE600, image_crc32=0xCBF43926 |
+| MAINT_ERASE node3 | `0x0B` | 0 | `0x3` | `0x53` | token=0x0102, image_length=0xE600, image_crc32=0xCBF43926, image_origin=0x00FF1000, image_abi=0x0001 |
 | MAINT_DATA node3 4 bytes at 0 | `0x0C` | 0 | `0x3` | `0x54` | token=0x0102, sequence=0x0001, offset=0x000000, chunk_len=0x04, chunk=DE AD BE EF |
 | MAINT_DATA node3 22 bytes at 0xE5EA | `0x0C` | 0 | `0x3` | `0x55` | token=0x0102, sequence=0x0002, offset=0x00E5EA, chunk_len=0x16, chunk=01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 |
 | MAINT_VERIFY node3 | `0x0D` | 0 | `0x3` | `0x56` | token=0x0102 |
@@ -1300,6 +1391,23 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | MAINT_ACK data accepted | `0x11` | 3 | `0x0` | `0x5F` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0C, status=0x00, request_seq=0x54, series=0x01 |
 | MAINT_ACK run committed | `0x11` | 3 | `0x0` | `0x60` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0102, request=0x0E, status=0x03, request_seq=0x57, series=0x00 |
 | MAINT_ACK data token error | `0x11` | 3 | `0x0` | `0x61` | node=0x03, uid=00 00 00 00 00 00 00, token=0x0000, request=0x0C, status=0x15, request_seq=0x54, series=0x01 |
+
+### 10.9 G6 更新记录语料（合成 origin 0xFF3800）
+
+合成镜像使用 origin `0xFF3800`、image ABI `1`、长度 `17110`、generation `7`；
+偏移 `0x200` 处放 16 字节 identity record，其余填 `0xFF`（前四字节
+`02 38 03 00`），整幅 CRC32 为 `0xB41F7461`。这是独立的记录编码夹具，
+不表示最终 `APP_ORIGIN`；正式 origin 仍是 `0xFF1000`。24 字节 v2 manifest
+的 pending/committed 两态都在这里固定，committed 只把偏移 `22` 的两个字节
+从 `FF FF` 改成 `5A A5`。
+
+| record | bytes | len |
+|---|---|---|
+| identity record @ origin+0x200 | `41 42 49 52 01 00 01 00 00 38 FF 00 25 42 96 DE` | 16 |
+| manifest v2 pending | `41 42 4D 31 02 00 D6 42 61 74 1F B4 07 00 00 38 FF 00 01 00 00 00 FF FF` | 24 |
+| manifest v2 committed | `41 42 4D 31 02 00 D6 42 61 74 1F B4 07 00 00 38 FF 00 01 00 00 00 5A A5` | 24 |
+
+Synthetic image: origin 0x00FF3800, length 17110, CRC32 0xB41F7461, generation 7.
 
 ---
 

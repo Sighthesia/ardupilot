@@ -25,6 +25,7 @@ so a shared bug has to be made twice before it can hide.
 from __future__ import annotations
 
 import argparse
+import binascii
 import json
 import sys
 
@@ -76,6 +77,7 @@ MAINT_STATUS = {
     "ERR_RANGE": 0x19,
     "ERR_CRC": 0x1A,
     "ERR_MANIFEST": 0x1B,
+    "ERR_DECLARATION": 0x1C,
 }
 
 # Shared sample identity for the corpus.  The UID is deliberately not a real
@@ -84,13 +86,44 @@ MAINT_NODE = 3
 MAINT_UID = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
 MAINT_TOKEN = 0x0102
 MAINT_NONCE = 0x1234
-MAINT_IMAGE_LENGTH = 0xE600          # ESCUPDATE_MAX_IMAGE_BYTES
 MAINT_IMAGE_CRC32 = 0xCBF43926       # CRC32/ISO-HDLC("123456789")
 MAINT_ACK_UID = [0x00] * 7           # zero unless the request is HELLO/ENTER
 
 MAINT_DATA_MAX_CHUNK = 22            # ESCUPDATE_MAX_CHUNK_BYTES
 MAINT_DATA_HEADER_LEN = 8            # token(2) sequence(2) offset(3) chunk_len(1)
 MAINT_ACK_LEN = 14                   # request status node request_seq series token(2) uid(7)
+
+# G6 v2 ERASE declaration.  The image length is the number of bytes between
+# the approved origin and APP_LIMIT, and the identity record at +0x200 ends at
+# +0x210, so 0x210 is the smallest image that can carry it.
+MAINT_ERASE_LEN = 14                 # token(2) len(2) crc32(4) origin(4) abi(2)
+MAINT_IMAGE_LENGTH_MIN = 0x210       # 0x200 identity offset + 16-byte record
+MAINT_IMAGE_LENGTH_MAX = 0xE600      # ESCUPDATE_APP_LIMIT - ESCUPDATE_APP_ORIGIN
+MAINT_IMAGE_LENGTH = MAINT_IMAGE_LENGTH_MAX  # corpus sample length
+MAINT_IMAGE_ORIGIN = 0xFF1000        # approved application origin
+MAINT_IMAGE_ABI = 1                  # image/layout ABI, distinct from manifest ABI
+
+# G6 v2 records.  The manifest is not a wire frame; these vectors pin the
+# encoding both implementations must produce before the commit field is
+# written and after it has been read back.
+IDENTITY_OFFSET = 0x200
+IDENTITY_LEN = 16
+IDENTITY_MAGIC = 0x52494241          # wire bytes 41 42 49 52 ("ABIR")
+IDENTITY_FORMAT = 1
+MANIFEST_LEN = 24
+MANIFEST_MAGIC = 0x314D4241          # wire bytes 41 42 4D 31 ("ABM1")
+MANIFEST_ABI = 2
+MANIFEST_COMMIT = 0xA55A             # wire bytes 5A A5
+MANIFEST_PENDING = 0xFFFF
+MANIFEST_COMMIT_OFFSET = 22
+
+# Independent synthetic fixture from G6_BYTE_CONTRACT_DRAFT.md §4.  The
+# formal application origin stays 0xFF1000; 0xFF3800 appears only here so the
+# record can be checked without pretending the origin decision is open.
+G6_VECTOR_ORIGIN = 0xFF3800
+G6_VECTOR_IMAGE_LENGTH = 17110
+G6_VECTOR_GENERATION = 7
+G6_VECTOR_RESET = [0x02, 0x38, 0x03, 0x00]
 
 # Message types.  The wire byte is 0x40 | type, i.e. version 1 in bits 7:6.
 TYPES = {
@@ -126,6 +159,11 @@ def crc16_ccitt_false(data: bytes) -> int:
             else:
                 crc = (crc << 1) & 0xFFFF
     return crc
+
+
+def crc32_iso_hdlc(data: bytes) -> int:
+    """CRC32/ISO-HDLC, the CRC used by the manifest and identity records."""
+    return binascii.crc32(data) & 0xFFFFFFFF
 
 
 def le16(value: int) -> list[int]:
@@ -296,8 +334,47 @@ def maint_enter(node: int, uid: list[int], nonce: int) -> list[int]:
     return [node] + list(uid) + le16(nonce)
 
 
-def maint_erase(token: int, image_length: int, image_crc32: int) -> list[int]:
-    return le16(token) + le16(image_length) + le32(image_crc32)
+def maint_erase(token: int, image_length: int, image_crc32: int,
+                image_origin: int, image_abi: int) -> list[int]:
+    if not MAINT_IMAGE_LENGTH_MIN <= image_length <= MAINT_IMAGE_LENGTH_MAX:
+        raise ValueError("image_length outside the 0x210..0xE600 gate")
+    if image_origin != MAINT_IMAGE_ORIGIN:
+        raise ValueError("image_origin is not the approved origin")
+    if image_abi != MAINT_IMAGE_ABI:
+        raise ValueError("image_abi is not the approved image ABI")
+    return (le16(token) + le16(image_length) + le32(image_crc32)
+            + le32(image_origin) + le16(image_abi))
+
+
+def identity_record(origin: int = G6_VECTOR_ORIGIN,
+                    image_abi: int = MAINT_IMAGE_ABI) -> list[int]:
+    """16-byte BootApp identity record at APP_ORIGIN + 0x200."""
+    body = (le32(IDENTITY_MAGIC) + [IDENTITY_FORMAT, 0]
+            + le16(image_abi) + le32(origin))
+    if len(body) != IDENTITY_LEN - 4:
+        raise ValueError("identity body length")
+    return body + le32(crc32_iso_hdlc(bytes(body)))
+
+
+def synthetic_image() -> bytes:
+    """The contract's independent image fixture, with its identity record."""
+    image = bytearray(b"\xFF" * G6_VECTOR_IMAGE_LENGTH)
+    image[0:len(G6_VECTOR_RESET)] = bytes(G6_VECTOR_RESET)
+    image[IDENTITY_OFFSET:IDENTITY_OFFSET + IDENTITY_LEN] = bytes(
+        identity_record(G6_VECTOR_ORIGIN, MAINT_IMAGE_ABI))
+    return bytes(image)
+
+
+def manifest_record(image: bytes, commit: int,
+                    origin: int = G6_VECTOR_ORIGIN,
+                    image_abi: int = MAINT_IMAGE_ABI) -> list[int]:
+    """24-byte G6 v2 manifest record.  commit is the last two bytes."""
+    body = (le32(MANIFEST_MAGIC) + le16(MANIFEST_ABI) + le16(len(image))
+            + le32(crc32_iso_hdlc(image)) + le16(G6_VECTOR_GENERATION)
+            + le32(origin) + le16(image_abi) + le16(0))
+    if len(body) != MANIFEST_COMMIT_OFFSET:
+        raise ValueError("manifest body length")
+    return body + le16(commit)
 
 
 def maint_data(token: int, sequence: int, offset: int, chunk: list[int]) -> list[int]:
@@ -338,12 +415,15 @@ def parse_maint_payload(type_name: str, payload: list[int]) -> dict:
         if type_name == "MAINT_ENTER":
             out["nonce"] = data[8] | (data[9] << 8)
     elif type_name == "MAINT_ERASE":
-        if len(data) != 8:
+        if len(data) != MAINT_ERASE_LEN:
             raise ValueError("erase length")
         out["token"] = data[0] | (data[1] << 8)
         out["image_length"] = data[2] | (data[3] << 8)
         out["image_crc32"] = (data[4] | (data[5] << 8)
                               | (data[6] << 16) | (data[7] << 24))
+        out["image_origin"] = (data[8] | (data[9] << 8)
+                               | (data[10] << 16) | (data[11] << 24))
+        out["image_abi"] = data[12] | (data[13] << 8)
     elif type_name == "MAINT_DATA":
         if len(data) < MAINT_DATA_HEADER_LEN:
             raise ValueError("data header length")
@@ -383,6 +463,7 @@ def maint_fields(decoded: dict) -> str:
     """One-line field summary for the document table."""
     parts = []
     for key in ("node", "uid", "nonce", "token", "image_length", "image_crc32",
+                "image_origin", "image_abi",
                 "sequence", "offset", "chunk_len", "chunk",
                 "request", "status", "request_seq", "series"):
         if key not in decoded:
@@ -395,6 +476,10 @@ def maint_fields(decoded: dict) -> str:
         elif key == "offset":
             parts.append("%s=0x%06X" % (key, value))
         elif key == "image_length":
+            parts.append("%s=0x%04X" % (key, value))
+        elif key == "image_origin":
+            parts.append("%s=0x%08X" % (key, value))
+        elif key == "image_abi":
             parts.append("%s=0x%04X" % (key, value))
         elif key in ("image_crc32", "request", "status", "request_seq", "series",
                      "node", "chunk_len"):
@@ -412,7 +497,8 @@ MAINT_CORPUS = [
     ("MAINT_ENTER node3", "MAINT_ENTER", FC, MAINT_NODE, 0x52,
      maint_enter(MAINT_NODE, MAINT_UID, MAINT_NONCE)),
     ("MAINT_ERASE node3", "MAINT_ERASE", FC, MAINT_NODE, 0x53,
-     maint_erase(MAINT_TOKEN, MAINT_IMAGE_LENGTH, MAINT_IMAGE_CRC32)),
+     maint_erase(MAINT_TOKEN, MAINT_IMAGE_LENGTH, MAINT_IMAGE_CRC32,
+                 MAINT_IMAGE_ORIGIN, MAINT_IMAGE_ABI)),
     ("MAINT_DATA node3 4 bytes at 0", "MAINT_DATA", FC, MAINT_NODE, 0x54,
      maint_data(MAINT_TOKEN, 0x0001, 0x000000, [0xDE, 0xAD, 0xBE, 0xEF])),
     ("MAINT_DATA node3 22 bytes at 0xE5EA", "MAINT_DATA", FC, MAINT_NODE, 0x55,
@@ -456,6 +542,20 @@ def byte_us(bits_per_byte: int = BITS_PER_BYTE) -> float:
 
 def hex_bytes(data: bytes) -> str:
     return " ".join("%02X" % b for b in data)
+
+
+def g6_vectors() -> dict:
+    """The identity record and both manifest states for one synthetic image."""
+    image = synthetic_image()
+    return {
+        "image": image,
+        "image_origin": G6_VECTOR_ORIGIN,
+        "image_length": len(image),
+        "image_crc32": crc32_iso_hdlc(image),
+        "identity": identity_record(G6_VECTOR_ORIGIN, MAINT_IMAGE_ABI),
+        "manifest_pending": manifest_record(image, MANIFEST_PENDING),
+        "manifest_committed": manifest_record(image, MANIFEST_COMMIT),
+    }
 
 
 def emit_markdown() -> None:
@@ -533,6 +633,22 @@ def emit_markdown() -> None:
               % (label, t, s, d, q, maint_fields(decoded)))
     print()
 
+    g6 = g6_vectors()
+    print("### G6 v2 identity and manifest vectors (synthetic origin 0x%08X)\n"
+          % g6["image_origin"])
+    print("| record | bytes | len |")
+    print("|---|---|---|")
+    print("| identity record @ origin+0x%X | `%s` | %d |"
+          % (IDENTITY_OFFSET, hex_bytes(bytes(g6["identity"])), len(g6["identity"])))
+    print("| manifest v2 pending | `%s` | %d |"
+          % (hex_bytes(bytes(g6["manifest_pending"])), len(g6["manifest_pending"])))
+    print("| manifest v2 committed | `%s` | %d |"
+          % (hex_bytes(bytes(g6["manifest_committed"])), len(g6["manifest_committed"])))
+    print()
+    print("Synthetic image: origin 0x%08X, length %d, CRC32 0x%08X, generation %d.\n"
+          % (g6["image_origin"], g6["image_length"], g6["image_crc32"],
+             G6_VECTOR_GENERATION))
+
     print("### Timing budget\n")
     print("| format | bits/byte | us/byte | CTRL (16 B) | TEL (22 B) | total | of 1000 us |")
     print("|---|---|---|---|---|---|---|")
@@ -597,6 +713,14 @@ def emit_text() -> None:
         print("%-44s %2d B %5.0f us  %s"
               % (label, len(frame), len(frame) * us, hex_bytes(frame)))
     print()
+    g6 = g6_vectors()
+    print("G6 identity record (origin 0x%08X): %s"
+          % (g6["image_origin"], hex_bytes(bytes(g6["identity"]))))
+    print("G6 manifest pending             : %s"
+          % hex_bytes(bytes(g6["manifest_pending"])))
+    print("G6 manifest committed           : %s"
+          % hex_bytes(bytes(g6["manifest_committed"])))
+    print()
     print("throttle quantisation (PWM -> byte -> PWM):")
     for pwm in (1000, 1100, 1250, 1500, 1750, 2000, 2100):
         byte = throttle_to_byte(pwm)
@@ -628,6 +752,7 @@ def emit_json() -> None:
                       "wire_us": round(len(frame) * byte_us()),
                       "fields": {k: (list(v) if isinstance(v, (bytes, list)) else v)
                                  for k, v in decoded.items()}})
+    g6 = g6_vectors()
     json.dump({
         "crc_selftest": {"123456789": crc16_ccitt_false(b"123456789"),
                          "0001020304050607": crc16_ccitt_false(bytes(range(8)))},
@@ -636,6 +761,26 @@ def emit_json() -> None:
         "legacy": legacy,
         "compact": compact,
         "maint": maint,
+        "g6": {
+            "app_origin": MAINT_IMAGE_ORIGIN,
+            "image_abi": MAINT_IMAGE_ABI,
+            "image_length_min": MAINT_IMAGE_LENGTH_MIN,
+            "image_length_max": MAINT_IMAGE_LENGTH_MAX,
+            "identity_offset": IDENTITY_OFFSET,
+            "identity_len": IDENTITY_LEN,
+            "identity": g6["identity"],
+            "manifest_len": MANIFEST_LEN,
+            "manifest_abi": MANIFEST_ABI,
+            "manifest_commit_offset": MANIFEST_COMMIT_OFFSET,
+            "manifest_pending": g6["manifest_pending"],
+            "manifest_committed": g6["manifest_committed"],
+            "synthetic_image": {
+                "origin": g6["image_origin"],
+                "length": g6["image_length"],
+                "crc32": g6["image_crc32"],
+                "generation": G6_VECTOR_GENERATION,
+            },
+        },
     }, sys.stdout, indent=2)
     sys.stdout.write("\n")
 
@@ -697,6 +842,11 @@ def emit_c() -> None:
     print("#define ESCBUS_GEN_MAINT_NONCE 0x%04Xu" % MAINT_NONCE)
     print("#define ESCBUS_GEN_MAINT_IMAGE_LENGTH 0x%04Xu" % MAINT_IMAGE_LENGTH)
     print("#define ESCBUS_GEN_MAINT_IMAGE_CRC 0x%08Xul" % MAINT_IMAGE_CRC32)
+    print("#define ESCBUS_GEN_MAINT_IMAGE_ORIGIN 0x%08Xul" % MAINT_IMAGE_ORIGIN)
+    print("#define ESCBUS_GEN_MAINT_IMAGE_ABI %du" % MAINT_IMAGE_ABI)
+    print("#define ESCBUS_GEN_MAINT_IMAGE_LENGTH_MIN 0x%04Xu" % MAINT_IMAGE_LENGTH_MIN)
+    print("#define ESCBUS_GEN_MAINT_IMAGE_LENGTH_MAX 0x%04Xu" % MAINT_IMAGE_LENGTH_MAX)
+    print("#define ESCBUS_GEN_MAINT_ERASE_LEN %du" % MAINT_ERASE_LEN)
     print("#define ESCBUS_GEN_MAINT_DATA_CHUNK_MAX %du" % MAINT_DATA_MAX_CHUNK)
     print("static const unsigned char escbus_gen_maint_uid[7] = { %s };"
           % ", ".join("0x%02X" % b for b in MAINT_UID))
@@ -732,6 +882,24 @@ def emit_c() -> None:
     print("static const unsigned char escbus_gen_maint_payload_len[%d] = { %s };"
           % (len(MAINT_CORPUS),
              ", ".join(str(len(p)) for _, _, _, _, _, p in MAINT_CORPUS)))
+    print()
+
+    g6 = g6_vectors()
+    print("#define ESCBUS_GEN_IDENTITY_OFFSET 0x%03Xu" % IDENTITY_OFFSET)
+    print("#define ESCBUS_GEN_IDENTITY_LEN %du" % IDENTITY_LEN)
+    print("#define ESCBUS_GEN_MANIFEST_LEN %du" % MANIFEST_LEN)
+    print("#define ESCBUS_GEN_MANIFEST_ABI %du" % MANIFEST_ABI)
+    print("#define ESCBUS_GEN_MANIFEST_COMMIT_OFFSET %du" % MANIFEST_COMMIT_OFFSET)
+    print("#define ESCBUS_GEN_MANIFEST_COMMIT 0x%04Xu" % MANIFEST_COMMIT)
+    print("#define ESCBUS_GEN_G6_IMAGE_ORIGIN 0x%08Xul" % g6["image_origin"])
+    print("#define ESCBUS_GEN_G6_IMAGE_LENGTH %du" % g6["image_length"])
+    print("#define ESCBUS_GEN_G6_IMAGE_CRC 0x%08Xul" % g6["image_crc32"])
+    print("static const unsigned char escbus_gen_identity[%d] = { %s };"
+          % (IDENTITY_LEN, ", ".join("0x%02X" % b for b in g6["identity"])))
+    print("static const unsigned char escbus_gen_manifest_pending[%d] = { %s };"
+          % (MANIFEST_LEN, ", ".join("0x%02X" % b for b in g6["manifest_pending"])))
+    print("static const unsigned char escbus_gen_manifest_committed[%d] = { %s };"
+          % (MANIFEST_LEN, ", ".join("0x%02X" % b for b in g6["manifest_committed"])))
     print()
     print("#endif /* ESCBUS_GENERATED_VECTORS_H */")
 
