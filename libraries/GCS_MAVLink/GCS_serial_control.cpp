@@ -34,9 +34,10 @@ extern const AP_HAL::HAL& hal;
 #if AP_ESCBASE_ENABLED
 /*
   The ESC Bus UART is owned by AP_ESCBase and cannot be used as a raw
-  SERIAL_CONTROL tunnel.  Only two bounded layouts are accepted: the legacy
-  9-byte BEGIN/ABORT/EXIT session request and the versioned typed transfer
-  request.  baudrate, timeout and flow-control fields must stay zero.
+  SERIAL_CONTROL tunnel.  Only the version 2 bounded layouts are accepted: the
+  11-byte BEGIN/ABORT session request and the version 2 typed transfer
+  request.  The legacy 9-byte request is outside the transport bound, and
+  baudrate, timeout and flow-control fields must stay zero.
  */
 static void handle_escbase_serial_control(const mavlink_serial_control_t &packet,
                                           const mavlink_message_t &msg,
@@ -56,12 +57,12 @@ static void handle_escbase_serial_control(const mavlink_serial_control_t &packet
         return;
     }
 
-    AP_ESCBase::UpdateRequestContext context(
+    const ESCBus::UpdateRequestContext context(
         owner, uint8_t(chan - MAVLINK_COMM_0), packet.device);
     const uint8_t *data = reinterpret_cast<const uint8_t *>(packet.data);
 
     ESCBus::UpdateRequest request;
-    if (ESCBus::parse_update_request(data, packet.count, request)) {
+    if (ESCBus::parse_session_request(data, packet.count, request)) {
         srv->get_escbase().request_update_session(request, context);
         return;
     }

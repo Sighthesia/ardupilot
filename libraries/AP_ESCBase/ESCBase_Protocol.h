@@ -32,7 +32,7 @@ constexpr uint8_t MAINT_LAST_REQUEST = MAINT_EXIT;
 constexpr uint8_t MAINT_LOCK_LEN = 1;      // node
 constexpr uint8_t MAINT_HELLO_LEN = 8;     // node, uid[7]
 constexpr uint8_t MAINT_ENTER_LEN = 10;    // node, uid[7], nonce(2)
-constexpr uint8_t MAINT_ERASE_LEN = 8;     // token(2), image_length(2), image_crc32(4)
+constexpr uint8_t MAINT_ERASE_LEN = 14;    // token(2), image_length(2), image_crc32(4), image_origin(4), image_abi(2)
 constexpr uint8_t MAINT_DATA_HEADER_LEN = 8;  // token(2), sequence(2), offset(3), chunk_len(1)
 constexpr uint8_t MAINT_DATA_MAX_CHUNK = 22;  // ESCUPDATE_MAX_CHUNK_BYTES
 constexpr uint8_t MAINT_DATA_MAX_LEN = MAINT_DATA_HEADER_LEN + MAINT_DATA_MAX_CHUNK;
@@ -61,7 +61,8 @@ enum MaintStatus : uint8_t {
     MAINT_ERR_LENGTH = 0x18,
     MAINT_ERR_RANGE = 0x19,
     MAINT_ERR_CRC = 0x1A,
-    MAINT_ERR_MANIFEST = 0x1B
+    MAINT_ERR_MANIFEST = 0x1B,
+    MAINT_ERR_DECLARATION = 0x1C
 };
 
 inline bool is_maint_type(uint8_t type)
@@ -84,7 +85,7 @@ inline bool maint_status_known(uint8_t status)
     if (status <= MAINT_COMMITTED) {
         return true;
     }
-    return status >= MAINT_ERR_KIND && status <= MAINT_ERR_MANIFEST;
+    return status >= MAINT_ERR_KIND && status <= MAINT_ERR_DECLARATION;
 }
 
 inline bool maint_status_known(MaintStatus status)
@@ -328,6 +329,7 @@ inline uint8_t encode_maint_enter(uint8_t seq, uint8_t node, const uint8_t uid[7
 // address and must not be encoded as one.
 inline uint8_t encode_maint_erase(uint8_t seq, uint8_t node, uint16_t token,
                                   uint16_t image_length, uint32_t image_crc32,
+                                  uint32_t image_origin, uint16_t image_abi,
                                   uint8_t *out)
 {
     if (!maint_node_valid(node)) {
@@ -337,6 +339,8 @@ inline uint8_t encode_maint_erase(uint8_t seq, uint8_t node, uint16_t token,
     put_le16(payload + 0, token);
     put_le16(payload + 2, image_length);
     put_le32(payload + 4, image_crc32);
+    put_le32(payload + 8, image_origin);
+    put_le16(payload + 12, image_abi);
     return encode(MAINT_ERASE, 0, node, seq, payload, MAINT_ERASE_LEN, out);
 }
 

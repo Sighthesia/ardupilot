@@ -86,9 +86,10 @@ static bool enter_maintenance(UpdateSession &session, const uint8_t *uid, uint16
     return session.state() == UpdateSession::State::MAINTENANCE && session.token() == token;
 }
 
-static bool abort_session(UpdateSession &session, uint32_t owner, const uint8_t *uid)
+static bool abort_session(UpdateSession &session, const UpdateRequestContext &source,
+                          const uint8_t *uid)
 {
-    REQUIRE(session.request_abort(owner, 3, uid, 1000));
+    REQUIRE(session.request_abort(source, 3, uid, 1000));
     UpdateSession::OutFrame out;
     REQUIRE(session.next_frame(1000, out));
     REQUIRE(out.request == MAINT_ABORT);
@@ -104,57 +105,82 @@ int main()
     memcpy(other_uid, uid, sizeof(other_uid));
     other_uid[0] ^= 0xFF;
 
-    // ---- bounded request parsing
+    const UpdateRequestContext source(0x1234, 1, 2);
+    const UpdateRequestContext other_link(0x1234, 2, 2);
+    const UpdateRequestContext other_device(0x1234, 1, 3);
+    const UpdateRequestContext other_owner(0x1235, 1, 2);
+
+    // ---- version 2 session parsing refuses legacy, v1, EXIT and malformed
     {
-        const uint8_t raw[UPDATE_REQUEST_LEN] {
-            uint8_t(UpdateCommand::BEGIN), 3, 1, 2, 3, 4, 5, 6, 7
+        const uint8_t raw[UPDATE_SESSION_REQUEST_LEN] {
+            0xE1, 0x02, uint8_t(UpdateCommand::BEGIN), 3, 1, 2, 3, 4, 5, 6, 7
         };
         UpdateRequest request;
-        CHECK(parse_update_request(raw, sizeof(raw), request));
+        CHECK(UPDATE_SESSION_REQUEST_LEN == 11);
+        CHECK(UPDATE_TRANSFER_VERSION == 0x02);
+        CHECK(UPDATE_TRANSFER_WORD == 0x02E1);
+        CHECK(UPDATE_RESULT_VERSION == 0x02);
+        CHECK(UPDATE_RESULT_WORD == 0x02E2);
+        CHECK(UPDATE_TRANSFER_ERASE_LEN == 23);
+        CHECK(UPDATE_TRANSFER_MAX_LEN == 39);
+        CHECK(parse_session_request(raw, sizeof(raw), request));
         CHECK(request.command == UpdateCommand::BEGIN);
         CHECK(request.node == 3);
         CHECK(memcmp(request.uid, uid, 7) == 0);
 
-        uint8_t changed[UPDATE_REQUEST_LEN] {};
+        uint8_t changed[UPDATE_SESSION_REQUEST_LEN] {};
         memcpy(changed, raw, sizeof(changed));
-        changed[0] = uint8_t(UpdateCommand::ABORT);
-        CHECK(parse_update_request(changed, sizeof(changed), request));
-        changed[0] = uint8_t(UpdateCommand::EXIT);
-        CHECK(parse_update_request(changed, sizeof(changed), request));
+        changed[2] = uint8_t(UpdateCommand::ABORT);
+        CHECK(parse_session_request(changed, sizeof(changed), request));
 
-        changed[0] = 0;
-        CHECK(!parse_update_request(changed, sizeof(changed), request));
-        changed[0] = 4;
-        CHECK(!parse_update_request(changed, sizeof(changed), request));
+        // EXIT is not admitted by the version 2 parser.
+        changed[2] = uint8_t(UpdateCommand::EXIT);
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        changed[2] = 0;
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        changed[2] = 4;
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+
+        // A v1 envelope and the legacy 9-byte request are different lengths
+        // or versions and never reach the session.
         memcpy(changed, raw, sizeof(changed));
-        changed[1] = 0;
-        CHECK(!parse_update_request(changed, sizeof(changed), request));
-        changed[1] = NODE_COUNT + 1;
-        CHECK(!parse_update_request(changed, sizeof(changed), request));
-        changed[1] = 3;
-        memset(changed + 2, 0, 7);
-        CHECK(!parse_update_request(changed, sizeof(changed), request));
-        CHECK(!parse_update_request(raw, UPDATE_REQUEST_LEN - 1, request));
-        CHECK(!parse_update_request(nullptr, UPDATE_REQUEST_LEN, request));
+        changed[1] = 0x01;
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        const uint8_t legacy[9] {
+            uint8_t(UpdateCommand::BEGIN), 3, 1, 2, 3, 4, 5, 6, 7
+        };
+        CHECK(!parse_session_request(legacy, sizeof(legacy), request));
 
-        CHECK(valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN));
+        memcpy(changed, raw, sizeof(changed));
+        changed[3] = 0;
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        changed[3] = NODE_COUNT + 1;
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        changed[3] = 3;
+        memset(changed + 4, 0, 7);
+        CHECK(!parse_session_request(changed, sizeof(changed), request));
+        CHECK(!parse_session_request(raw, UPDATE_SESSION_REQUEST_LEN - 1, request));
+        CHECK(!parse_session_request(raw, UPDATE_SESSION_REQUEST_LEN + 1, request));
+        CHECK(!parse_session_request(nullptr, UPDATE_SESSION_REQUEST_LEN, request));
+
+        // The transport gate admits only the v2 bounded range; the legacy
+        // 9-byte count is below it and can never configure the UART.
+        CHECK(valid_update_transport(0, 0, 0, UPDATE_SESSION_REQUEST_LEN));
+        CHECK(valid_update_transport(0, 0, 0, 12));
         CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MIN_LEN));
         CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_ERASE_LEN));
         CHECK(valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MAX_LEN));
         CHECK(!valid_update_transport(0, 0, 0, 0));
-        CHECK(!valid_update_transport(1, 0, 0, UPDATE_REQUEST_LEN));
-        CHECK(!valid_update_transport(0, 115200, 0, UPDATE_REQUEST_LEN));
-        CHECK(!valid_update_transport(0, 0, 1, UPDATE_REQUEST_LEN));
-        CHECK(!valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN - 1));
-        CHECK(!valid_update_transport(0, 0, 0, UPDATE_REQUEST_LEN + 1));
+        CHECK(!valid_update_transport(0, 0, 0, sizeof(legacy)));
+        CHECK(!valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MIN_LEN - 1));
         CHECK(!valid_update_transport(0, 0, 0, UPDATE_TRANSFER_MAX_LEN + 1));
-        CHECK(!valid_update_transport(1, 0, 0, UPDATE_TRANSFER_MIN_LEN));
-        CHECK(!valid_update_transport(0, 115200, 0, UPDATE_TRANSFER_MIN_LEN));
-        CHECK(!valid_update_transport(0, 0, 1, UPDATE_TRANSFER_MIN_LEN));
+        CHECK(!valid_update_transport(1, 0, 0, UPDATE_SESSION_REQUEST_LEN));
+        CHECK(!valid_update_transport(0, 115200, 0, UPDATE_SESSION_REQUEST_LEN));
+        CHECK(!valid_update_transport(0, 0, 1, UPDATE_SESSION_REQUEST_LEN));
     }
 
     UpdateSession::Admission admission;
-    admission.owner = 0x1234;
+    admission.source = source;
     admission.node = 3;
     memcpy(admission.uid, uid, sizeof(admission.uid));
     admission.nonce = 0x55;
@@ -167,7 +193,7 @@ int main()
         CHECK(!session.begin(admission, true, true, true, 0));    // emergency stop
 
         UpdateSession::Admission bad = admission;
-        bad.owner = 0;
+        bad.source = UpdateRequestContext(0, 1, 2);
         CHECK(!session.begin(bad, true, true, false, 0));
         bad = admission;
         bad.node = 0;
@@ -186,12 +212,12 @@ int main()
         CHECK(session.state() == UpdateSession::State::LOCKING);
         CHECK(session.output_blocked());
         CHECK(!session.normal_output_allowed());
-        CHECK(session.owner() == admission.owner);
+        CHECK(session.owner() == source.owner);
         CHECK(session.target() == admission.node);
         CHECK(session.locked_mask() == 0);
 
         UpdateSession::Admission second = admission;
-        second.owner = 0x9999;
+        second.source = other_owner;
         second.nonce = 0x66;
         CHECK(!session.begin(second, true, true, false, 0));
     }
@@ -310,6 +336,47 @@ int main()
         CHECK(zero.output_blocked());
     }
 
+    // ---- admitted source binds owner, link, device, node and UID
+    {
+        UpdateSession session;
+        CHECK(session.begin(admission, true, true, false, 0));
+        CHECK(enter_maintenance(session, uid, 0xCAFE));
+        UpdateSession::OutFrame out;
+        CHECK(!session.request_abort(other_link, 3, uid, 1000));
+        CHECK(!session.request_abort(other_device, 3, uid, 1000));
+        CHECK(!session.request_abort(other_owner, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::MAINTENANCE);
+        CHECK(!session.next_frame(1000, out));
+        CHECK(session.request_abort(source, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+    }
+
+    // ---- the version 2 result envelope is fixed at 20 bytes
+    {
+        UpdateResult result;
+        result.owner = source.owner;
+        result.command = uint8_t(UpdateCommand::BEGIN);
+        result.node = 3;
+        memcpy(result.uid, uid, sizeof(result.uid));
+        result.status = UpdateResultStatus::QUEUED;
+        uint8_t encoded[UPDATE_RESULT_LEN] {};
+        CHECK(encode_update_result(result, encoded) == UPDATE_RESULT_LEN);
+        const uint8_t expected[UPDATE_RESULT_LEN] = {
+            0xE2, 0x02, 0x01, 0x03, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF
+        };
+        CHECK(memcmp(encoded, expected, sizeof(expected)) == 0);
+        UpdateResult decoded;
+        CHECK(decode_update_result(encoded, sizeof(encoded), decoded));
+        CHECK(decoded.command == result.command && decoded.node == result.node);
+        CHECK(memcmp(decoded.uid, result.uid, sizeof(result.uid)) == 0);
+        CHECK(decoded.status == result.status);
+        uint8_t v1[UPDATE_RESULT_LEN] {};
+        memcpy(v1, encoded, sizeof(v1));
+        v1[1] = 0x01;
+        CHECK(!decode_update_result(v1, sizeof(v1), decoded));
+    }
+
     // ---- bounded timeouts abort and stay permanently blocked
     {
         UpdateSession session;
@@ -336,7 +403,7 @@ int main()
         }
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.output_blocked());
-        CHECK(!session.request_exit(admission.owner, 3, uid, now));
+        CHECK(!session.request_exit(source, 3, uid, now));
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.next_frame(now, out));
@@ -364,7 +431,7 @@ int main()
         UpdateResult result;
         while (session.pop_result(result)) {}
 
-        CHECK(session.request_abort(admission.owner, 3, uid, 1000));
+        CHECK(session.request_abort(source, 3, uid, 1000));
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.pop_result(result));
         CHECK(result.command == uint8_t(UpdateCommand::ABORT));
@@ -393,7 +460,7 @@ int main()
         UpdateResult result;
         while (session.pop_result(result)) {}
 
-        CHECK(session.request_abort(admission.owner, 3, uid, 1000));
+        CHECK(session.request_abort(source, 3, uid, 1000));
         UpdateSession::OutFrame out;
         CHECK(session.next_frame(1000, out));
         CHECK(out.request == MAINT_ABORT);
@@ -417,18 +484,18 @@ int main()
         UpdateSession session;
         CHECK(session.begin(admission, true, true, false, 0));
         CHECK(enter_maintenance(session, uid, 0xBEEF));
-        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));  // only ABORTED
+        CHECK(!session.request_exit(source, 3, uid, 1000));  // only ABORTED
 
-        CHECK(abort_session(session, admission.owner, uid));
+        CHECK(abort_session(session, source, uid));
         CHECK(session.output_blocked());
-        CHECK(!session.request_abort(0xBAD, 3, uid, 1000));
-        CHECK(!session.request_abort(admission.owner, 4, uid, 1000));
-        CHECK(!session.request_abort(admission.owner, 3, other_uid, 1000));
+        CHECK(!session.request_abort(other_owner, 3, uid, 1000));
+        CHECK(!session.request_abort(source, 4, uid, 1000));
+        CHECK(!session.request_abort(source, 3, other_uid, 1000));
 
         // Wrong context cannot escalate the session or send a frame.
-        CHECK(!session.request_exit(0xBAD, 3, uid, 1000));
-        CHECK(!session.request_exit(admission.owner, 4, uid, 1000));
-        CHECK(!session.request_exit(admission.owner, 3, other_uid, 1000));
+        CHECK(!session.request_exit(other_owner, 3, uid, 1000));
+        CHECK(!session.request_exit(source, 4, uid, 1000));
+        CHECK(!session.request_exit(source, 3, other_uid, 1000));
         CHECK(session.state() == UpdateSession::State::ABORTED);
         UpdateSession::OutFrame out;
         CHECK(!session.next_frame(1000, out));
@@ -437,14 +504,14 @@ int main()
         // LOCK/HELLO/ENTER for every locked node.  The FC has only the target
         // UID, so a correct EXIT attempt terminates permanently blocked
         // instead of putting MAINT_EXIT on the wire.
-        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));
+        CHECK(!session.request_exit(source, 3, uid, 1000));
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.normal_output_allowed());
         CHECK(!session.normal_frame_allowed());
         CHECK(!session.next_frame(1000, out));
-        CHECK(!session.request_exit(admission.owner, 3, uid, 1100));
-        CHECK(!session.request_abort(admission.owner, 3, uid, 1100));
+        CHECK(!session.request_exit(source, 3, uid, 1100));
+        CHECK(!session.request_abort(source, 3, uid, 1100));
         session.tick(1200, true, true, false);
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
@@ -457,8 +524,8 @@ int main()
         nonce_admission.nonce = 0x77;
         UpdateSession session;
         CHECK(session.begin(nonce_admission, true, true, false, 0));
-        CHECK(abort_session(session, nonce_admission.owner, uid));
-        CHECK(!session.request_exit(nonce_admission.owner, 3, uid, 1000));
+        CHECK(abort_session(session, source, uid));
+        CHECK(!session.request_exit(source, 3, uid, 1000));
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.begin(nonce_admission, true, true, false, 2000));
@@ -475,7 +542,7 @@ int main()
         CHECK(reply(session, out, MAINT_ACCEPTED));
         CHECK(session.locked_mask() == 0x01);
 
-        CHECK(session.request_abort(admission.owner, 3, uid, 1000));
+        CHECK(session.request_abort(source, 3, uid, 1000));
         CHECK(session.next_frame(1000, out));
         CHECK(out.request == MAINT_ABORT);
         CHECK(out.node == 3);
@@ -486,7 +553,7 @@ int main()
         // Node 1 was locked but never entered; node 3 may have received
         // ABORT.  Neither can be EXITed without a fresh LOCK/HELLO/ENTER, and
         // the FC has no UID for node 1, so no EXIT frame may be sent.
-        CHECK(!session.request_exit(admission.owner, 3, uid, 1000));
+        CHECK(!session.request_exit(source, 3, uid, 1000));
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.next_frame(1000, out));

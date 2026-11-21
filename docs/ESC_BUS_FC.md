@@ -24,24 +24,37 @@
 
 ## Maintenance requests
 
-The ESC Bus UART is never exposed as a raw `SERIAL_CONTROL` tunnel. Only two
-bounded layouts are accepted on the configured port; `flags`, `baudrate` and
-`timeout` must all be zero and every other length is dropped.
+The ESC Bus UART is never exposed as a raw `SERIAL_CONTROL` tunnel. Only the
+version 2 bounded layouts are accepted on the configured port; `flags`,
+`baudrate` and `timeout` must all be zero and every other length is dropped.
+A legacy 9-byte request, a version 1 envelope and EXIT (3) are refused before
+any LOCK is emitted. This FC does not downgrade or replay a refused request.
 
-- **Session** (9 bytes): `command` (`1` BEGIN, `2` ABORT, `3` EXIT), `node`,
-  `uid[7]`.
-- **Transfer** (11..39 bytes): little-endian version word `0x01E1` (wire
-  bytes `E1 01`: magic `0xE1`, version `1`), `command` (`4` ERASE, `5` DATA,
-  `6` VERIFY, `7` RUN), `node`, `uid[7]`, then the fixed per-command body:
-  - ERASE: `image_length` (1..0xE600) and `image_crc32` (u32).
+- **Session** (11 bytes): little-endian version word `0x02E1` (wire bytes
+  `E1 02`: magic `0xE1`, version `2`), `command` (`1` BEGIN, `2` ABORT),
+  `node`, `uid[7]`.
+- **Transfer** (11..39 bytes): the same `0x02E1` header, `command` (`4` ERASE,
+  `5` DATA, `6` VERIFY, `7` RUN), `node`, `uid[7]`, then the fixed
+  per-command body:
+  - ERASE (23 bytes total): `image_length` (u16), `image_crc32` (u32),
+    absolute `image_origin` (u32) and `image_abi` (u16). The FC requires
+    `0x210 <= image_length <= 0xE600`, `image_origin == 0xFF1000` and
+    `image_abi == 1`, and forwards those declared values unchanged.
   - DATA: `sequence` (starts at 1), 24-bit app-relative `offset`,
     `chunk_len` (1..22) and exactly that many data bytes.
   - VERIFY / RUN: no body.
 
-BEGIN admits one owner (`sysid`/`compid`) only while disarmed, with the safety
-switch not in its engaged position and no emergency stop, and requires all six
-LOCK acknowledgements before the target node is entered. Every transfer request
-must repeat the admitted node and exact UID; the session token stays internal.
+On the ESC wire the ERASE payload is 14 bytes: `token` (u16), `image_length`
+(u16), `image_crc32` (u32), declared `image_origin` (u32) and declared
+`image_abi` (u16). A declaration refusal reported by the ESC as
+`ERR_DECLARATION` (`0x1C`) is a known transfer failure, not an unknown status.
+
+BEGIN admits one source (the `sysid`/`compid` owner, GCS link and
+`SERIAL_CONTROL` device) only while disarmed, with the safety switch not in its
+engaged position and no emergency stop, and requires all six LOCK
+acknowledgements before the target node is entered. Every transfer request
+must come from that source and repeat the admitted node and exact UID; the
+session token stays internal.
 At most one request is outstanding: a second request is dropped rather than
 queued, and a request whose ACK is lost is never retransmitted because it may
 already have erased or written flash. Only a context-matching ACK advances the
@@ -58,7 +71,7 @@ admitting GCS link as a `SERIAL_CONTROL` reply: `flags=SERIAL_CONTROL_FLAG_REPLY
 the request's `device` echoed, and a fixed 20-byte `data` payload. The request
 itself must still use zero `flags`, `baudrate` and `timeout`.
 
-The result payload is little-endian: word `0x01E2` (magic `0xE2`, version `1`),
+The result payload is little-endian: word `0x02E2` (magic `0xE2`, version `2`),
 `command`, `node`, `uid[7]`, `status`, `sequence` (u16), `offset` (u24),
 `length` (u16) and the raw ESC `esc_status` (`0xFF` when not applicable).
 `length` is the ERASE image length or DATA chunk length. `status` is one of

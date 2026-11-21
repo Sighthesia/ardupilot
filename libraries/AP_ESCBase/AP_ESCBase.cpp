@@ -88,7 +88,7 @@ static ESCBus::UpdateResult rejected_transfer_result(const ESCBus::TransferReque
 }
 
 bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
-                                        const UpdateRequestContext &context)
+                                        const ESCBus::UpdateRequestContext &context)
 {
     if (context.owner == 0) {
         return false;
@@ -101,7 +101,7 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
     switch (request.command) {
     case ESCBus::UpdateCommand::BEGIN: {
         ESCBus::UpdateSession::Admission admission;
-        admission.owner = context.owner;
+        admission.source = context;
         admission.node = request.node;
         memcpy(admission.uid, request.uid, sizeof(admission.uid));
         admission.nonce = next_nonce();
@@ -121,10 +121,13 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         break;
     }
     case ESCBus::UpdateCommand::ABORT:
-        accepted = _session.request_abort(context.owner, request.node, request.uid, now_ms);
+        accepted = _session.request_abort(context, request.node, request.uid, now_ms);
         break;
     case ESCBus::UpdateCommand::EXIT:
-        accepted = _session.request_exit(context.owner, request.node, request.uid, now_ms);
+        // Version 2 refuses EXIT until an all-node recovery sequence is
+        // proven.  The parser already withholds it; keep the API fail-closed
+        // without disturbing a live session if a caller constructs it.
+        accepted = false;
         break;
     }
 
@@ -135,7 +138,7 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
 }
 
 bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
-                                  const UpdateRequestContext &context)
+                                  const ESCBus::UpdateRequestContext &context)
 {
     if (context.owner == 0) {
         return false;
@@ -149,7 +152,7 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
     _session.tick(now_ms, !hal.util->get_soft_armed(),
                   safety_switch_not_engaged(),
                   SRV_Channels::get_emergency_stop());
-    const bool accepted = _session.submit_transfer(context.owner, request, now_ms);
+    const bool accepted = _session.submit_transfer(context, request, now_ms);
     if (!accepted) {
         queue_reply(rejected_transfer_result(request, context.owner), context);
     }
@@ -157,7 +160,7 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
 }
 
 void AP_ESCBase::queue_reply(const ESCBus::UpdateResult &result,
-                             const UpdateRequestContext &context)
+                             const ESCBus::UpdateRequestContext &context)
 {
     ESCBus::UpdateReply reply;
     reply.result = result;

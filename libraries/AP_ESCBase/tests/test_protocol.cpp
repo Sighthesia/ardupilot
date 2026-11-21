@@ -187,12 +187,13 @@ int main()
 
 
     // ---- maintenance/update channel (docs/ESC_BUS_PROTOCOL.md §6.4)
-    // Payload lengths must equal the documented field tables.  ERASE is 8
-    // bytes (token2 + image_length2 + image_crc32_4), not 9.
+    // Payload lengths must equal the documented field tables.  Version 2
+    // ERASE is 14 bytes (token2 + image_length2 + image_crc32_4 +
+    // image_origin_4 + image_abi_2).
     CHECK(MAINT_LOCK_LEN == 1);
     CHECK(MAINT_HELLO_LEN == 8);
     CHECK(MAINT_ENTER_LEN == 10);
-    CHECK(MAINT_ERASE_LEN == 8);
+    CHECK(MAINT_ERASE_LEN == 14);
     CHECK(MAINT_TOKEN_LEN == 2);
     CHECK(MAINT_EMPTY_LEN == 0);
     CHECK(MAINT_ACK_LEN == 14);
@@ -217,9 +218,20 @@ int main()
     CHECK(mlen == escbus_gen_maint_len[1] && memcmp(mf, escbus_gen_maint[1], mlen) == 0);
     mlen = encode_maint_enter(0x52, escbus_gen_maint_dst[2], uid, ESCBUS_GEN_MAINT_NONCE, mf);
     CHECK(mlen == escbus_gen_maint_len[2] && memcmp(mf, escbus_gen_maint[2], mlen) == 0);
+    // The version 2 ERASE golden is fixed by G6_BYTE_CONTRACT_DRAFT.md §2.3.
+    // tools/escbus/gen_vectors.py still carries the v1 corpus until the parent
+    // performs the paired protocol/document sync, so this one vector is
+    // checked locally instead of against escbus_gen_maint[3].
+    const uint8_t erase_v2[] = {
+        0xB5,0xEB,0x4B,0x03,0x53,0x0E,
+        0x02,0x01,0x00,0xE6,0x26,0x39,0xF4,0xCB,
+        0x00,0x10,0xFF,0x00,0x01,0x00,
+        0x92,0x60
+    };
     mlen = encode_maint_erase(0x53, escbus_gen_maint_dst[3], ESCBUS_GEN_MAINT_TOKEN,
-                              ESCBUS_GEN_MAINT_IMAGE_LENGTH, ESCBUS_GEN_MAINT_IMAGE_CRC, mf);
-    CHECK(mlen == escbus_gen_maint_len[3] && memcmp(mf, escbus_gen_maint[3], mlen) == 0);
+                              ESCBUS_GEN_MAINT_IMAGE_LENGTH, ESCBUS_GEN_MAINT_IMAGE_CRC,
+                              0xFF1000U, 1, mf);
+    CHECK(mlen == sizeof(erase_v2) && memcmp(mf, erase_v2, mlen) == 0);
     const uint8_t chunk4[4] {0xDE, 0xAD, 0xBE, 0xEF};
     mlen = encode_maint_data(0x54, escbus_gen_maint_dst[4], ESCBUS_GEN_MAINT_TOKEN, 0x0001,
                              0x000000, chunk4, 4, mf);
@@ -305,7 +317,8 @@ int main()
     // Status ladder: only the terminal status of the matching operation counts.
     CHECK(maint_status_known(MAINT_ACCEPTED) && maint_status_known(MAINT_COMMITTED));
     CHECK(maint_status_known(MAINT_ERR_KIND) && maint_status_known(MAINT_ERR_MANIFEST));
-    CHECK(!maint_status_known(uint8_t(0x04)) && !maint_status_known(uint8_t(0x1C)));
+    CHECK(maint_status_known(MAINT_ERR_DECLARATION));
+    CHECK(!maint_status_known(uint8_t(0x04)) && !maint_status_known(uint8_t(0x1D)));
     CHECK(MAINT_ACCEPTED < MAINT_CRC_MATCHED && MAINT_CRC_MATCHED < MAINT_VERIFIED);
     CHECK(MAINT_VERIFIED < MAINT_COMMITTED);
     CHECK(!maint_status_is_success_for(MAINT_VERIFY, MAINT_ACCEPTED));

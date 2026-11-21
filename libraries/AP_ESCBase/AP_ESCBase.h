@@ -19,39 +19,26 @@ public:
     // A zero-output push must not republish the stale SRV output cache.
     void stop_outputs();
 
-    // Context of one GCS request.  The owner is the requesting
-    // sysid/compid, the channel is the GCS link index and the device is the
-    // SERIAL_CONTROL device echoed in the reply.  AP_ESCBase binds every
-    // result to this context so one GCS cannot observe another's update.
-    struct UpdateRequestContext {
-        uint32_t owner;
-        uint8_t channel;
-        uint8_t device;
-        UpdateRequestContext() : owner(0), channel(0), device(0) {}
-        UpdateRequestContext(uint32_t owner_, uint8_t channel_, uint8_t device_)
-            : owner(owner_), channel(channel_), device(device_) {}
-    };
-
     // GCS-facing maintenance entry points.  The caller has already parsed the
-    // bounded SERIAL_CONTROL request; raw UART access is not accepted here and
-    // the ESC Bus UART stays owned by this driver.  BEGIN/ABORT/EXIT use
-    // request_update_session(); ERASE/DATA/VERIFY/RUN use request_transfer(),
-    // which is admitted only while the session is in maintenance and is bound
-    // to the owner, node and UID admitted by BEGIN.  Every accepted request
-    // produces bounded result events that update() sends back over the
-    // requesting GCS link as SERIAL_CONTROL replies; a refused request
-    // produces one REJECTED result.
+    // bounded version 2 SERIAL_CONTROL request; raw UART access is not
+    // accepted here and the ESC Bus UART stays owned by this driver.
+    // BEGIN/ABORT use request_update_session(); ERASE/DATA/VERIFY/RUN use
+    // request_transfer(), which is admitted only while the session is in
+    // maintenance and is bound to the owner, GCS link, SERIAL_CONTROL device,
+    // node and UID admitted by BEGIN.  Every accepted request produces bounded
+    // result events that update() sends back over the requesting GCS link as
+    // SERIAL_CONTROL replies; a refused request produces one REJECTED result.
     bool request_update_session(const ESCBus::UpdateRequest &request,
-                                const UpdateRequestContext &context);
+                                const ESCBus::UpdateRequestContext &context);
     bool request_transfer(const ESCBus::TransferRequest &request,
-                          const UpdateRequestContext &context);
+                          const ESCBus::UpdateRequestContext &context);
 
 private:
     void thread();
     void receive(const ESCBus::Snapshot &snapshot, uint32_t now);
     void send_pending_replies();
     void queue_reply(const ESCBus::UpdateResult &result,
-                     const UpdateRequestContext &context);
+                     const ESCBus::UpdateRequestContext &context);
     bool permitted() const;
     bool safety_switch_not_engaged() const;
     uint16_t next_nonce();
@@ -68,7 +55,7 @@ private:
     ESCBus::ReplyWindow _reply;
     ESCBus::UpdateSession _session;
     ESCBus::UpdateReplyQueue _replies;
-    UpdateRequestContext _reply_context;
+    ESCBus::UpdateRequestContext _reply_context;
     bool _attempted = false;
     bool _suppress_push = false;
     uint32_t _generation = 0;

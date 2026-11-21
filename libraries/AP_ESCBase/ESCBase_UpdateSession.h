@@ -17,10 +17,34 @@
 
 namespace ESCBus {
 
-// Fixed SERIAL_CONTROL payload accepted for an ESC Bus port.  Byte 0 is the
-// command, byte 1 the exact target node, bytes 2..8 the exact 7-byte UID.
-// This is a bounded session request, not a raw byte tunnel.
-constexpr uint8_t UPDATE_REQUEST_LEN = 9;
+// Identity of one GCS request.  The owner is the requesting sysid/compid, the
+// channel is the GCS link index and the device is the SERIAL_CONTROL device.
+// The update session binds all three at admission: presenting the same owner,
+// node and UID over another link or SERIAL_CONTROL target is a different
+// source and cannot advance or abort the admitted session.
+struct UpdateRequestContext {
+    uint32_t owner;
+    uint8_t channel;
+    uint8_t device;
+
+    UpdateRequestContext() : owner(0), channel(0), device(0) {}
+    UpdateRequestContext(uint32_t owner_, uint8_t channel_, uint8_t device_)
+        : owner(owner_), channel(channel_), device(device_) {}
+
+    bool matches(const UpdateRequestContext &other) const
+    {
+        return owner == other.owner && channel == other.channel &&
+               device == other.device;
+    }
+};
+
+// Version 2 GCS session request.  Bytes 0..1 are the little-endian word 0x02E1
+// (wire bytes 0xE1 0x02), byte 2 is BEGIN (1) or ABORT (2), byte 3 the exact
+// target node and bytes 4..10 the exact 7-byte UID.  The request is exactly 11
+// bytes: a legacy 9-byte session request, a v1 envelope and EXIT (3) are all
+// refused before any LOCK is emitted.  EXIT is withheld until an all-node
+// recovery sequence is proven.
+constexpr uint8_t UPDATE_SESSION_REQUEST_LEN = 11;
 
 enum class UpdateCommand : uint8_t {
     BEGIN = 1,
@@ -39,7 +63,10 @@ struct UpdateRequest {
 // this structure, so an arbitrary payload can never be forwarded to the UART.
 // The session token is deliberately absent: it is minted by the target during
 // ENTER and remains internal to the admitted session.
+constexpr uint16_t UPDATE_MIN_IMAGE_LENGTH = 0x210;  // identity record ends at origin + 0x210
 constexpr uint16_t UPDATE_MAX_IMAGE_LENGTH = 0xE600;  // ESCUPDATE_MAX_IMAGE_BYTES
+constexpr uint32_t UPDATE_APP_ORIGIN = 0xFF1000;      // approved application origin
+constexpr uint16_t UPDATE_IMAGE_ABI = 1;              // BootApp image/layout contract
 constexpr uint8_t UPDATE_MAX_CHUNK = MAINT_DATA_MAX_CHUNK;
 
 enum class TransferCommand : uint8_t {
@@ -53,64 +80,69 @@ struct TransferRequest {
     TransferCommand command = TransferCommand::ERASE;
     uint8_t node = 0;
     uint8_t uid[7] {};
-    uint16_t image_length = 0;   // ERASE: 1..UPDATE_MAX_IMAGE_LENGTH
+    uint16_t image_length = 0;   // ERASE: UPDATE_MIN_IMAGE_LENGTH..UPDATE_MAX_IMAGE_LENGTH
     uint32_t image_crc32 = 0;    // ERASE: expected CRC, zero is valid
+    uint32_t image_origin = 0;   // ERASE: declared absolute target origin
+    uint16_t image_abi = 0;      // ERASE: declared image ABI
     uint16_t sequence = 0;       // DATA: wire sequence, starts at 1
     uint32_t offset = 0;         // DATA: app-relative offset
     uint8_t chunk_len = 0;       // DATA: 1..UPDATE_MAX_CHUNK
     uint8_t chunk[UPDATE_MAX_CHUNK] {};
 };
 
-// Versioned transfer envelope.  Bytes 0..1 are the little-endian word 0x01E1
-// (wire bytes 0xE1 0x01): 0xE1 can never be a legacy BEGIN/ABORT/EXIT command
-// byte, and 0x01 is the only version accepted.  Byte 2 is the typed command,
-// byte 3 the exact target node and bytes 4..10 the exact 7-byte UID.  Each
-// command then has a fixed body, so the packet can never be reinterpreted as a
-// raw byte tunnel:
+// Version 2 typed GCS envelope.  Bytes 0..1 are the little-endian word 0x02E1
+// (wire bytes 0xE1 0x02); byte 2 is the command, byte 3 the exact target node
+// and bytes 4..10 the exact 7-byte UID.  Each command then has a fixed body, so
+// the packet can never be reinterpreted as a raw byte tunnel:
 //
-//   ERASE      image_length(2), image_crc32(4)       17 bytes total
+//   BEGIN      none                                  11 bytes total
+//   ABORT      none                                  11 bytes total
+//   EXIT       refused pending all-node recovery      -
+//   ERASE      image_length(2), image_crc32(4),
+//              image_origin(4), image_abi(2)         23 bytes total
 //   DATA       sequence(2), offset(3), chunk_len(1), chunk[n]  17+n, n<=22
 //   VERIFY     none                                  11 bytes total
 //   RUN        none                                  11 bytes total
 constexpr uint8_t UPDATE_TRANSFER_MAGIC = 0xE1;
-constexpr uint8_t UPDATE_TRANSFER_VERSION = 0x01;
+constexpr uint8_t UPDATE_TRANSFER_VERSION = 0x02;
 constexpr uint16_t UPDATE_TRANSFER_WORD =
     uint16_t(UPDATE_TRANSFER_MAGIC) | (uint16_t(UPDATE_TRANSFER_VERSION) << 8);
 constexpr uint8_t UPDATE_TRANSFER_HEADER_LEN = 11; // word(2), command, node, uid[7]
-constexpr uint8_t UPDATE_TRANSFER_ERASE_LEN = UPDATE_TRANSFER_HEADER_LEN + 6;
+constexpr uint8_t UPDATE_TRANSFER_ERASE_LEN = UPDATE_TRANSFER_HEADER_LEN + 12;
 constexpr uint8_t UPDATE_TRANSFER_DATA_FIXED_LEN = UPDATE_TRANSFER_HEADER_LEN + 6;
 constexpr uint8_t UPDATE_TRANSFER_MIN_LEN = UPDATE_TRANSFER_HEADER_LEN;
 constexpr uint8_t UPDATE_TRANSFER_MAX_LEN = UPDATE_TRANSFER_DATA_FIXED_LEN + UPDATE_MAX_CHUNK;
 
-inline bool parse_update_request(const uint8_t *data, uint8_t len, UpdateRequest &out)
+inline bool parse_session_request(const uint8_t *data, uint8_t len, UpdateRequest &out)
 {
-    if (data == nullptr || len != UPDATE_REQUEST_LEN) {
+    if (data == nullptr || len != UPDATE_SESSION_REQUEST_LEN ||
+        le16(data) != UPDATE_TRANSFER_WORD) {
         return false;
     }
-    const UpdateCommand command = UpdateCommand(data[0]);
-    if (command != UpdateCommand::BEGIN && command != UpdateCommand::ABORT &&
-        command != UpdateCommand::EXIT) {
+    const UpdateCommand command = UpdateCommand(data[2]);
+    if (command != UpdateCommand::BEGIN && command != UpdateCommand::ABORT) {
         return false;
     }
-    if (!maint_node_valid(data[1])) {
+    if (!maint_node_valid(data[3])) {
         return false;
     }
     uint8_t uid[7] {};
-    memcpy(uid, data + 2, sizeof(uid));
+    memcpy(uid, data + 4, sizeof(uid));
     if (maint_uid_is_zero(uid)) {
         return false;
     }
     out.command = command;
-    out.node = data[1];
+    out.node = data[3];
     memcpy(out.uid, uid, sizeof(uid));
     return true;
 }
 
-// Strict decoder for the versioned transfer envelope above.  A packet is
-// accepted only when the version word, command, node, nonzero UID and exact
-// per-command length all match; nothing is inferred from extra bytes.  The
-// session still checks owner, target and wire continuity before anything is
-// transmitted.
+// Strict decoder for the version 2 typed envelope.  A packet is accepted only
+// when the version word, command, node, nonzero UID and exact per-command
+// length all match; nothing is inferred from extra bytes.  The declaration
+// values are decoded here and validated by the session before an ESC ERASE is
+// built, so an incompatible origin or image ABI can never be replaced with a
+// local default.
 inline bool parse_transfer_request(const uint8_t *data, uint8_t len, TransferRequest &out)
 {
     if (data == nullptr || len < UPDATE_TRANSFER_HEADER_LEN ||
@@ -140,9 +172,8 @@ inline bool parse_transfer_request(const uint8_t *data, uint8_t len, TransferReq
         }
         request.image_length = le16(body);
         request.image_crc32 = get_le32(body + 2);
-        if (request.image_length == 0 || request.image_length > UPDATE_MAX_IMAGE_LENGTH) {
-            return false;
-        }
+        request.image_origin = get_le32(body + 6);
+        request.image_abi = le16(body + 10);
         break;
     case TransferCommand::DATA: {
         if (len < UPDATE_TRANSFER_DATA_FIXED_LEN + 1) {
@@ -177,17 +208,17 @@ inline bool parse_transfer_request(const uint8_t *data, uint8_t len, TransferReq
     return true;
 }
 
-// A SERIAL_CONTROL packet may only carry one of the two bounded request
-// layouts: the legacy 9-byte BEGIN/ABORT/EXIT request, or the versioned
-// transfer envelope.  It must not configure the UART or tunnel raw bytes, so
-// every other field is rejected rather than ignored.  The exact length for a
-// transfer command is validated by parse_transfer_request().
+// A SERIAL_CONTROL packet may only carry one of the bounded version 2
+// layouts: an 11-byte BEGIN/ABORT session request, or a typed transfer
+// envelope of 11..39 bytes.  It must not configure the UART or tunnel raw
+// bytes, so every other field is rejected rather than ignored.  The legacy
+// 9-byte request is outside the accepted range.  The exact length for a
+// command is validated by parse_session_request()/parse_transfer_request().
 inline bool valid_update_transport(uint8_t flags, uint32_t baudrate,
                                    uint16_t timeout, uint8_t count)
 {
     return flags == 0 && baudrate == 0 && timeout == 0 &&
-           (count == UPDATE_REQUEST_LEN ||
-            (count >= UPDATE_TRANSFER_MIN_LEN && count <= UPDATE_TRANSFER_MAX_LEN));
+           count >= UPDATE_TRANSFER_MIN_LEN && count <= UPDATE_TRANSFER_MAX_LEN;
 }
 
 // Host-facing result for one bounded maintenance request.  A result is an
@@ -255,13 +286,14 @@ private:
     uint32_t _dropped = 0;
 };
 
-// MAVLink-facing result carried in a SERIAL_CONTROL reply.  The request
-// envelope starts with word 0x01E1; the result starts with 0x01E2 so a request
-// can never be mistaken for a result.  The layout is fixed at 20 bytes:
+// MAVLink-facing version 2 result carried in a SERIAL_CONTROL reply.  The
+// request envelope starts with word 0x02E1; the result starts with 0x02E2 so a
+// request can never be mistaken for a result.  The layout is fixed at 20
+// bytes:
 //   0..1 word, 2 command, 3 node, 4..10 uid, 11 status,
 //   12..13 sequence, 14..16 offset, 17..18 length, 19 esc_status.
 constexpr uint8_t UPDATE_RESULT_MAGIC = 0xE2;
-constexpr uint8_t UPDATE_RESULT_VERSION = 0x01;
+constexpr uint8_t UPDATE_RESULT_VERSION = 0x02;
 constexpr uint16_t UPDATE_RESULT_WORD =
     uint16_t(UPDATE_RESULT_MAGIC) | (uint16_t(UPDATE_RESULT_VERSION) << 8);
 constexpr uint8_t UPDATE_RESULT_LEN = 20;
@@ -309,10 +341,11 @@ inline bool decode_update_result(const uint8_t *data, uint8_t len, UpdateResult 
     return true;
 }
 
-// Outbound reply context for a result.  The channel is a GCS link index and
-// the device is the SERIAL_CONTROL device from the request, so the reply can
-// be delivered only to the link that asked.  The pure session never sees
-// these fields; AP_ESCBase attaches them when it drains a result.
+// Outbound reply destination for a result.  The channel is a GCS link index
+// and the device is the SERIAL_CONTROL device from the request, so the reply
+// can be delivered only to the link that asked.  The session binds the same
+// context at admission; AP_ESCBase keeps this copy for delivery when it drains
+// a result.
 struct UpdateReply {
     UpdateResult result;
     uint8_t channel = 0;
@@ -403,7 +436,7 @@ public:
     };
 
     struct Admission {
-        uint32_t owner = 0;
+        UpdateRequestContext source;
         uint8_t node = 0;
         uint8_t uid[7] {};
         uint16_t nonce = 0;
@@ -417,8 +450,9 @@ public:
         uint8_t seq = 0;
     };
 
-    // Admission is all-or-nothing.  A nonzero owner is one GCS component; the
-    // gate accepts exactly one owner until the explicit exit path completes.
+    // Admission is all-or-nothing.  The source must name one nonzero owner;
+    // the gate accepts exactly one source until the explicit exit path
+    // completes.
     // safety_switch_not_engaged is the AP_HAL state != SAFETY_DISARMED: the
     // enum names the engaged/safe switch position, not permission to update.
     bool begin(const Admission &admission, bool disarmed, bool safety_switch_not_engaged,
@@ -429,12 +463,15 @@ public:
     void tick(uint32_t now_ms, bool disarmed, bool safety_switch_not_engaged,
               bool emergency_stop);
 
-    // Production transfer entry point, reached only through the versioned
-    // SERIAL_CONTROL request.  The request must name the admitted owner, node
-    // and UID; exactly one request may be outstanding, and next_frame() is
-    // what actually puts it on the wire.  A rejected request changes nothing.
-    bool submit_transfer(uint32_t owner, const TransferRequest &request,
-                         uint32_t now_ms);
+    // Production transfer entry point, reached only through the version 2
+    // SERIAL_CONTROL request.  The source must match the admitted owner, GCS
+    // link and SERIAL_CONTROL device, and the request must name the admitted
+    // node and UID.  The ERASE declaration is checked against the approved
+    // image contract before the session advances.  Exactly one request may be
+    // outstanding, and next_frame() is what actually puts it on the wire.  A
+    // rejected request changes nothing.
+    bool submit_transfer(const UpdateRequestContext &source,
+                         const TransferRequest &request, uint32_t now_ms);
 
     // Fill the next request to transmit.  The caller must not call this for a
     // frame it cannot write; on a failed write it must call send_failed().
@@ -445,14 +482,17 @@ public:
     // ignored by the protocol matchers.
     void consume(const Frame &frame, uint32_t now_ms);
 
-    // Owner commands.  They must name the same node and UID that were admitted.
-    bool request_abort(uint32_t owner, uint8_t node, const uint8_t uid[7], uint32_t now_ms);
+    // Owner commands.  They must come from the admitted source and name the
+    // same node and UID that were admitted.
+    bool request_abort(const UpdateRequestContext &source, uint8_t node,
+                       const uint8_t uid[7], uint32_t now_ms);
     // EXIT after ABORT is refused: the ESC clears its handshake on ABORT, and
     // EXIT requires a fresh LOCK/HELLO/ENTER handshake in session ACTIVE.  The
     // FC only knows the target UID, so it cannot prove recovery for the other
     // locked nodes; a correct attempt terminates in FAULT instead of sending
     // an unsafe MAINT_EXIT.
-    bool request_exit(uint32_t owner, uint8_t node, const uint8_t uid[7], uint32_t now_ms);
+    bool request_exit(const UpdateRequestContext &source, uint8_t node,
+                      const uint8_t uid[7], uint32_t now_ms);
 
     // Call after a normal CTRL frame has actually been written.  While waiting
     // for a fresh normal link after EXIT, a sequence newer than the one current
@@ -478,7 +518,7 @@ public:
     {
         return _state == State::IDLE || _state == State::WAIT_NORMAL_LINK;
     }
-    uint32_t owner() const { return _owner; }
+    uint32_t owner() const { return _source.owner; }
     uint8_t target() const { return _target; }
     uint16_t token() const { return _token; }
     uint8_t locked_mask() const { return _locks.acked(); }
@@ -501,6 +541,7 @@ private:
         return uint32_t(now_ms - since_ms) >= timeout_ms;
     }
 
+    bool same_source(const UpdateRequestContext &source) const;
     bool same_target(uint8_t node, const uint8_t uid[7]) const;
     uint8_t next_exit_node() const;
     uint32_t reply_timeout_ms() const;
@@ -520,7 +561,7 @@ private:
     bool arm_data(uint8_t node, uint8_t seq, uint16_t sequence);
 
     State _state = State::IDLE;
-    uint32_t _owner = 0;
+    UpdateRequestContext _source;
     uint8_t _target = 0;
     uint8_t _uid[7] {};
     uint16_t _nonce = 0;
@@ -564,6 +605,11 @@ private:
     uint32_t _exit_link = 0;
 };
 
+inline bool UpdateSession::same_source(const UpdateRequestContext &source) const
+{
+    return source.owner != 0 && source.matches(_source);
+}
+
 inline bool UpdateSession::same_target(uint8_t node, const uint8_t uid[7]) const
 {
     return uid != nullptr && node == _target && memcmp(uid, _uid, sizeof(_uid)) == 0;
@@ -573,14 +619,14 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
                                  bool safety_switch_not_engaged, bool emergency_stop,
                                  uint32_t now_ms)
 {
-    if (_state != State::IDLE || admission.owner == 0 ||
+    if (_state != State::IDLE || admission.source.owner == 0 ||
         !maint_node_valid(admission.node) || maint_uid_is_zero(admission.uid) ||
         admission.nonce == 0 || admission.nonce == _last_accepted_nonce ||
         !disarmed || !safety_switch_not_engaged || emergency_stop) {
         return false;
     }
 
-    _owner = admission.owner;
+    _source = admission.source;
     _target = admission.node;
     memcpy(_uid, admission.uid, sizeof(_uid));
     _nonce = admission.nonce;
@@ -611,19 +657,22 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
     return true;
 }
 
-inline bool UpdateSession::submit_transfer(uint32_t owner,
+inline bool UpdateSession::submit_transfer(const UpdateRequestContext &source,
                                            const TransferRequest &request,
                                            uint32_t now_ms)
 {
-    if (owner == 0 || owner != _owner || !same_target(request.node, request.uid) ||
+    if (!same_source(source) || !same_target(request.node, request.uid) ||
         _outstanding || _transfer_pending || !_safety_ok || _token == 0) {
         return false;
     }
 
     switch (request.command) {
     case TransferCommand::ERASE:
-        if (_state != State::MAINTENANCE || request.image_length == 0 ||
+        if (_state != State::MAINTENANCE ||
+            request.image_length < UPDATE_MIN_IMAGE_LENGTH ||
             request.image_length > UPDATE_MAX_IMAGE_LENGTH ||
+            request.image_origin != UPDATE_APP_ORIGIN ||
+            request.image_abi != UPDATE_IMAGE_ABI ||
             request.sequence != 0 || request.offset != 0 || request.chunk_len != 0) {
             return false;
         }
@@ -631,7 +680,8 @@ inline bool UpdateSession::submit_transfer(uint32_t owner,
         break;
     case TransferCommand::DATA:
         if (_state != State::RECEIVING || request.image_length != 0 ||
-            request.image_crc32 != 0 || request.sequence == 0 ||
+            request.image_crc32 != 0 || request.image_origin != 0 ||
+            request.image_abi != 0 || request.sequence == 0 ||
             request.sequence != _next_sequence || request.offset != _next_offset ||
             request.chunk_len == 0 || request.chunk_len > UPDATE_MAX_CHUNK ||
             request.offset + request.chunk_len > _image_length) {
@@ -641,6 +691,7 @@ inline bool UpdateSession::submit_transfer(uint32_t owner,
     case TransferCommand::VERIFY:
         if (_state != State::RECEIVING || _next_offset != _image_length ||
             request.image_length != 0 || request.image_crc32 != 0 ||
+            request.image_origin != 0 || request.image_abi != 0 ||
             request.sequence != 0 || request.offset != 0 || request.chunk_len != 0) {
             return false;
         }
@@ -648,7 +699,8 @@ inline bool UpdateSession::submit_transfer(uint32_t owner,
         break;
     case TransferCommand::RUN:
         if (_state != State::VERIFIED || request.image_length != 0 ||
-            request.image_crc32 != 0 || request.sequence != 0 ||
+            request.image_crc32 != 0 || request.image_origin != 0 ||
+            request.image_abi != 0 || request.sequence != 0 ||
             request.offset != 0 || request.chunk_len != 0) {
             return false;
         }
@@ -712,7 +764,7 @@ inline void UpdateSession::push_result(UpdateResultStatus status, uint8_t comman
                                        uint16_t length, uint8_t esc_status)
 {
     UpdateResult result;
-    result.owner = _owner;
+    result.owner = _source.owner;
     result.command = command;
     result.node = node;
     if (uid != nullptr) {
@@ -971,7 +1023,8 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
             return false;
         }
         out.len = encode_maint_erase(seq, node, _token, _pending.image_length,
-                                     _pending.image_crc32, out.bytes);
+                                     _pending.image_crc32, _pending.image_origin,
+                                     _pending.image_abi, out.bytes);
         request = MAINT_ERASE;
         break;
     case State::RECEIVING:
@@ -1188,10 +1241,11 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
     _last_activity_ms = now_ms;
 }
 
-inline bool UpdateSession::request_abort(uint32_t owner, uint8_t node,
-                                         const uint8_t uid[7], uint32_t now_ms)
+inline bool UpdateSession::request_abort(const UpdateRequestContext &source,
+                                         uint8_t node, const uint8_t uid[7],
+                                         uint32_t now_ms)
 {
-    if (owner == 0 || owner != _owner || !same_target(node, uid)) {
+    if (!same_source(source) || !same_target(node, uid)) {
         return false;
     }
     if (_state == State::IDLE || _state == State::FAULT) {
@@ -1210,10 +1264,11 @@ inline bool UpdateSession::request_abort(uint32_t owner, uint8_t node,
     return _state == State::ABORTING;
 }
 
-inline bool UpdateSession::request_exit(uint32_t owner, uint8_t node,
-                                        const uint8_t uid[7], uint32_t /*now_ms*/)
+inline bool UpdateSession::request_exit(const UpdateRequestContext &source,
+                                        uint8_t node, const uint8_t uid[7],
+                                        uint32_t /*now_ms*/)
 {
-    if (owner == 0 || owner != _owner || !same_target(node, uid)) {
+    if (!same_source(source) || !same_target(node, uid)) {
         return false;
     }
     if (_state != State::ABORTED) {
@@ -1247,7 +1302,7 @@ inline void UpdateSession::note_normal_frame(uint32_t sequence)
     }
 
     _state = State::IDLE;
-    _owner = 0;
+    _source = UpdateRequestContext {};
     _outstanding = false;
     _transfer_pending = false;
     _pending = TransferRequest {};
