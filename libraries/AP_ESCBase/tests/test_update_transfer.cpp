@@ -1477,6 +1477,42 @@ int main()
         CHECK(session.state() == UpdateSession::State::ABORTED);
     }
 
+    // ---- a host ABORT that never reaches the wire still correlates both events
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, 4));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.submit_transfer(owner, data_request(1, 0, 1), 2000));
+        CHECK(session.pop_result(result)); // DATA QUEUED
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(2000, out));
+
+        // The DATA frame was sent, then the host asked to abort.  The worker
+        // never offers the ABORT frame: the transfer still reports ABORTED
+        // and the ABORT request still ends in a bounded TIMEOUT.
+        CHECK(session.request_abort(owner, 3, uid, 2000));
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(TransferCommand::DATA));
+        CHECK(result.status == UpdateResultStatus::ABORTED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+
+        uint32_t now = 2000;
+        for (uint8_t attempt = 0; attempt < UPDATE_ABORT_ATTEMPTS; attempt++) {
+            now += UPDATE_REPLY_TIMEOUT_MS;
+            session.tick(now, true, true, false);
+        }
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+        CHECK(session.output_blocked());
+    }
+
     // ---- safety violation reports ABORTED and keeps output blocked
     {
         UpdateSession session;

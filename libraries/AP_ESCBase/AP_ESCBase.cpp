@@ -240,6 +240,20 @@ void AP_ESCBase::update()
     // refused request still gets an explicit answer.
     send_pending_replies();
 
+    // Enforce session deadlines from the vehicle loop even when the UART
+    // cannot be resolved or the worker has not started.  An admitted request
+    // must still reach a bounded TIMEOUT instead of leaving the host waiting
+    // forever for a worker that will never transmit.
+    const uint32_t now_ms = AP_HAL::millis();
+    bool session_blocked = false;
+    {
+        WITH_SEMAPHORE(_sem);
+        _session.tick(now_ms, !hal.util->get_soft_armed(),
+                      safety_switch_not_engaged(),
+                      SRV_Channels::get_emergency_stop());
+        session_blocked = _session.output_blocked();
+    }
+
     if (!_attempted) {
         _uart = AP::serialmanager().find_serial(AP_SerialManager::SerialProtocol_ESCBase, 0);
         if (_uart == nullptr) {
@@ -261,16 +275,6 @@ void AP_ESCBase::update()
     }
     if (_uart == nullptr) {
         return;
-    }
-
-    const uint32_t now_ms = AP_HAL::millis();
-    bool session_blocked = false;
-    {
-        WITH_SEMAPHORE(_sem);
-        _session.tick(now_ms, !hal.util->get_soft_armed(),
-                      safety_switch_not_engaged(),
-                      SRV_Channels::get_emergency_stop());
-        session_blocked = _session.output_blocked();
     }
 
     ESCBus::Snapshot next;

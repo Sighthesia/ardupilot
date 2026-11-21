@@ -352,6 +352,66 @@ int main()
         CHECK(armed.state() == UpdateSession::State::ABORTING);
     }
 
+    // ---- an ABORT that never reaches the wire is still bounded
+    {
+        // The production worker may be unable to offer the ABORT frame (no
+        // resolved UART, a stuck transmitter or a failed thread).  A host
+        // request must still get its terminal TIMEOUT instead of staying
+        // QUEUED forever.
+        UpdateSession session;
+        CHECK(session.begin(admission, true, true, false, 0));
+        CHECK(enter_maintenance(session, uid, 0xBEEF));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.request_abort(admission.owner, 3, uid, 1000));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::QUEUED);
+
+        uint32_t now = 1000;
+        for (uint8_t attempt = 0; attempt < UPDATE_ABORT_ATTEMPTS; attempt++) {
+            now += UPDATE_REPLY_TIMEOUT_MS;
+            session.tick(now, true, true, false);
+            if (attempt + 1 < UPDATE_ABORT_ATTEMPTS) {
+                CHECK(session.state() == UpdateSession::State::ABORTING);
+            }
+        }
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+        CHECK(session.output_blocked());
+    }
+
+    // ---- the first ABORT may be sent but never answered
+    {
+        UpdateSession session;
+        CHECK(session.begin(admission, true, true, false, 0));
+        CHECK(enter_maintenance(session, uid, 0xBEEF));
+        UpdateResult result;
+        while (session.pop_result(result)) {}
+
+        CHECK(session.request_abort(admission.owner, 3, uid, 1000));
+        UpdateSession::OutFrame out;
+        CHECK(session.next_frame(1000, out));
+        CHECK(out.request == MAINT_ABORT);
+        CHECK(session.pop_result(result));  // ABORT QUEUED
+
+        // The worker offered the first frame but stopped offering retries.
+        uint32_t now = 1000;
+        for (uint8_t attempt = 0; attempt < UPDATE_ABORT_ATTEMPTS; attempt++) {
+            now += UPDATE_REPLY_TIMEOUT_MS;
+            session.tick(now, true, true, false);
+        }
+        CHECK(session.state() == UpdateSession::State::ABORTED);
+        CHECK(session.pop_result(result));
+        CHECK(result.command == uint8_t(UpdateCommand::ABORT));
+        CHECK(result.status == UpdateResultStatus::TIMEOUT);
+        CHECK(session.output_blocked());
+    }
+
     // ---- EXIT after ABORT is refused: no safe all-node recovery exists
     {
         UpdateSession session;

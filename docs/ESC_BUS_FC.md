@@ -78,6 +78,14 @@ unmeasured; expiry aborts the session, keeps outputs at zero and never resends
 the request. The result and reply queues are fixed-size; overflow drops the
 oldest event, which is fail-closed because the host then sees no completion.
 
+Session deadlines are enforced from the vehicle loop, not by the worker. An
+admitted request therefore reaches a bounded `TIMEOUT` even when the serial port
+cannot be resolved or the worker cannot transmit, rather than remaining
+`QUEUED` forever. `ABORT` uses the same three-attempt bounded cleanup: a frame
+that is never offered, or is offered but never acknowledged, still ends in
+`ABORTED` with a `TIMEOUT` result (a rejected write reports `FAILED` instead),
+and all outputs stay blocked.
+
 ## Safety and timing
 
 A dedicated HAL thread targets absolute 1 ms control slots independently of

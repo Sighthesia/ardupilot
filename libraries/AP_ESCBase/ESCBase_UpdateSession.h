@@ -779,16 +779,31 @@ inline void UpdateSession::tick(uint32_t now_ms, bool disarmed, bool safety_swit
 
     switch (_state) {
     case State::ABORTING:
-        if (_outstanding && elapsed_ms(now_ms, _sent_ms, UPDATE_REPLY_TIMEOUT_MS)) {
+        if (_outstanding) {
+            if (!elapsed_ms(now_ms, _sent_ms, UPDATE_REPLY_TIMEOUT_MS)) {
+                return;
+            }
+            // The ABORT attempt was sent but never answered.  Count it and
+            // start a new window for the next attempt; a caller that cannot
+            // offer that attempt must not leave the session unbounded.
             _outstanding = false;
             _matcher.reset();
             _abort_attempts++;
-            if (_abort_attempts >= UPDATE_ABORT_ATTEMPTS) {
-                // ABORT is a cleanup command: once it has been attempted the
-                // session stays stopped.  EXIT is still required to unlock.
-                push_abort_result(UpdateResultStatus::TIMEOUT);
-                _state = State::ABORTED;
-            }
+            _last_activity_ms = now_ms;
+        } else if (!elapsed_ms(now_ms, _last_activity_ms, UPDATE_REPLY_TIMEOUT_MS)) {
+            return;
+        } else {
+            // No ABORT frame is on the wire.  This happens when the worker is
+            // absent, the UART is unresolved or the transmitter stays busy;
+            // count a bounded attempt instead of waiting forever.
+            _abort_attempts++;
+            _last_activity_ms = now_ms;
+        }
+        if (_abort_attempts >= UPDATE_ABORT_ATTEMPTS) {
+            // ABORT is a cleanup command: once it has been attempted the
+            // session stays stopped.  EXIT is still required to unlock.
+            push_abort_result(UpdateResultStatus::TIMEOUT);
+            _state = State::ABORTED;
         }
         return;
     case State::EXITING:
@@ -1262,6 +1277,9 @@ inline void UpdateSession::send_failed(uint32_t now_ms)
         fail_closed();
     } else if (_state == State::ABORTING) {
         _abort_attempts++;
+        // Give the next cleanup attempt its own bounded window; the failed
+        // write has already consumed this one.
+        _last_activity_ms = now_ms;
         if (_abort_attempts >= UPDATE_ABORT_ATTEMPTS) {
             push_abort_result(UpdateResultStatus::FAILED);
             _state = State::ABORTED;
