@@ -207,7 +207,9 @@ int main()
     CHECK(is_maint_request(MAINT_LOCK) && !is_maint_request(MAINT_ACK));
     CHECK(is_known_type(CTRL) && is_known_type(NODE_ACK) && is_known_type(MAINT_DATA));
     CHECK(NODE_ACK + 1 == MAINT_LOCK);   // no hole between the two ranges
-    CHECK(!is_known_type(0) && !is_known_type(MAINT_ACK + 1));
+    CHECK(MAINT_ACK + 1 == PROV_DISCOVER);   // provisioning continues the range
+    CHECK(!is_maint_type(MAINT_ACK + 1));
+    CHECK(!is_known_type(0) && !is_known_type(PROV_ACK + 1));
 
     // Encoder output must equal the shared generator byte-for-byte.
     uint8_t mf[MAX_FRAME] {};

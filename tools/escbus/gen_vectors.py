@@ -80,6 +80,43 @@ MAINT_STATUS = {
     "ERR_DECLARATION": 0x1C,
 }
 
+# Node provisioning (docs/ESC_BUS_PROTOCOL.md §6.5).  A third type range: the
+# whole point is that a node without an identity cannot be addressed, so these
+# frames are broadcast from the flight controller and answered to it.
+PROV = {
+    "PROV_DISCOVER": 0x12,
+    "PROV_ANNOUNCE": 0x13,
+    "PROV_IDENTIFY": 0x14,
+    "PROV_ASSIGN": 0x15,
+    "PROV_ACK": 0x16,
+}
+
+PROV_STATUS = {
+    "OK": 0,
+    "ERR_ARG": 1,
+    "ERR_STATE": 2,
+    "ERR_FLASH": 3,
+}
+
+# The unassigned node's source address on the wire.
+UNASSIGNED = 0x0E
+
+# Slot ranges and modes, fixed by §6.5.
+PROV_SLOT_MIN = 1
+PROV_SLOT_MAX = 32
+PROV_SLOT_MS_MIN = 1
+PROV_SLOT_MS_MAX = 20
+PROV_DURATION_MIN = 1
+PROV_DURATION_MAX = 50
+PROV_MODE_BOOTLOADER = 1
+PROV_MODE_BOOTAPP = 2
+
+PROV_DISCOVER_LEN = 4
+PROV_ANNOUNCE_LEN = 10
+PROV_IDENTIFY_LEN = 9
+PROV_ASSIGN_LEN = 9
+PROV_ACK_LEN = 11
+
 # Shared sample identity for the corpus.  The UID is deliberately not a real
 # chip id: these bytes are a wire-format fixture, not a device record.
 MAINT_NODE = 3
@@ -136,6 +173,7 @@ TYPES = {
     "NODE_ACK": 0x07,
 }
 TYPES.update(MAINT)
+TYPES.update(PROV)
 
 PROTOCOL_VERSION = 1
 VERSION_SHIFT = 6
@@ -398,6 +436,78 @@ def maint_ack(request: str, status: str, node: int, request_seq: int,
             + le16(token) + list(uid))
 
 
+# ---- node provisioning builders (§6.5) ----
+# The shared identity fixture.  Same bytes as the maintenance corpus on purpose:
+# one device answers both channels.
+PROV_UID = MAINT_UID
+PROV_SEED = 0x1234
+PROV_SLOT_COUNT = 6
+PROV_SLOT_MS = 3
+PROV_DURATION_100MS = 5      # 500 ms of identification blink
+PROV_NEW_NODE = 4
+PROV_ANNOUNCE_MODE = 1       # the loader
+
+
+def prov_discover(seed: int, slot_count: int, slot_ms: int) -> list[int]:
+    if not PROV_SLOT_MIN <= slot_count <= PROV_SLOT_MAX:
+        raise ValueError("slot_count outside 1..32")
+    if not PROV_SLOT_MS_MIN <= slot_ms <= PROV_SLOT_MS_MAX:
+        raise ValueError("slot_ms outside 1..20")
+    return le16(seed) + [slot_count, slot_ms]
+
+
+def prov_announce(uid: list[int], current_node: int, mode: int) -> list[int]:
+    if len(uid) != 7:
+        raise ValueError("uid must be seven bytes")
+    if current_node != 0 and not 1 <= current_node <= 6:
+        raise ValueError("current_node must be 0 or 1..6")
+    if mode not in (PROV_MODE_BOOTLOADER, PROV_MODE_BOOTAPP):
+        raise ValueError("mode must be 1 (Bootloader) or 2 (BootApp)")
+    return list(uid) + [current_node, mode, 0]
+
+
+def prov_identify(uid: list[int], duration_100ms: int) -> list[int]:
+    if len(uid) != 7:
+        raise ValueError("uid must be seven bytes")
+    if not PROV_DURATION_MIN <= duration_100ms <= PROV_DURATION_MAX:
+        raise ValueError("duration_100ms outside 1..50")
+    return list(uid) + [duration_100ms, 0]
+
+
+def prov_assign(uid: list[int], new_node: int) -> list[int]:
+    if len(uid) != 7:
+        raise ValueError("uid must be seven bytes")
+    if not 1 <= new_node <= 6:
+        raise ValueError("new_node outside 1..6")
+    return list(uid) + [new_node, 0]
+
+
+def prov_ack(request: str, status: str, request_seq: int, uid: list[int],
+             assigned_node: int) -> list[int]:
+    if request not in ("PROV_IDENTIFY", "PROV_ASSIGN"):
+        raise ValueError("only IDENTIFY and ASSIGN are acknowledged")
+    if len(uid) != 7:
+        raise ValueError("uid must be seven bytes")
+    if assigned_node != 0 and not 1 <= assigned_node <= 6:
+        raise ValueError("assigned_node must be 0 or 1..6")
+    return ([PROV[request], PROV_STATUS[status], request_seq] + list(uid)
+            + [assigned_node])
+
+
+def prov_slot(uid: list[int], seed: int, slot_count: int) -> int:
+    """§6.5 slot hash: crc16(uid[0..6], seed lo, seed hi) % slot_count."""
+    if len(uid) != 7:
+        raise ValueError("uid must be seven bytes")
+    if slot_count < 1:
+        raise ValueError("slot_count must be at least 1")
+    return crc16_ccitt_false(bytes(list(uid) + le16(seed))) % slot_count
+
+
+def prov_announce_delay_us(uid: list[int], seed: int, slot_count: int,
+                           slot_ms: int) -> int:
+    return prov_slot(uid, seed, slot_count) * slot_ms * 1000 + 1000
+
+
 def parse_maint_payload(type_name: str, payload: list[int]) -> dict:
     """Strict decoder for the maintenance payloads, from the document tables."""
     data = bytes(payload)
@@ -456,6 +566,97 @@ def parse_maint_payload(type_name: str, payload: list[int]) -> dict:
         out["uid"] = data[7:14]
     else:
         raise ValueError("unknown maintenance type %s" % type_name)
+    return out
+
+
+def prov_fields(decoded: dict) -> str:
+    """One-line field summary for the provisioning table."""
+    parts = []
+    for key in ("seed", "slot_count", "slot_ms", "uid", "current_node",
+                "mode", "duration_100ms", "new_node", "request", "status",
+                "request_seq", "assigned_node"):
+        if key not in decoded:
+            continue
+        value = decoded[key]
+        if isinstance(value, (bytes, list)):
+            parts.append("%s=%s" % (key, hex_bytes(bytes(value))))
+        elif key == "seed":
+            parts.append("%s=0x%04X" % (key, value))
+        elif key in ("slot_count", "slot_ms", "duration_100ms"):
+            parts.append("%s=%d" % (key, value))
+        else:
+            parts.append("%s=0x%02X" % (key, value))
+    return ", ".join(parts)
+
+
+def parse_prov_payload(type_name: str, payload: list[int]) -> dict:
+    """Strict decoder for the provisioning payloads, from the §6.5 tables."""
+    data = bytes(payload)
+    out: dict = {}
+    if type_name == "PROV_DISCOVER":
+        if len(data) != PROV_DISCOVER_LEN:
+            raise ValueError("discover length")
+        if not PROV_SLOT_MIN <= data[2] <= PROV_SLOT_MAX:
+            raise ValueError("slot_count outside 1..32")
+        if not PROV_SLOT_MS_MIN <= data[3] <= PROV_SLOT_MS_MAX:
+            raise ValueError("slot_ms outside 1..20")
+        out["seed"] = data[0] | (data[1] << 8)
+        out["slot_count"] = data[2]
+        out["slot_ms"] = data[3]
+    elif type_name == "PROV_ANNOUNCE":
+        if len(data) != PROV_ANNOUNCE_LEN:
+            raise ValueError("announce length")
+        if not any(data[0:7]):
+            raise ValueError("uid must be nonzero")
+        if data[7] != 0 and not 1 <= data[7] <= 6:
+            raise ValueError("current_node must be 0 or 1..6")
+        if data[8] not in (PROV_MODE_BOOTLOADER, PROV_MODE_BOOTAPP):
+            raise ValueError("mode must be 1 or 2")
+        if data[9] != 0:
+            raise ValueError("reserved must be zero")
+        out["uid"] = data[0:7]
+        out["current_node"] = data[7]
+        out["mode"] = data[8]
+    elif type_name == "PROV_IDENTIFY":
+        if len(data) != PROV_IDENTIFY_LEN:
+            raise ValueError("identify length")
+        if not any(data[0:7]):
+            raise ValueError("uid must be nonzero")
+        if not PROV_DURATION_MIN <= data[7] <= PROV_DURATION_MAX:
+            raise ValueError("duration_100ms outside 1..50")
+        if data[8] != 0:
+            raise ValueError("reserved must be zero")
+        out["uid"] = data[0:7]
+        out["duration_100ms"] = data[7]
+    elif type_name == "PROV_ASSIGN":
+        if len(data) != PROV_ASSIGN_LEN:
+            raise ValueError("assign length")
+        if not any(data[0:7]):
+            raise ValueError("uid must be nonzero")
+        if not 1 <= data[7] <= 6:
+            raise ValueError("new_node outside 1..6")
+        if data[8] != 0:
+            raise ValueError("reserved must be zero")
+        out["uid"] = data[0:7]
+        out["new_node"] = data[7]
+    elif type_name == "PROV_ACK":
+        if len(data) != PROV_ACK_LEN:
+            raise ValueError("prov ack length")
+        if data[0] not in (PROV["PROV_IDENTIFY"], PROV["PROV_ASSIGN"]):
+            raise ValueError("only IDENTIFY and ASSIGN are acknowledged")
+        if data[1] not in tuple(PROV_STATUS.values()):
+            raise ValueError("unknown status")
+        if not any(data[3:10]):
+            raise ValueError("uid must be nonzero")
+        if data[10] != 0 and not 1 <= data[10] <= 6:
+            raise ValueError("assigned_node must be 0 or 1..6")
+        out["request"] = data[0]
+        out["status"] = data[1]
+        out["request_seq"] = data[2]
+        out["uid"] = data[3:10]
+        out["assigned_node"] = data[10]
+    else:
+        raise ValueError("unknown provisioning type %s" % type_name)
     return out
 
 
@@ -527,6 +728,26 @@ MAINT_CORPUS = [
      maint_ack("MAINT_RUN", "COMMITTED", MAINT_NODE, 0x57, 0x00, MAINT_TOKEN, MAINT_ACK_UID)),
     ("MAINT_ACK data token error", "MAINT_ACK", MAINT_NODE, FC, 0x61,
      maint_ack("MAINT_DATA", "ERR_TOKEN", MAINT_NODE, 0x54, 0x01, 0x0000, MAINT_ACK_UID)),
+]
+
+# label, type, src, dst, seq, payload
+PROV_CORPUS = [
+    ("PROV_DISCOVER seed 0x1234, 6 slots x 3 ms", "PROV_DISCOVER", FC,
+     BROADCAST, 0x70, prov_discover(PROV_SEED, PROV_SLOT_COUNT, PROV_SLOT_MS)),
+    ("PROV_ANNOUNCE unassigned, Bootloader", "PROV_ANNOUNCE", UNASSIGNED, FC,
+     0x71, prov_announce(PROV_UID, 0, PROV_MODE_BOOTLOADER)),
+    ("PROV_ANNOUNCE node 3, BootApp", "PROV_ANNOUNCE", MAINT_NODE, FC, 0x72,
+     prov_announce(PROV_UID, MAINT_NODE, PROV_MODE_BOOTAPP)),
+    ("PROV_IDENTIFY uid, 5 x 100 ms", "PROV_IDENTIFY", FC, BROADCAST, 0x73,
+     prov_identify(PROV_UID, PROV_DURATION_100MS)),
+    ("PROV_ASSIGN uid -> node 4", "PROV_ASSIGN", FC, BROADCAST, 0x74,
+     prov_assign(PROV_UID, PROV_NEW_NODE)),
+    ("PROV_ACK identify ok", "PROV_ACK", UNASSIGNED, FC, 0x75,
+     prov_ack("PROV_IDENTIFY", "OK", 0x73, PROV_UID, 0)),
+    ("PROV_ACK assign ok -> node 4", "PROV_ACK", PROV_NEW_NODE, FC, 0x76,
+     prov_ack("PROV_ASSIGN", "OK", 0x74, PROV_UID, PROV_NEW_NODE)),
+    ("PROV_ACK assign refused (armed)", "PROV_ACK", PROV_NEW_NODE, FC, 0x77,
+     prov_ack("PROV_ASSIGN", "ERR_STATE", 0x74, PROV_UID, 0)),
 ]
 
 # Wire bits per byte depends on the frame format, which is NOT 8N1 on this part
@@ -635,6 +856,41 @@ def emit_markdown() -> None:
               % (label, t, s, d, q, maint_fields(decoded)))
     print()
 
+    print("### Provisioning frame corpus (baud %d, %d wire bits/byte = %.1f us per byte)\n"
+          % (BAUD, BITS_PER_BYTE, us))
+    print("| frame | bytes | len | wire time |")
+    print("|---|---|---|---|")
+    for label, msg_type, src, dst, seq, payload in PROV_CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        print("| %s | `%s` | %d | %.0f us |"
+              % (label, hex_bytes(frame), len(frame), len(frame) * us))
+    print()
+
+    print("### Provisioning round-trip decode\n")
+    print("| frame | type | src | dst | seq | fields |")
+    print("|---|---|---|---|---|---|")
+    for label, msg_type, src, dst, seq, payload in PROV_CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        t, s, d, q, p = parse_frame(frame)
+        assert t == TYPES[msg_type] and s == src and d == dst and q == seq
+        assert p == bytes(payload)
+        decoded = parse_prov_payload(msg_type, list(p))
+        print("| %s | `0x%02X` | `0x%X` | `0x%X` | `0x%02X` | %s |"
+              % (label, t, s, d, q, prov_fields(decoded)))
+    print()
+
+    print("### Provisioning slot hash (§6.5)\n")
+    print("| uid | seed | slot_count | slot_ms | slot | announce delay |")
+    print("|---|---|---|---|---|---|")
+    for slot_count, slot_ms in ((PROV_SLOT_COUNT, PROV_SLOT_MS), (1, 20),
+                                (32, 1)):
+        slot = prov_slot(PROV_UID, PROV_SEED, slot_count)
+        delay = prov_announce_delay_us(PROV_UID, PROV_SEED, slot_count, slot_ms)
+        print("| `%s` | `0x%04X` | %d | %d | %d | %.0f us |"
+              % (hex_bytes(bytes(PROV_UID)), PROV_SEED, slot_count, slot_ms,
+                 slot, delay))
+    print()
+
     g6 = g6_vectors()
     print("### G6 v2 identity and manifest vectors (synthetic origin 0x%08X)\n"
           % g6["image_origin"])
@@ -715,6 +971,18 @@ def emit_text() -> None:
         print("%-44s %2d B %5.0f us  %s"
               % (label, len(frame), len(frame) * us, hex_bytes(frame)))
     print()
+    for label, msg_type, src, dst, seq, payload in PROV_CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        parse_frame(frame)
+        parse_prov_payload(msg_type, list(payload))
+        print("%-46s %2d B %5.0f us  %s"
+              % (label, len(frame), len(frame) * us, hex_bytes(frame)))
+    print("prov slot (uid %s, seed 0x%04X, %d slots) = %d, delay %d us"
+          % (hex_bytes(bytes(PROV_UID)), PROV_SEED, PROV_SLOT_COUNT,
+             prov_slot(PROV_UID, PROV_SEED, PROV_SLOT_COUNT),
+             prov_announce_delay_us(PROV_UID, PROV_SEED, PROV_SLOT_COUNT,
+                                    PROV_SLOT_MS)))
+    print()
     g6 = g6_vectors()
     print("G6 identity record (origin 0x%08X): %s"
           % (g6["image_origin"], hex_bytes(bytes(g6["identity"]))))
@@ -754,6 +1022,17 @@ def emit_json() -> None:
                       "wire_us": round(len(frame) * byte_us()),
                       "fields": {k: (list(v) if isinstance(v, (bytes, list)) else v)
                                  for k, v in decoded.items()}})
+    prov = []
+    for label, msg_type, src, dst, seq, payload in PROV_CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        parse_frame(frame)
+        decoded = parse_prov_payload(msg_type, list(payload))
+        prov.append({"label": label, "type": TYPES[msg_type], "src": src,
+                     "dst": dst, "seq": seq, "bytes": list(frame),
+                     "len": len(frame),
+                     "wire_us": round(len(frame) * byte_us()),
+                     "fields": {k: (list(v) if isinstance(v, (bytes, list)) else v)
+                                for k, v in decoded.items()}})
     g6 = g6_vectors()
     json.dump({
         "crc_selftest": {"123456789": crc16_ccitt_false(b"123456789"),
@@ -763,6 +1042,17 @@ def emit_json() -> None:
         "legacy": legacy,
         "compact": compact,
         "maint": maint,
+        "prov": prov,
+        "prov_fixture": {
+            "uid": PROV_UID,
+            "seed": PROV_SEED,
+            "slot_count": PROV_SLOT_COUNT,
+            "slot_ms": PROV_SLOT_MS,
+            "slot": prov_slot(PROV_UID, PROV_SEED, PROV_SLOT_COUNT),
+            "announce_delay_us": prov_announce_delay_us(
+                PROV_UID, PROV_SEED, PROV_SLOT_COUNT, PROV_SLOT_MS),
+            "slot_count_32_slot": prov_slot(PROV_UID, PROV_SEED, 32),
+        },
         "g6": {
             "app_origin": MAINT_IMAGE_ORIGIN,
             "image_abi": MAINT_IMAGE_ABI,
@@ -884,6 +1174,68 @@ def emit_c() -> None:
     print("static const unsigned char escbus_gen_maint_payload_len[%d] = { %s };"
           % (len(MAINT_CORPUS),
              ", ".join(str(len(p)) for _, _, _, _, _, p in MAINT_CORPUS)))
+    print()
+
+    prov_max = max(len(build_frame(t, s, d, q, p))
+                   for _, t, s, d, q, p in PROV_CORPUS)
+    prov_max_payload = max(len(p) for _, _, _, _, _, p in PROV_CORPUS)
+    print("#define ESCBUS_GEN_PROV_COUNT %du" % len(PROV_CORPUS))
+    print("#define ESCBUS_GEN_PROV_MAX_LEN %du" % prov_max)
+    print("#define ESCBUS_GEN_PROV_MAX_PAYLOAD %du" % prov_max_payload)
+    print("#define ESCBUS_GEN_PROV_DISCOVER_LEN %du" % PROV_DISCOVER_LEN)
+    print("#define ESCBUS_GEN_PROV_ANNOUNCE_LEN %du" % PROV_ANNOUNCE_LEN)
+    print("#define ESCBUS_GEN_PROV_IDENTIFY_LEN %du" % PROV_IDENTIFY_LEN)
+    print("#define ESCBUS_GEN_PROV_ASSIGN_LEN %du" % PROV_ASSIGN_LEN)
+    print("#define ESCBUS_GEN_PROV_ACK_LEN %du" % PROV_ACK_LEN)
+    print("#define ESCBUS_GEN_PROV_SEED 0x%04Xu" % PROV_SEED)
+    print("#define ESCBUS_GEN_PROV_SLOT_COUNT %du" % PROV_SLOT_COUNT)
+    print("#define ESCBUS_GEN_PROV_SLOT_MS %du" % PROV_SLOT_MS)
+    print("#define ESCBUS_GEN_PROV_DURATION 0x%02Xu" % PROV_DURATION_100MS)
+    print("#define ESCBUS_GEN_PROV_NEW_NODE %du" % PROV_NEW_NODE)
+    print("#define ESCBUS_GEN_PROV_UNASSIGNED 0x%02Xu" % UNASSIGNED)
+    print("#define ESCBUS_GEN_PROV_MODE_BOOTLOADER %du" % PROV_MODE_BOOTLOADER)
+    print("#define ESCBUS_GEN_PROV_MODE_BOOTAPP %du" % PROV_MODE_BOOTAPP)
+    print("#define ESCBUS_GEN_PROV_SLOT %du"
+          % prov_slot(PROV_UID, PROV_SEED, PROV_SLOT_COUNT))
+    print("#define ESCBUS_GEN_PROV_DELAY_US %dul"
+          % prov_announce_delay_us(PROV_UID, PROV_SEED, PROV_SLOT_COUNT,
+                                   PROV_SLOT_MS))
+    print("#define ESCBUS_GEN_PROV_SLOT32 %du"
+          % prov_slot(PROV_UID, PROV_SEED, PROV_SLOT_MAX))
+    print("static const unsigned char escbus_gen_prov_uid[7] = { %s };"
+          % ", ".join("0x%02X" % b for b in PROV_UID))
+    print("static const unsigned char escbus_gen_prov[%d][%d] = {"
+          % (len(PROV_CORPUS), prov_max))
+    for _, msg_type, src, dst, seq, payload in PROV_CORPUS:
+        frame = build_frame(msg_type, src, dst, seq, payload)
+        padded = list(frame) + [0] * (prov_max - len(frame))
+        print("    { %s }," % ", ".join("0x%02X" % b for b in padded))
+    print("};")
+    print("static const unsigned char escbus_gen_prov_len[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join(str(len(build_frame(t, s, d, q, p)))
+                       for _, t, s, d, q, p in PROV_CORPUS)))
+    print("static const unsigned char escbus_gen_prov_type[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join("0x%02X" % TYPES[t] for _, t, _, _, _, _ in PROV_CORPUS)))
+    print("static const unsigned char escbus_gen_prov_seq[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join("0x%02X" % q for _, _, _, _, q, _ in PROV_CORPUS)))
+    print("static const unsigned char escbus_gen_prov_src[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join("0x%02X" % s for _, _, s, _, _, _ in PROV_CORPUS)))
+    print("static const unsigned char escbus_gen_prov_dst[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join("0x%02X" % d for _, _, _, d, _, _ in PROV_CORPUS)))
+    print("static const unsigned char escbus_gen_prov_payload[%d][%d] = {"
+          % (len(PROV_CORPUS), prov_max_payload))
+    for _, _, _, _, _, payload in PROV_CORPUS:
+        padded = list(payload) + [0] * (prov_max_payload - len(payload))
+        print("    { %s }," % ", ".join("0x%02X" % b for b in padded))
+    print("};")
+    print("static const unsigned char escbus_gen_prov_payload_len[%d] = { %s };"
+          % (len(PROV_CORPUS),
+             ", ".join(str(len(p)) for _, _, _, _, _, p in PROV_CORPUS)))
     print()
 
     g6 = g6_vectors()

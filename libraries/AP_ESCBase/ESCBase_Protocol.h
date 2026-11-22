@@ -22,8 +22,14 @@ enum Type : uint8_t {
     // type range: dispatch is by TYPE, so a maintenance frame can never be
     // read as a throttle snapshot and vice versa.
     MAINT_LOCK = 0x08, MAINT_HELLO, MAINT_ENTER, MAINT_ERASE, MAINT_DATA,
-    MAINT_VERIFY, MAINT_RUN, MAINT_ABORT, MAINT_EXIT, MAINT_ACK
+    MAINT_VERIFY, MAINT_RUN, MAINT_ABORT, MAINT_EXIT, MAINT_ACK,
+    // Provisioning passthrough, docs/ESC_BUS_PROTOCOL.md §6.5.  Also a distinct
+    // type range, for the same reason.
+    PROV_DISCOVER = 0x12, PROV_ANNOUNCE, PROV_IDENTIFY, PROV_ASSIGN, PROV_ACK
 };
+
+constexpr uint8_t ADDR_UNASSIGNED = 0x0E;
+constexpr uint8_t ADDR_BROADCAST = 0x0F;
 
 constexpr uint8_t MAINT_FIRST_REQUEST = MAINT_LOCK;
 constexpr uint8_t MAINT_LAST_REQUEST = MAINT_EXIT;
@@ -39,6 +45,41 @@ constexpr uint8_t MAINT_DATA_MAX_LEN = MAINT_DATA_HEADER_LEN + MAINT_DATA_MAX_CH
 constexpr uint8_t MAINT_TOKEN_LEN = 2;     // VERIFY / RUN
 constexpr uint8_t MAINT_EMPTY_LEN = 0;     // ABORT / EXIT
 constexpr uint8_t MAINT_ACK_LEN = 14;      // request, status, node, request_seq, series, token(2), uid[7]
+
+// Provisioning payload lengths.  Every frame is fixed length; LEN must equal
+// the value below or the whole frame is dropped.
+constexpr uint8_t PROV_DISCOVER_LEN = 4;    // seed(2), slot_count, slot_ms
+constexpr uint8_t PROV_ANNOUNCE_LEN = 10;   // uid[7], current_node, mode, reserved
+constexpr uint8_t PROV_IDENTIFY_LEN = 9;    // uid[7], duration_100ms, reserved
+constexpr uint8_t PROV_ASSIGN_LEN = 9;      // uid[7], new_node, reserved
+constexpr uint8_t PROV_ACK_LEN = 11;        // request_type, status, request_seq, uid[7], assigned_node
+
+// Slotting is the announcing node's job (it delays its own PROV_ANNOUNCE by
+// slot * slot_ms).  The FC only has to bound how long it listens, so these are
+// the accepted request ranges, not a scheduling policy.
+constexpr uint8_t PROV_SLOT_COUNT_MIN = 1;
+constexpr uint8_t PROV_SLOT_COUNT_MAX = 32;
+constexpr uint8_t PROV_SLOT_MS_MIN = 1;
+constexpr uint8_t PROV_SLOT_MS_MAX = 20;
+constexpr uint8_t PROV_DURATION_MIN = 1;   // units of 100 ms
+constexpr uint8_t PROV_DURATION_MAX = 50;
+
+// PROV_ACK status.  These are not the MAINT status ladder: provisioning has a
+// single success value and three distinct failure reasons.
+enum ProvStatus : uint8_t {
+    PROV_OK = 0x00,
+    PROV_ERR_ARG = 0x01,
+    PROV_ERR_STATE = 0x02,
+    PROV_ERR_FLASH = 0x03
+};
+
+// Which image is answering.  PROV_ANNOUNCE carries it so the operator can tell
+// a node that is already running the application from one sitting in the
+// bootloader; a request does not.
+enum ProvMode : uint8_t {
+    PROV_MODE_BOOTLOADER = 1,
+    PROV_MODE_BOOTAPP = 2
+};
 
 // ACK status.  0x00..0x03 is a monotone success ladder and anything with bit 4
 // set is a failure, so "an ACK arrived" can never be read as "flash done".
@@ -75,9 +116,14 @@ inline bool is_maint_request(uint8_t type)
     return type >= MAINT_FIRST_REQUEST && type <= MAINT_LAST_REQUEST;
 }
 
+inline bool is_prov_type(uint8_t type)
+{
+    return type >= PROV_DISCOVER && type <= PROV_ACK;
+}
+
 inline bool is_known_type(uint8_t type)
 {
-    return (type >= CTRL && type <= NODE_ACK) || is_maint_type(type);
+    return (type >= CTRL && type <= NODE_ACK) || is_maint_type(type) || is_prov_type(type);
 }
 
 inline bool maint_status_known(uint8_t status)
@@ -219,8 +265,18 @@ public:
             const uint8_t remaining = _used - pos - size;
             memmove(_buf, p + size, remaining);
             _used = remaining;
-            // FC only accepts unicast replies from one of its six ESCs.
-            return frame.src >= 1 && frame.src <= NODE_COUNT && frame.dst == 0;
+            // FC only accepts frames addressed to it: a unicast reply from one
+            // of its six ESCs, or a provisioning ANNOUNCE/ACK from a node that
+            // has no address yet (0x0E).  A frame whose src is the FC address is
+            // its own broadcast echo (R30 bridges A and B).
+            if (frame.dst != 0) {
+                return false;
+            }
+            if (frame.src >= 1 && frame.src <= NODE_COUNT) {
+                return true;
+            }
+            return frame.src == ADDR_UNASSIGNED &&
+                   (frame.type == PROV_ANNOUNCE || frame.type == PROV_ACK);
         }
         return false;
     }
@@ -682,6 +738,149 @@ private:
     uint8_t _armed_node = 0;
     MaintReplyMatcher _matcher;
 };
+
+// --------------------------------------------------------------------------
+// Provisioning passthrough (docs/ESC_BUS_PROTOCOL.md §6.5).
+//
+// Pure protocol layer.  The flight controller only relays three broadcast
+// requests and reports what answered; it never mints an address.  A node that
+// has no address sources its ANNOUNCE from ADDR_UNASSIGNED, so the reply
+// matcher keys on the UID rather than on a node number.
+// --------------------------------------------------------------------------
+
+inline bool prov_uid_valid(const uint8_t uid[7])
+{
+    return !maint_uid_is_zero(uid);
+}
+
+// current_node / assigned_node: 0 means "still unassigned", 1..6 is an address.
+inline bool prov_node_valid(uint8_t node)
+{
+    return node == 0 || maint_node_valid(node);
+}
+
+inline bool prov_slot_count_valid(uint8_t slot_count)
+{
+    return slot_count >= PROV_SLOT_COUNT_MIN && slot_count <= PROV_SLOT_COUNT_MAX;
+}
+
+inline bool prov_slot_ms_valid(uint8_t slot_ms)
+{
+    return slot_ms >= PROV_SLOT_MS_MIN && slot_ms <= PROV_SLOT_MS_MAX;
+}
+
+inline bool prov_duration_valid(uint8_t duration_100ms)
+{
+    return duration_100ms >= PROV_DURATION_MIN && duration_100ms <= PROV_DURATION_MAX;
+}
+
+inline bool prov_mode_valid(uint8_t mode)
+{
+    return mode == PROV_MODE_BOOTLOADER || mode == PROV_MODE_BOOTAPP;
+}
+
+inline bool prov_status_known(uint8_t status)
+{
+    return status <= PROV_ERR_FLASH;
+}
+
+// The announcing node picks its own slot from the seed; the FC does not model
+// it, it only bounds how long it listens (see ProvisioningSession).  A local
+// slot calculation here would be a second opinion that could trim a round.
+inline uint8_t encode_prov_discover(uint8_t seq, uint16_t seed, uint8_t slot_count,
+                                    uint8_t slot_ms, uint8_t *out)
+{
+    if (!prov_slot_count_valid(slot_count) || !prov_slot_ms_valid(slot_ms)) {
+        return 0;
+    }
+    uint8_t payload[PROV_DISCOVER_LEN] {};
+    put_le16(payload, seed);
+    payload[2] = slot_count;
+    payload[3] = slot_ms;
+    return encode(PROV_DISCOVER, 0, ADDR_BROADCAST, seq, payload, PROV_DISCOVER_LEN, out);
+}
+
+inline uint8_t encode_prov_identify(uint8_t seq, const uint8_t uid[7],
+                                    uint8_t duration_100ms, uint8_t *out)
+{
+    if (uid == nullptr || !prov_uid_valid(uid) || !prov_duration_valid(duration_100ms)) {
+        return 0;
+    }
+    uint8_t payload[PROV_IDENTIFY_LEN] {};
+    memcpy(payload, uid, 7);
+    payload[7] = duration_100ms;
+    return encode(PROV_IDENTIFY, 0, ADDR_BROADCAST, seq, payload, PROV_IDENTIFY_LEN, out);
+}
+
+inline uint8_t encode_prov_assign(uint8_t seq, const uint8_t uid[7], uint8_t new_node,
+                                  uint8_t *out)
+{
+    if (uid == nullptr || !prov_uid_valid(uid) || !maint_node_valid(new_node)) {
+        return 0;
+    }
+    uint8_t payload[PROV_ASSIGN_LEN] {};
+    memcpy(payload, uid, 7);
+    payload[7] = new_node;
+    return encode(PROV_ASSIGN, 0, ADDR_BROADCAST, seq, payload, PROV_ASSIGN_LEN, out);
+}
+
+struct ProvAnnounce {
+    uint8_t uid[7] {};
+    uint8_t current_node = 0;   // 0 while unassigned
+    uint8_t mode = 0;           // ProvMode
+};
+
+struct ProvAck {
+    uint8_t request = 0;        // PROV_IDENTIFY or PROV_ASSIGN
+    uint8_t status = 0;         // ProvStatus
+    uint8_t request_seq = 0;
+    uint8_t uid[7] {};
+    uint8_t assigned_node = 0;  // 0 unless the assignment took effect
+};
+
+// Strict decoders: an unknown mode, an unknown status, a zero UID or a
+// nonzero reserved byte drops the whole frame rather than being guessed at.
+inline bool decode_prov_announce(const Frame &f, ProvAnnounce &out)
+{
+    if (f.type != PROV_ANNOUNCE || f.len != PROV_ANNOUNCE_LEN || f.dst != 0) {
+        return false;
+    }
+    if (f.src != ADDR_UNASSIGNED && !maint_node_valid(f.src)) {
+        return false;
+    }
+    if (!prov_uid_valid(f.payload) || !prov_node_valid(f.payload[7]) ||
+        !prov_mode_valid(f.payload[8]) || f.payload[9] != 0) {
+        return false;
+    }
+    memcpy(out.uid, f.payload, 7);
+    out.current_node = f.payload[7];
+    out.mode = f.payload[8];
+    return true;
+}
+
+inline bool decode_prov_ack(const Frame &f, ProvAck &out)
+{
+    if (f.type != PROV_ACK || f.len != PROV_ACK_LEN || f.dst != 0) {
+        return false;
+    }
+    if (f.src != ADDR_UNASSIGNED && !maint_node_valid(f.src)) {
+        return false;
+    }
+    const uint8_t request = f.payload[0];
+    if (request != PROV_IDENTIFY && request != PROV_ASSIGN) {
+        return false;
+    }
+    if (!prov_status_known(f.payload[1]) || !prov_uid_valid(f.payload + 3) ||
+        !prov_node_valid(f.payload[10])) {
+        return false;
+    }
+    out.request = request;
+    out.status = f.payload[1];
+    out.request_seq = f.payload[2];
+    memcpy(out.uid, f.payload + 3, 7);
+    out.assigned_node = f.payload[10];
+    return true;
+}
 
 struct Snapshot {
     uint32_t produced_us = 0;

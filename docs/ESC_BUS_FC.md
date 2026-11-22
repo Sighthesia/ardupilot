@@ -75,7 +75,8 @@ The result payload is little-endian: word `0x02E2` (magic `0xE2`, version `2`),
 `command`, `node`, `uid[7]`, `status`, `sequence` (u16), `offset` (u24),
 `length` (u16) and the raw ESC `esc_status` (`0xFF` when not applicable).
 `length` is the ERASE image length or DATA chunk length. `status` is one of
-`QUEUED`, `COMPLETED`, `REJECTED`, `FAILED`, `TIMEOUT` or `ABORTED`.
+`QUEUED`, `COMPLETED`, `REJECTED`, `FAILED`, `TIMEOUT` or `ABORTED`, plus
+`DISCOVERED` for a node that answered a provisioning round.
 `QUEUED` only means the request was admitted and will be offered to the wire;
 it is never a flash completion. `COMPLETED` is emitted only for the protocol's
 terminal durable ACK: `ACCEPTED` for ERASE/DATA, `VERIFIED` for VERIFY and
@@ -98,6 +99,48 @@ cannot be resolved or the worker cannot transmit, rather than remaining
 that is never offered, or is offered but never acknowledged, still ends in
 `ABORTED` with a `TIMEOUT` result (a rejected write reports `FAILED` instead),
 and all outputs stay blocked.
+
+## Provisioning passthrough
+
+`PROV_DISCOVER`, `PROV_IDENTIFY` and `PROV_ASSIGN` (version 2 commands `8`, `9`,
+`10`) are relayed, not interpreted: this driver never assigns an address and
+never keeps a discovered UID past the round. The ESC-side identity page and its
+persistence are outside this driver.
+
+- **Discover** (7 bytes): `0x02E1`, `8`, `seed` (u16), `slot_count` (1..32),
+  `slot_ms` (1..20).
+- **Identify** (12 bytes): `0x02E1`, `9`, `uid[7]`, `duration_100ms` (1..50),
+  reserved `0`.
+- **Assign** (12 bytes): `0x02E1`, `10`, `uid[7]`, `new_node` (1..6),
+  reserved `0`.
+
+A packet whose length, reserved byte, UID or value range does not match is
+dropped; no value is clamped into range. The transport gate is the same one the
+update envelopes use: `flags`, `baudrate` and `timeout` must be zero, and the
+ESC Bus UART is still never exposed as a raw tunnel.
+
+A round is admitted only while disarmed, with the safety switch not in its
+engaged position, no emergency stop, and no update session admitted. During the
+round the driver pauses the 1 kHz CTRL cadence and keeps all six slots at zero,
+because the addressed nodes are told to ignore CTRL. Arming, the safety switch
+or an emergency stop during a round ends it immediately as `ABORTED`.
+
+One request per round, bounded wait, never retried:
+
+| round | wait | results |
+|---|---|---|
+| `PROV_DISCOVER` | `min(500, slot_count*slot_ms + 40)` ms | `QUEUED`, one `DISCOVERED` per first-seen UID, then `COMPLETED` |
+| `PROV_IDENTIFY` | 80 ms | `QUEUED`, then `COMPLETED`/`FAILED`/`TIMEOUT` |
+| `PROV_ASSIGN` | 250 ms | `QUEUED`, then `COMPLETED` (`node=assigned_node`)/`FAILED`/`TIMEOUT` |
+
+`DISCOVERED` carries `node=current_node` (0 while a node is still unassigned),
+the answering UID, `sequence=mode` (1 bootloader, 2 BootApp), `length=seed` and
+`esc_status=0xFF`. A repeated UID is not reported twice, and at most six
+distinct UIDs are reported per round because the bus has six addresses. `FAILED`
+carries the node's `PROV_ACK` status in `esc_status` (1 bad argument, 2 bad
+state, 3 flash/persistence failure); `TIMEOUT` and `ABORTED` report `0xFF`. The
+round is bound to the admitting `sysid`/`compid` and GCS link, like an update
+session, so its results cannot be delivered to another host.
 
 ## Safety and timing
 
@@ -150,9 +193,10 @@ For a 100 MHz peripheral clock and 8x oversampling, 500000 baud requires registe
 
 ## Verification
 
-Run `python3 tools/escbus/test_fc.py` for the actual C++ codec, safety, scheduling
-and divider tests with address/undefined-behavior sanitizers. Run the mirrored
-contract check from the original checkout with `python3 tools/escbus/check_sync.py`.
+Run `python3 tools/escbus/test_fc.py` for the actual C++ codec, safety, scheduling,
+session, provisioning and divider tests with address/undefined-behavior sanitizers.
+Run the mirrored contract check from the original checkout with
+`python3 tools/escbus/check_sync.py`.
 Reconfigure after hwdef edits, then build with the repo-local virtualenv.
 Software tests and successful builds do not establish physical bus timing,
 actual baud rate, ESC reception, motor operation or electrical compatibility.

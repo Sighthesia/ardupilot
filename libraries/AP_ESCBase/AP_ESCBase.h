@@ -32,11 +32,19 @@ public:
                                 const ESCBus::UpdateRequestContext &context);
     bool request_transfer(const ESCBus::TransferRequest &request,
                           const ESCBus::UpdateRequestContext &context);
+    // PROV_DISCOVER/PROV_IDENTIFY/PROV_ASSIGN.  One bounded round, mutually
+    // exclusive with an update session, admitted only while disarmed with the
+    // safety switch not engaged and no emergency stop.  The round holds every
+    // output at zero and pauses the 1 kHz CTRL cadence, and reports each
+    // answering node back to the same owner and GCS link.
+    bool request_provisioning(const ESCBus::ProvisionRequest &request,
+                              const ESCBus::UpdateRequestContext &context);
 
 private:
     void thread();
     void receive(const ESCBus::Snapshot &snapshot, uint32_t now);
     void send_pending_replies();
+    void forward_results(ESCBus::UpdateResultQueue &results);
     void queue_reply(const ESCBus::UpdateResult &result,
                      const ESCBus::UpdateRequestContext &context);
     bool permitted() const;
@@ -54,6 +62,7 @@ private:
     ESCBus::Safety _safety;
     ESCBus::ReplyWindow _reply;
     ESCBus::UpdateSession _session;
+    ESCBus::ProvisioningSession _provisioning;
     ESCBus::UpdateReplyQueue _replies;
     ESCBus::UpdateRequestContext _reply_context;
     bool _attempted = false;

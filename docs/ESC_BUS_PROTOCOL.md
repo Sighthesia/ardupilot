@@ -224,6 +224,11 @@ B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并
 | `0x0F` | MAINT_ABORT | 飞控 → 单节点 | 0 |
 | `0x10` | MAINT_EXIT | 飞控 → 单节点 | 0 |
 | `0x11` | MAINT_ACK | 电调 → 飞控 | 14 |
+| `0x12` | PROV_DISCOVER | 飞控 → 广播 | 4 |
+| `0x13` | PROV_ANNOUNCE | 电调 → 飞控 | 10 |
+| `0x14` | PROV_IDENTIFY | 飞控 → 广播 | 9 |
+| `0x15` | PROV_ASSIGN | 飞控 → 广播 | 9 |
+| `0x16` | PROV_ACK | 电调 → 飞控 | 11 |
 
 未定义类型：**静默丢弃**，不回错误帧。
 
@@ -235,13 +240,17 @@ B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并
 嵌套用例仍然成立。维护帧与紧凑帧在同一条字节流上如何分派属于运行期集成
 问题，是 §6.4.7 列出的阻塞项，本节不声称已证明。
 
+`0x12..0x16` 是节点配发通道（§6.5）。它不携带油门，也不是维护应答：
+`DISCOVER` 到不了 CTRL 解码器，`ANNOUNCE`/`ACK` 也不会被当成 `MAINT_ACK`。
+
 ### 3.3 地址
 
 | 值 | 含义 |
 |---|---|
 | `0x0` | 飞控 |
 | `0x1..0x6` | 电调节点 |
-| `0xF` | 广播（仅 CTRL / NODE_CMD 允许） |
+| `0xE` | 未配发节点的源地址（不是可寻址节点，见 §6.5.1）|
+| `0xF` | 广播（仅 CTRL / NODE_CMD / PROV 请求允许）|
 
 接收规则（两侧通用，顺序不可换）：
 
@@ -249,6 +258,9 @@ B ; D10.1 ESC1.1 ESC2.1 ESC3.1 R30.2 R42.2 U1.74         <- 电调 TX，6 路并
 2. `dst == 0x0F` → 处理（但 TEL 永不广播，收到即丢弃）
 3. `dst == 本机地址` → 处理
 4. 其它 → 丢弃，**且不得驱动 TX 线**
+
+未配发节点（`local_node == 0`）的第 1/3 条按 §6.5.1 改写：只接受 `src=0x0`
+的广播，丢弃一切单播，并把 `src=0x0E` 当作自身回环。
 
 ---
 
@@ -1004,6 +1016,149 @@ v2 GCS 接口拒绝 `EXIT`。持久化和启动恢复仍待验证。
   “编程后回读失败即状态未知”已由宿主测试固定，但 C251 目标上的实际 flash
   行为仍属于后续验证。
 
+---
+
+## 6.5 节点配发通道（PROV）
+
+这一节定义**单镜像**之后节点地址怎么来。以前节点地址是编译期常量
+（`ESC_BUS_NODE_ADDRESS`），每个地址一份镜像；现在 Bootloader 与 BootApp
+各只有**一份**镜像，地址存在电调的 flash 记录里：
+
+```
+0x00FFFA00..0x00FFFC00   512 字节页，只放一条 16 字节记录
+```
+
+记录格式（小端，CRC32/ISO-HDLC 覆盖 `[0..11]`）：
+
+| 偏移 | 长度 | 字段 | 值 |
+|---|---|---|---|
+| 0 | 4 | `magic` | `0x4E435345`，线上字节 `45 53 43 4E`（`"ESCN"`）|
+| 4 | 2 | `version` | `1`，线上字节 `01 00` |
+| 6 | 1 | `node_id` | `1..6` |
+| 7 | 1 | `flags` | `0` |
+| 8 | 4 | `reserved` | `0` |
+| 12 | 4 | `crc32` | `[0..11]` 的 CRC32/ISO-HDLC |
+
+空页（全 `0xFF`）、CRC 不符、magic/version/reserved 不符、`node_id` 不在
+`1..6`，**一律解成 `local_node = 0`**（未配发）。`0` 是一个状态而不是错误。
+
+### 6.5.1 未配发节点的行为（fail-closed）
+
+| 规则 | 内容 |
+|---|---|
+| 地址 | 发帧时用 `0x0E` 作为 `src`；它不是一个可寻址的节点，飞控永不向它单播 |
+| 收帧 | 只接受飞控发的**广播**（`src=0x00`、`dst=0x0F`）；丢弃一切单播；丢弃 `src=0x0E` 的自身回环。接收端用 `ESCBUS_SELF_UNASSIGNED`（`0xFF`）而不是 `0` 表达“我没有地址”，因为 `0` 是飞控自己的地址，飞控侧接收必须继续收 `dst=0` 的帧 |
+| 维护通道 | 单播 `MAINT_*` 一律不应答：没有地址就没有“发给本机”的单播帧 |
+| Bootloader | **永不启动应用**，无论 manifest 是否已提交；一直停在 Bootloader 等配发 |
+| BootApp | **永不接受 CTRL**、永不解锁/起转、永不回 TEL；每个 tick 强制 `allOff()` + `DRV_ENABLE=0` |
+
+### 6.5.2 帧（`0x12..0x16`）
+
+三条请求都是飞控→广播；`ANNOUNCE` 与 `ACK` 是节点→飞控。所有多字节字段小端，
+`LEN` 必须等于下表的值，否则整帧丢弃。
+
+| TYPE | 名称 | 方向 | 载荷长度 |
+|---|---|---|---|
+| `0x12` | PROV_DISCOVER | 飞控 → 广播 | 4 |
+| `0x13` | PROV_ANNOUNCE | 节点 → 飞控 | 10 |
+| `0x14` | PROV_IDENTIFY | 飞控 → 广播 | 9 |
+| `0x15` | PROV_ASSIGN | 飞控 → 广播 | 9 |
+| `0x16` | PROV_ACK | 节点 → 飞控 | 11 |
+
+**PROV_DISCOVER（`0x12`，4 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 2 | `seed` | 槽位哈希的种子，飞控每次发现换一个 |
+| 2 | 1 | `slot_count` | `1..32` |
+| 3 | 1 | `slot_ms` | `1..20`，每槽毫秒数 |
+
+**PROV_ANNOUNCE（`0x13`，10 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 7 | `uid[7]` | `CHIPID0..6`，全 0 非法 |
+| 7 | 1 | `current_node` | `0`（未配发）或 `1..6` |
+| 8 | 1 | `mode` | `1`=Bootloader，`2`=BootApp；其他值非法 |
+| 9 | 1 | `rsv` | `0` |
+
+**PROV_IDENTIFY（`0x14`，9 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 7 | `uid[7]` | 目标 `CHIPID0..6`，全 0 非法 |
+| 7 | 1 | `duration_100ms` | `1..50`（100 ms .. 5 s）|
+| 8 | 1 | `rsv` | `0` |
+
+**PROV_ASSIGN（`0x15`，9 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 7 | `uid[7]` | 目标 `CHIPID0..6`，全 0 非法 |
+| 7 | 1 | `new_node` | `1..6` |
+| 8 | 1 | `rsv` | `0` |
+
+**PROV_ACK（`0x16`，11 字节）**
+
+| 偏移 | 长度 | 字段 | 含义 |
+|---|---|---|---|
+| 0 | 1 | `request` | 被应答的请求 TYPE：`0x14` 或 `0x15`（`DISCOVER` 的答案是 `ANNOUNCE`）|
+| 1 | 1 | `status` | 见下表 |
+| 2 | 1 | `request_seq` | 被应答请求帧的 `SEQ`，原样回显 |
+| 3 | 7 | `uid[7]` | 应答节点的 UID，全 0 非法 |
+| 10 | 1 | `assigned_node` | `0`（未改变）或 `1..6`（`ASSIGN` 成功后的新地址）|
+
+`status`：
+
+| 值 | 名称 | 含义 |
+|---|---|---|
+| 0 | `PROV_OK` | 已执行 |
+| 1 | `PROV_ERR_ARG` | 参数非法 |
+| 2 | `PROV_ERR_STATE` | 当前状态不允许（例如已解锁/运行中）|
+| 3 | `PROV_ERR_FLASH` | 写 `0xFFFA00` 或回读失败 |
+
+### 6.5.3 槽位（同时回答的节点如何错开）
+
+一次 `DISCOVER` 会让同一根总线上的所有节点同时回答。错开规则只依赖节点自己
+的数据，所以重发同一条 `DISCOVER` 得到同一顺序：
+
+```
+buf[0..6] = uid[0..6]
+buf[7]    = seed & 0xFF
+buf[8]    = seed >> 8
+slot      = crc16_ccitt_false(buf, 9) % slot_count
+delay_us  = slot * slot_ms * 1000 + 1000
+```
+
+`slot_count` 为 `0` 时 `slot` 定义为 `0`，但解码器已经拒掉了这种请求。最大延迟
+`32 * 20 * 1000 + 1000 = 641000 us`，在 `uint32` 内。
+
+### 6.5.4 节点侧处理规则
+
+| 请求 | Bootloader（`mode=1`）| BootApp（`mode=2`）|
+|---|---|---|
+| `PROV_DISCOVER` | 算槽位，`delay_us` 之后发 `PROV_ANNOUNCE`（`mode=1`）| 同左，`mode=2` |
+| `PROV_IDENTIFY` | UID 匹配则回 `PROV_ACK(OK)` 并让 P4.1 以 10 Hz 快闪 `duration_100ms * 100 ms`；UID 不匹配则静默 | 已 disarm 且未运行时同左；已解锁/运行中回 `PROV_ACK(ERR_STATE)` |
+| `PROV_ASSIGN` | UID 匹配则先强制输出安全，再写 `0xFFFA00` 并回读，成功后更新本机地址、重新初始化维护适配器，再回 `PROV_ACK(OK, assigned_node=new_node)`；写失败回 `PROV_ERR_FLASH` | 已 disarm 且 `running == 0` 时同左；已解锁/运行中回 `PROV_ACK(ERR_STATE)` |
+
+`ASSIGN` 的 `PROV_ACK` 在更新本机地址**之后**才编码，所以 `src` 已经是新地址，
+`assigned_node` 也是新地址：飞控从这一帧就能知道该往哪里发下一条单播。
+
+`IDENTIFY` 与 `ASSIGN` 都要求 `uid` 与 `CHIPID0..6` 逐字节相同。全 0 UID
+（读不到 CHIPID 的芯片）拒绝一切配发。
+
+### 6.5.5 本节**不**证明的事
+
+- **写 `0xFFFA00` 的物理行为没有上机证明。** 页擦除、编程、回读在宿主测试里
+  只有编解码/范围策略，C251 侧的 IAP 序列需要台架验证（掉电、耐久、保持）。
+- **10 Hz 闪灯未标定。** 时长按主环微秒时钟累计；`duration_100ms * 100 ms`
+  是软件上界，不是测量值。
+- **多节点同时 `DISCOVER` 未实测。** 槽位算法只保证“同一 seed 下顺序稳定”，
+  不保证总线仲裁行为，也不保证 `slot_count` 小于节点数时不冲突（冲突意味着
+  两帧重叠，由 CRC 拒掉，代价是重试）。
+- **BootApp 侧闪灯是尽力而为。** P4.1 同时被应用自己的心跳占用，`IDENTIFY`
+  期间只能每个 tick 重新写一次，不能独占该引脚。
+
 ## 7. 错误处理
 
 ### 7.1 接收方（两侧通用）
@@ -1409,6 +1564,47 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 
 Synthetic image: origin 0x00FF3800, length 17110, CRC32 0xB41F7461, generation 7.
 
+
+---
+
+配发通道的权威字节。同样 8-O-1、22.0 µs/字节，`check_sync.py` 断言文档与
+`gen_vectors.py` 逐字节一致。夹具 UID 与维护语料相同（`11 22 33 44 55 66 77`），
+seed `0x1234`，`slot_count=6`，`slot_ms=3`。
+
+### 10.10 节点配发帧语料
+| frame | bytes | len | wire time |
+|---|---|---|---|
+| PROV_DISCOVER seed 0x1234, 6 slots x 3 ms | `B5 EB 52 0F 70 04 34 12 06 03 62 51` | 12 | 264 us |
+| PROV_ANNOUNCE unassigned, Bootloader | `B5 EB 53 E0 71 0A 11 22 33 44 55 66 77 00 01 00 41 0F` | 18 | 396 us |
+| PROV_ANNOUNCE node 3, BootApp | `B5 EB 53 30 72 0A 11 22 33 44 55 66 77 03 02 00 B1 57` | 18 | 396 us |
+| PROV_IDENTIFY uid, 5 x 100 ms | `B5 EB 54 0F 73 09 11 22 33 44 55 66 77 05 00 DF AE` | 17 | 374 us |
+| PROV_ASSIGN uid -> node 4 | `B5 EB 55 0F 74 09 11 22 33 44 55 66 77 04 00 80 41` | 17 | 374 us |
+| PROV_ACK identify ok | `B5 EB 56 E0 75 0B 14 00 73 11 22 33 44 55 66 77 00 DC 3E` | 19 | 418 us |
+| PROV_ACK assign ok -> node 4 | `B5 EB 56 40 76 0B 15 00 74 11 22 33 44 55 66 77 04 F0 4C` | 19 | 418 us |
+| PROV_ACK assign refused (armed) | `B5 EB 56 40 77 0B 15 02 74 11 22 33 44 55 66 77 00 2B 21` | 19 | 418 us |
+
+### 10.11 节点配发帧字段校验
+
+| frame | type | src | dst | seq | fields |
+|---|---|---|---|---|---|
+| PROV_DISCOVER seed 0x1234, 6 slots x 3 ms | `0x12` | `0x0` | `0xF` | `0x70` | seed=0x1234, slot_count=6, slot_ms=3 |
+| PROV_ANNOUNCE unassigned, Bootloader | `0x13` | `0xE` | `0x0` | `0x71` | uid=11 22 33 44 55 66 77, current_node=0x00, mode=0x01 |
+| PROV_ANNOUNCE node 3, BootApp | `0x13` | `0x3` | `0x0` | `0x72` | uid=11 22 33 44 55 66 77, current_node=0x03, mode=0x02 |
+| PROV_IDENTIFY uid, 5 x 100 ms | `0x14` | `0x0` | `0xF` | `0x73` | uid=11 22 33 44 55 66 77, duration_100ms=5 |
+| PROV_ASSIGN uid -> node 4 | `0x15` | `0x0` | `0xF` | `0x74` | uid=11 22 33 44 55 66 77, new_node=0x04 |
+| PROV_ACK identify ok | `0x16` | `0xE` | `0x0` | `0x75` | uid=11 22 33 44 55 66 77, request=0x14, status=0x00, request_seq=0x73, assigned_node=0x00 |
+| PROV_ACK assign ok -> node 4 | `0x16` | `0x4` | `0x0` | `0x76` | uid=11 22 33 44 55 66 77, request=0x15, status=0x00, request_seq=0x74, assigned_node=0x04 |
+| PROV_ACK assign refused (armed) | `0x16` | `0x4` | `0x0` | `0x77` | uid=11 22 33 44 55 66 77, request=0x15, status=0x02, request_seq=0x74, assigned_node=0x00 |
+
+### 10.12 槽位哈希（§6.5）
+
+| uid | seed | slot_count | slot_ms | slot | announce delay |
+|---|---|---|---|---|---|
+| `11 22 33 44 55 66 77` | `0x1234` | 6 | 3 | 3 | 10000 us |
+| `11 22 33 44 55 66 77` | `0x1234` | 1 | 20 | 0 | 1000 us |
+| `11 22 33 44 55 66 77` | `0x1234` | 32 | 1 | 11 | 12000 us |
+
+
 ---
 
 ## 11. 两侧实现清单
@@ -1467,11 +1663,13 @@ Synthetic image: origin 0x00FF3800, length 17110, CRC32 0xB41F7461, generation 7
 
 ```
 firmware/Inc/escbus.h      协议常量、接收状态机结构、解码接口
-firmware/Src/escbus.c      接收状态机 + CRC16 + CTRL 解码（无硬件依赖）
+firmware/Src/escbus.c      接收状态机 + CRC16 + CTRL 解码 + MAINT/PROV 编解码（无硬件依赖）
 firmware/Inc/escbus_tx.h   TEL 结构、status/state 常量、发送接口
 firmware/Src/escbus_tx.c   TEL 编码 + 分段发送时序（无硬件依赖）
 firmware/Inc/escbus_app.h  硬件侧接口
 firmware/Src/escbus_app.c  UART 取字节、填遥测快照、驱动 newinput/armed/超时
+firmware/Inc/esc_node_config.h  节点身份页 [0xFFFA00,0xFFFC00) 的 16 字节记录
+firmware/Src/esc_node_config.c  记录编解码（宿主可测）+ C251 单页 IAP
 ```
 
 分成三层的理由：`escbus.c` 和 `escbus_tx.c` 都不引用 AM32 的任何全局变量，
@@ -1481,6 +1679,12 @@ firmware/Src/escbus_app.c  UART 取字节、填遥测快照、驱动 newinput/ar
 `escbus_tx.c` 把时序逻辑（`escbus_tx_next()`，纯函数）与硬件写
 （`escbus_tx_tick()`，五行：查 TI、清 TI、写 SBUF）分开，这样分段发送的
 状态迁移能被测试覆盖，不需要在 gcc 里伪造 `SBUF`/`TI`。
+
+`esc_node_config.c` 同样一分为二：记录编解码与页范围策略在宿主上编译并
+测试，只有擦除/编程/回读那一半是 C251 专有。节点侧策略不在协议层：
+Bootloader 在 `firmware/Bootloader/Src/bootloader_runtime.c`，BootApp 在
+`firmware/BootApp/Src/bootapp_runtime_maint.c`，两者都把硬件动作作为注入
+回调，所以 `PROV_*` 的判定逻辑本身也跑在宿主测试里。
 
 #### 关闭时零占用
 

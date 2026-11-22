@@ -1326,7 +1326,7 @@ int main()
         changed[2] = 0;
         CHECK(!decode_update_result(changed, sizeof(changed), parsed));
         memcpy(changed, data, sizeof(changed));
-        changed[2] = 8;
+        changed[2] = 11;   // one past PROV_ASSIGN: no such command
         CHECK(!decode_update_result(changed, sizeof(changed), parsed));
         memcpy(changed, data, sizeof(changed));
         changed[3] = 0;

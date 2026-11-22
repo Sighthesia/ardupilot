@@ -87,6 +87,22 @@ static ESCBus::UpdateResult rejected_transfer_result(const ESCBus::TransferReque
     return result;
 }
 
+static ESCBus::UpdateResult rejected_provision_result(const ESCBus::ProvisionRequest &request,
+                                                       uint32_t owner)
+{
+    ESCBus::UpdateResult result;
+    result.owner = owner;
+    result.command = uint8_t(request.command);
+    result.node = 0;
+    memcpy(result.uid, request.uid, sizeof(result.uid));
+    result.status = ESCBus::UpdateResultStatus::REJECTED;
+    result.length =
+        request.command == ESCBus::UpdateCommand::PROV_DISCOVER ? request.seed :
+        (request.command == ESCBus::UpdateCommand::PROV_IDENTIFY ? request.duration_100ms :
+         request.node);
+    return result;
+}
+
 bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
                                         const ESCBus::UpdateRequestContext &context)
 {
@@ -108,7 +124,10 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         const bool disarmed = !hal.util->get_soft_armed();
         const bool safety_switch_not_engaged = this->safety_switch_not_engaged();
         const bool emergency_stop = SRV_Channels::get_emergency_stop();
-        accepted = _session.begin(admission, disarmed, safety_switch_not_engaged,
+        // A provisioning round owns the same UART and the same output
+        // inhibition, so an update session may not be admitted beside it.
+        accepted = ESCBus::update_admission_allowed(_session, _provisioning) &&
+                   _session.begin(admission, disarmed, safety_switch_not_engaged,
                                   emergency_stop, now_ms);
         if (accepted) {
             _reply_context = context;
@@ -127,6 +146,11 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         // Version 2 refuses EXIT until an all-node recovery sequence is
         // proven.  The parser already withholds it; keep the API fail-closed
         // without disturbing a live session if a caller constructs it.
+        accepted = false;
+        break;
+    default:
+        // Provisioning commands never take the session path; they are admitted
+        // by request_provisioning().
         accepted = false;
         break;
     }
@@ -170,25 +194,60 @@ void AP_ESCBase::queue_reply(const ESCBus::UpdateResult &result,
     _replies.push(reply);
 }
 
-void AP_ESCBase::send_pending_replies()
+bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
+                                      const ESCBus::UpdateRequestContext &context)
+{
+    if (context.owner == 0) {
+        return false;
+    }
+
+    const uint32_t now_ms = AP_HAL::millis();
+    WITH_SEMAPHORE(_sem);
+    const bool accepted = _provisioning.begin(context, request,
+                                              !hal.util->get_soft_armed(),
+                                              safety_switch_not_engaged(),
+                                              SRV_Channels::get_emergency_stop(),
+                                              ESCBus::update_admission_allowed(_session, _provisioning),
+                                              now_ms);
+    if (accepted) {
+        _reply_context = context;
+        // A provisioning round is an output inhibition even before the first
+        // frame leaves the UART: the nodes being addressed are told to ignore
+        // CTRL, so a live throttle stream must not be waiting to be sent.
+        _snapshot.permitted = false;
+        memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
+        _suppress_push = true;
+    } else {
+        queue_reply(rejected_provision_result(request, context.owner), context);
+    }
+    return accepted;
+}
+
+void AP_ESCBase::forward_results(ESCBus::UpdateResultQueue &results)
 {
     // Move session results into the outbound queue under the session lock.
     // A result is only ever delivered to the owner that admitted it; a
     // mismatch is a programming error, not something to leak to another GCS.
+    ESCBus::UpdateResult result;
+    while (results.pop(result)) {
+        if (result.owner == 0 || result.owner != _reply_context.owner) {
+            continue;
+        }
+        ESCBus::UpdateReply reply;
+        reply.result = result;
+        reply.channel = _reply_context.channel;
+        reply.device = _reply_context.device;
+        WITH_SEMAPHORE(_reply_sem);
+        _replies.push(reply);
+    }
+}
+
+void AP_ESCBase::send_pending_replies()
+{
     {
         WITH_SEMAPHORE(_sem);
-        ESCBus::UpdateResult result;
-        while (_session.pop_result(result)) {
-            if (result.owner == 0 || result.owner != _reply_context.owner) {
-                continue;
-            }
-            ESCBus::UpdateReply reply;
-            reply.result = result;
-            reply.channel = _reply_context.channel;
-            reply.device = _reply_context.device;
-            WITH_SEMAPHORE(_reply_sem);
-            _replies.push(reply);
-        }
+        forward_results(_session.results());
+        forward_results(_provisioning.results());
     }
 
     // Send outside the session lock.  Keep a result queued when MAVLink has
@@ -254,7 +313,10 @@ void AP_ESCBase::update()
         _session.tick(now_ms, !hal.util->get_soft_armed(),
                       safety_switch_not_engaged(),
                       SRV_Channels::get_emergency_stop());
-        session_blocked = _session.output_blocked();
+        _provisioning.tick(now_ms, !hal.util->get_soft_armed(),
+                           safety_switch_not_engaged(),
+                           SRV_Channels::get_emergency_stop());
+        session_blocked = _session.output_blocked() || _provisioning.active();
     }
 
     if (!_attempted) {
@@ -356,6 +418,9 @@ void AP_ESCBase::thread()
             _session.tick(now_ms, !hal.util->get_soft_armed(),
                           safety_switch_not_engaged(),
                           SRV_Channels::get_emergency_stop());
+            _provisioning.tick(now_ms, !hal.util->get_soft_armed(),
+                               safety_switch_not_engaged(),
+                               SRV_Channels::get_emergency_stop());
         }
         if (cadence.due(now)) {
             if (_reply.node) {
@@ -365,11 +430,14 @@ void AP_ESCBase::thread()
 
             bool sent_maintenance = false;
             if (!_uart->tx_pending() && _uart->txspace() >= ESCBus::MAX_FRAME) {
-                ESCBus::UpdateSession::OutFrame out;
+                ESCBus::MaintenanceFrame out;
                 bool have_maintenance = false;
                 {
                     WITH_SEMAPHORE(_sem);
-                    have_maintenance = _session.next_frame(now_ms, out);
+                    // Both sessions are mutually exclusive, so at most one of
+                    // these can produce a frame.
+                    have_maintenance = _provisioning.next_frame(now_ms, out) ||
+                                       _session.next_frame(now_ms, out);
                 }
                 if (have_maintenance) {
                     if (_uart->write(out.bytes, out.len) == out.len) {
@@ -380,6 +448,7 @@ void AP_ESCBase::thread()
                         // A partial packet is not repaired by queueing stale bytes.
                         _parser.reset();
                         WITH_SEMAPHORE(_sem);
+                        _provisioning.send_failed();
                         _session.send_failed(now_ms);
                     }
                 }
@@ -388,7 +457,10 @@ void AP_ESCBase::thread()
             bool normal_frame_allowed = false;
             {
                 WITH_SEMAPHORE(_sem);
-                normal_frame_allowed = _session.normal_frame_allowed();
+                // A provisioning round pauses the CTRL cadence: the node being
+                // addressed is in provisioning mode and must not see throttle.
+                normal_frame_allowed = _session.normal_frame_allowed() &&
+                                       !_provisioning.active();
             }
             if (!sent_maintenance && normal_frame_allowed &&
                 !_uart->tx_pending() && _uart->txspace() >= 16) {
@@ -437,6 +509,11 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
         if (frame.type == ESCBus::MAINT_ACK) {
             WITH_SEMAPHORE(_sem);
             _session.consume(frame, AP_HAL::millis());
+            continue;
+        }
+        if (frame.type == ESCBus::PROV_ANNOUNCE || frame.type == ESCBus::PROV_ACK) {
+            WITH_SEMAPHORE(_sem);
+            _provisioning.consume(frame, AP_HAL::millis());
             continue;
         }
         if (!_reply.accept(frame, now)) {

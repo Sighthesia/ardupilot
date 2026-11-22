@@ -10,6 +10,11 @@
  * ERASE/DATA/VERIFY/RUN transfer below drives the same session and is reachable
  * from the production SERIAL_CONTROL request parser only through the versioned
  * bounded envelope; it performs no flash operation itself.
+ *
+ * The provisioning session at the end of this file is the second maintenance
+ * consumer of the same UART.  It is mutually exclusive with an update session
+ * (see update_admission_allowed) and is likewise reachable only through the
+ * bounded version 2 request envelope.
  */
 #pragma once
 
@@ -46,10 +51,24 @@ struct UpdateRequestContext {
 // recovery sequence is proven.
 constexpr uint8_t UPDATE_SESSION_REQUEST_LEN = 11;
 
+// Provisioning passthrough (docs/ESC_BUS_PROTOCOL.md §6.5).  The same 0x02E1
+// header, but the body is a broadcast request instead of a node/UID pair:
+// PROV_DISCOVER names a seed and slot timing, PROV_IDENTIFY/PROV_ASSIGN name
+// one UID.  These two layouts are shorter than every update envelope, so the
+// transport gate below admits them by exact length rather than by widening the
+// accepted range.
+constexpr uint8_t PROV_DISCOVER_REQUEST_LEN = 7;   // word(2), command, seed(2), slot_count, slot_ms
+constexpr uint8_t PROV_TARGET_REQUEST_LEN = 12;    // word(2), command, uid[7], value, reserved
+
 enum class UpdateCommand : uint8_t {
     BEGIN = 1,
     ABORT = 2,
     EXIT = 3,
+    // Single-shot provisioning passthrough, not part of a session: each one is
+    // a bounded round that holds the outputs at zero and returns to idle.
+    PROV_DISCOVER = 8,
+    PROV_IDENTIFY = 9,
+    PROV_ASSIGN = 10,
 };
 
 struct UpdateRequest {
@@ -217,8 +236,107 @@ inline bool parse_transfer_request(const uint8_t *data, uint8_t len, TransferReq
 inline bool valid_update_transport(uint8_t flags, uint32_t baudrate,
                                    uint16_t timeout, uint8_t count)
 {
-    return flags == 0 && baudrate == 0 && timeout == 0 &&
-           count >= UPDATE_TRANSFER_MIN_LEN && count <= UPDATE_TRANSFER_MAX_LEN;
+    if (flags != 0 || baudrate != 0 || timeout != 0) {
+        return false;
+    }
+    if (count == PROV_DISCOVER_REQUEST_LEN) {
+        return true;
+    }
+    return count >= UPDATE_TRANSFER_MIN_LEN && count <= UPDATE_TRANSFER_MAX_LEN;
+}
+
+// GCS command number -> wire TYPE.  These are two different number spaces on
+// purpose: the SERIAL_CONTROL envelope is versioned on its own, the frame TYPE
+// range is tied to the protocol.  Comparing the two directly would make every
+// PROV_ACK look foreign.
+inline uint8_t provision_wire_type(UpdateCommand command)
+{
+    switch (command) {
+    case UpdateCommand::PROV_DISCOVER:
+        return PROV_DISCOVER;
+    case UpdateCommand::PROV_IDENTIFY:
+        return PROV_IDENTIFY;
+    case UpdateCommand::PROV_ASSIGN:
+        return PROV_ASSIGN;
+    default:
+        return 0;
+    }
+}
+
+// Version 2 provisioning request.  Each command has one fixed body, so a
+// packet can never be reinterpreted: DISCOVER carries a seed and slot timing,
+// IDENTIFY carries a duration, ASSIGN carries the address to store.
+struct ProvisionRequest {
+    UpdateCommand command = UpdateCommand::PROV_DISCOVER;
+    uint16_t seed = 0;          // DISCOVER: the round's slot seed
+    uint8_t slot_count = 0;     // DISCOVER: 1..32
+    uint8_t slot_ms = 0;        // DISCOVER: 1..20
+    uint8_t uid[7] {};          // IDENTIFY/ASSIGN: exact target UID, nonzero
+    uint8_t duration_100ms = 0; // IDENTIFY: 1..50
+    uint8_t node = 0;           // ASSIGN: new address 1..6
+};
+
+inline bool provision_request_valid(const ProvisionRequest &request)
+{
+    switch (request.command) {
+    case UpdateCommand::PROV_DISCOVER:
+        return prov_slot_count_valid(request.slot_count) &&
+               prov_slot_ms_valid(request.slot_ms);
+    case UpdateCommand::PROV_IDENTIFY:
+        return prov_uid_valid(request.uid) && prov_duration_valid(request.duration_100ms);
+    case UpdateCommand::PROV_ASSIGN:
+        return prov_uid_valid(request.uid) && maint_node_valid(request.node);
+    default:
+        return false;
+    }
+}
+
+// Strict decoder.  A reserved byte that is not zero, an out-of-range slot
+// count/duration/address or a zero UID refuses the packet before any frame is
+// emitted; nothing is clamped into range.
+inline bool parse_provision_request(const uint8_t *data, uint8_t len, ProvisionRequest &out)
+{
+    if (data == nullptr || len < 3 || le16(data) != UPDATE_TRANSFER_WORD) {
+        return false;
+    }
+
+    ProvisionRequest request;
+    switch (UpdateCommand(data[2])) {
+    case UpdateCommand::PROV_DISCOVER: {
+        if (len != PROV_DISCOVER_REQUEST_LEN) {
+            return false;
+        }
+        request.command = UpdateCommand::PROV_DISCOVER;
+        request.seed = le16(data + 3);
+        request.slot_count = data[5];
+        request.slot_ms = data[6];
+        break;
+    }
+    case UpdateCommand::PROV_IDENTIFY:
+    case UpdateCommand::PROV_ASSIGN: {
+        if (len != PROV_TARGET_REQUEST_LEN || data[11] != 0) {
+            return false;
+        }
+        uint8_t uid[7] {};
+        memcpy(uid, data + 3, sizeof(uid));
+        request.command = UpdateCommand(data[2]);
+        memcpy(request.uid, uid, sizeof(uid));
+        if (request.command == UpdateCommand::PROV_IDENTIFY) {
+            request.duration_100ms = data[10];
+        } else {
+            request.node = data[10];
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+
+    if (!provision_request_valid(request)) {
+        return false;
+    }
+    out = request;
+    return true;
 }
 
 // Host-facing result for one bounded maintenance request.  A result is an
@@ -226,7 +344,10 @@ inline bool valid_update_transport(uint8_t flags, uint32_t baudrate,
 // offered to the wire, never that flash changed.  COMPLETED is emitted only
 // for the terminal durable ACK defined by the protocol: ACCEPTED for
 // ERASE/DATA, VERIFIED for VERIFY and COMMITTED for RUN.  FAILED, TIMEOUT and
-// ABORTED are terminal, and the request is never replayed.
+// ABORTED are terminal, and the request is never replayed.  For provisioning,
+// COMPLETED means the round itself ended (an assignment acknowledged with
+// PROV_OK, or discovery's listen window closed) and DISCOVERED is an
+// intermediate event, not a completion.
 enum class UpdateResultStatus : uint8_t {
     QUEUED = 0,
     COMPLETED = 1,
@@ -234,6 +355,9 @@ enum class UpdateResultStatus : uint8_t {
     FAILED = 3,
     TIMEOUT = 4,
     ABORTED = 5,
+    // Provisioning only: one node answered PROV_DISCOVER.  It is an event, not
+    // a completion; the round still ends with COMPLETED or a failure.
+    DISCOVERED = 6,
 };
 
 struct UpdateResult {
@@ -318,19 +442,32 @@ inline bool decode_update_result(const uint8_t *data, uint8_t len, UpdateResult 
         le16(data) != UPDATE_RESULT_WORD) {
         return false;
     }
-    if (data[2] < uint8_t(UpdateCommand::BEGIN) ||
-        data[2] > uint8_t(TransferCommand::RUN)) {
+    const uint8_t command = data[2];
+    const bool provision = command == uint8_t(UpdateCommand::PROV_DISCOVER) ||
+                           command == uint8_t(UpdateCommand::PROV_IDENTIFY) ||
+                           command == uint8_t(UpdateCommand::PROV_ASSIGN);
+    if (!provision &&
+        (command < uint8_t(UpdateCommand::BEGIN) || command > uint8_t(TransferCommand::RUN))) {
         return false;
     }
-    if (!maint_node_valid(data[3]) || maint_uid_is_zero(data + 4)) {
+    // A provisioning result may name no node (an unassigned announcer) and
+    // DISCOVER carries no UID at all; an update result always names both.
+    if (provision ? !prov_node_valid(data[3]) : !maint_node_valid(data[3])) {
+        return false;
+    }
+    if (!provision && maint_uid_is_zero(data + 4)) {
         return false;
     }
     const uint8_t status = data[11];
-    if (status > uint8_t(UpdateResultStatus::ABORTED)) {
+    if (status > uint8_t(UpdateResultStatus::DISCOVERED)) {
+        return false;
+    }
+    if (status == uint8_t(UpdateResultStatus::DISCOVERED) &&
+        command != uint8_t(UpdateCommand::PROV_DISCOVER)) {
         return false;
     }
     out.owner = 0;
-    out.command = data[2];
+    out.command = command;
     out.node = data[3];
     memcpy(out.uid, data + 4, 7);
     out.status = UpdateResultStatus(status);
@@ -411,6 +548,17 @@ constexpr uint32_t UPDATE_MAINTENANCE_TIMEOUT_MS = 30000;
 constexpr uint32_t UPDATE_NORMAL_LINK_TIMEOUT_MS = 1000;
 constexpr uint8_t UPDATE_ABORT_ATTEMPTS = 3;
 
+// One outbound maintenance frame: the encoded bytes plus the request identity
+// the reply matcher needs.  Shared by the update and provisioning sessions so
+// the worker has exactly one transmit path.
+struct MaintenanceFrame {
+    uint8_t bytes[MAX_FRAME] {};
+    uint8_t len = 0;
+    uint8_t request = 0;
+    uint8_t node = 0;
+    uint8_t seq = 0;
+};
+
 class UpdateSession {
 public:
     enum class State : uint8_t {
@@ -442,13 +590,7 @@ public:
         uint16_t nonce = 0;
     };
 
-    struct OutFrame {
-        uint8_t bytes[MAX_FRAME] {};
-        uint8_t len = 0;
-        uint8_t request = 0;
-        uint8_t node = 0;
-        uint8_t seq = 0;
-    };
+    using OutFrame = MaintenanceFrame;
 
     // Admission is all-or-nothing.  The source must name one nonzero owner;
     // the gate accepts exactly one source until the explicit exit path
@@ -510,6 +652,7 @@ public:
     // Drain one host-facing result event.  The queue is bounded; a slow
     // consumer loses the oldest event rather than growing without limit.
     bool pop_result(UpdateResult &result) { return _results.pop(result); }
+    UpdateResultQueue &results() { return _results; }
     uint32_t dropped_results() const { return _results.dropped(); }
     // Zero-valued CTRL frames are still needed while waiting for the fresh
     // post-exit link handshake; throttle/output permission remains blocked.
@@ -1353,6 +1496,319 @@ inline uint8_t UpdateSession::next_exit_node() const
         }
     }
     return 0;
+}
+
+// --------------------------------------------------------------------------
+// Provisioning passthrough (docs/ESC_BUS_PROTOCOL.md §6.5).
+//
+// Three broadcast requests, one bounded round each.  The FC relays the request
+// and reports what answered; it never mints an address and never keeps a
+// discovered UID beyond the round.  A round holds the outputs at zero and
+// pauses the 1 kHz CTRL cadence, because a node in provisioning mode is told
+// to ignore CTRL, so a running throttle stream is addressed to nobody.
+// --------------------------------------------------------------------------
+
+constexpr uint32_t PROV_DISCOVER_MAX_WINDOW_MS = 500;
+constexpr uint32_t PROV_DISCOVER_SLACK_MS = 40;
+constexpr uint32_t PROV_IDENTIFY_TIMEOUT_MS = 80;
+constexpr uint32_t PROV_ASSIGN_TIMEOUT_MS = 250;
+// One announce per node: the bus carries at most NODE_COUNT nodes, so a
+// further distinct UID is a wiring or configuration fault and is dropped
+// rather than growing the deduplication table without bound.
+constexpr uint8_t PROV_DISCOVERY_MAX_UID = NODE_COUNT;
+
+class ProvisioningSession {
+public:
+    using OutFrame = MaintenanceFrame;
+
+    enum class State : uint8_t {
+        IDLE,
+        DISCOVERING,   // PROV_DISCOVER sent, listening for PROV_ANNOUNCE
+        WAITING_ACK,   // PROV_IDENTIFY/PROV_ASSIGN sent, waiting for PROV_ACK
+    };
+
+    // Admission is all-or-nothing.  update_session_idle is the caller's
+    // mutual-exclusion sample: an admitted update owns the UART, the outputs
+    // and the GCS reply context, so a round cannot start beside it.
+    bool begin(const UpdateRequestContext &source, const ProvisionRequest &request,
+               bool disarmed, bool safety_switch_not_engaged, bool emergency_stop,
+               bool update_session_idle, uint32_t now_ms);
+
+    // Call periodically with the live safety state.  Any violation ends the
+    // round as ABORTED; the listen window is bounded even when the frame never
+    // reached the UART.
+    void tick(uint32_t now_ms, bool disarmed, bool safety_switch_not_engaged,
+              bool emergency_stop);
+
+    // Fill the round's single request.  The caller must not call this for a
+    // frame it cannot write; on a failed write it must call send_failed().
+    bool next_frame(uint32_t now_ms, OutFrame &out);
+
+    // Offer a decoded frame.  During discovery a duplicate UID is not a second
+    // node; while waiting it must be the ACK for the one request sent.
+    void consume(const Frame &frame, uint32_t now_ms);
+
+    // The UART rejected the request write.  That is a failure, not a retry.
+    void send_failed();
+
+    State state() const { return _state; }
+    bool active() const { return _state != State::IDLE; }
+    uint8_t command() const { return uint8_t(_command); }
+    uint32_t owner() const { return _source.owner; }
+    uint32_t window_ms() const { return _window_ms; }
+    uint8_t discovered() const { return _discovered; }
+    bool pop_result(UpdateResult &result) { return _results.pop(result); }
+    UpdateResultQueue &results() { return _results; }
+    uint32_t dropped_results() const { return _results.dropped(); }
+
+private:
+    static bool elapsed_ms(uint32_t now_ms, uint32_t since_ms, uint32_t timeout_ms)
+    {
+        return uint32_t(now_ms - since_ms) >= timeout_ms;
+    }
+    static uint32_t discover_window_ms(uint8_t slot_count, uint8_t slot_ms)
+    {
+        const uint32_t window = uint32_t(slot_count) * uint32_t(slot_ms) + PROV_DISCOVER_SLACK_MS;
+        return window < PROV_DISCOVER_MAX_WINDOW_MS ? window : PROV_DISCOVER_MAX_WINDOW_MS;
+    }
+    bool uid_seen(const uint8_t uid[7]) const;
+    void push_result(UpdateResultStatus status, uint8_t node, const uint8_t uid[7],
+                     uint16_t sequence, uint8_t esc_status);
+    void finish(UpdateResultStatus status, uint8_t node, uint8_t esc_status);
+
+    State _state = State::IDLE;
+    UpdateRequestContext _source;
+    UpdateCommand _command = UpdateCommand::PROV_DISCOVER;
+    uint8_t _uid[7] {};
+    uint16_t _seed = 0;
+    uint16_t _length = 0;
+    uint8_t _slot_count = 0;
+    uint8_t _slot_ms = 0;
+    uint8_t _duration_100ms = 0;
+    uint8_t _new_node = 0;
+    uint8_t _seq = 0;
+    bool _sent = false;
+    uint32_t _since_ms = 0;
+    uint32_t _window_ms = 0;
+    uint8_t _discovered = 0;
+    uint8_t _seen[PROV_DISCOVERY_MAX_UID][7] {};
+    UpdateResultQueue _results;
+};
+
+inline bool ProvisioningSession::uid_seen(const uint8_t uid[7]) const
+{
+    for (uint8_t i = 0; i < _discovered; i++) {
+        if (memcmp(_seen[i], uid, 7) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void ProvisioningSession::push_result(UpdateResultStatus status, uint8_t node,
+                                             const uint8_t uid[7], uint16_t sequence,
+                                             uint8_t esc_status)
+{
+    UpdateResult result;
+    result.owner = _source.owner;
+    result.command = uint8_t(_command);
+    result.node = node;
+    memcpy(result.uid, uid, sizeof(result.uid));
+    result.status = status;
+    result.sequence = sequence;
+    result.offset = 0;
+    result.length = _length;
+    result.esc_status = esc_status;
+    _results.push(result);
+}
+
+inline void ProvisioningSession::finish(UpdateResultStatus status, uint8_t node,
+                                        uint8_t esc_status)
+{
+    push_result(status, node, _uid, 0, esc_status);
+    _state = State::IDLE;
+    _sent = false;
+}
+
+inline bool ProvisioningSession::begin(const UpdateRequestContext &source,
+                                       const ProvisionRequest &request,
+                                       bool disarmed, bool safety_switch_not_engaged,
+                                       bool emergency_stop, bool update_session_idle,
+                                       uint32_t now_ms)
+{
+    if (_state != State::IDLE || source.owner == 0 || !update_session_idle ||
+        !disarmed || !safety_switch_not_engaged || emergency_stop ||
+        !provision_request_valid(request)) {
+        return false;
+    }
+
+    _source = source;
+    _command = request.command;
+    memset(_uid, 0, sizeof(_uid));
+    _seed = request.seed;
+    _slot_count = request.slot_count;
+    _slot_ms = request.slot_ms;
+    _duration_100ms = request.duration_100ms;
+    _new_node = request.node;
+    _discovered = 0;
+    _sent = false;
+    _since_ms = now_ms;
+    _seq = uint8_t(_seq + 1);
+
+    switch (request.command) {
+    case UpdateCommand::PROV_DISCOVER:
+        // No target UID: the frame asks every node to announce itself.
+        _length = request.seed;
+        _window_ms = discover_window_ms(request.slot_count, request.slot_ms);
+        _state = State::DISCOVERING;
+        break;
+    case UpdateCommand::PROV_IDENTIFY:
+        memcpy(_uid, request.uid, sizeof(_uid));
+        _length = request.duration_100ms;
+        _window_ms = PROV_IDENTIFY_TIMEOUT_MS;
+        _state = State::WAITING_ACK;
+        break;
+    case UpdateCommand::PROV_ASSIGN:
+        memcpy(_uid, request.uid, sizeof(_uid));
+        _length = request.node;
+        _window_ms = PROV_ASSIGN_TIMEOUT_MS;
+        _state = State::WAITING_ACK;
+        break;
+    default:
+        return false;
+    }
+
+    push_result(UpdateResultStatus::QUEUED, 0, _uid, 0, 0xFF);
+    return true;
+}
+
+inline void ProvisioningSession::tick(uint32_t now_ms, bool disarmed,
+                                      bool safety_switch_not_engaged,
+                                      bool emergency_stop)
+{
+    if (_state == State::IDLE) {
+        return;
+    }
+    if (!disarmed || !safety_switch_not_engaged || emergency_stop) {
+        // The outputs may have been driven again; whatever a node is about to
+        // announce must not be reported as a clean round.
+        finish(UpdateResultStatus::ABORTED, 0, 0xFF);
+        return;
+    }
+    if (!elapsed_ms(now_ms, _since_ms, _window_ms)) {
+        return;
+    }
+    finish(_state == State::DISCOVERING ? UpdateResultStatus::COMPLETED
+                                        : UpdateResultStatus::TIMEOUT,
+           0, 0xFF);
+}
+
+inline bool ProvisioningSession::next_frame(uint32_t now_ms, OutFrame &out)
+{
+    if (_state == State::IDLE || _sent) {
+        return false;
+    }
+
+    out = OutFrame {};
+    uint8_t len = 0;
+    switch (_command) {
+    case UpdateCommand::PROV_DISCOVER:
+        len = encode_prov_discover(_seq, _seed, _slot_count, _slot_ms, out.bytes);
+        break;
+    case UpdateCommand::PROV_IDENTIFY:
+        len = encode_prov_identify(_seq, _uid, _duration_100ms, out.bytes);
+        break;
+    case UpdateCommand::PROV_ASSIGN:
+        len = encode_prov_assign(_seq, _uid, _new_node, out.bytes);
+        break;
+    default:
+        break;
+    }
+    if (len == 0) {
+        // A request that cannot be encoded can never be answered; report it
+        // rather than leaving the round open.
+        finish(UpdateResultStatus::FAILED, 0, 0xFF);
+        return false;
+    }
+
+    _sent = true;
+    // The listen window starts when the request is actually on the wire.
+    _since_ms = now_ms;
+    out.len = len;
+    out.request = provision_wire_type(_command);
+    out.node = 0;
+    out.seq = _seq;
+    return true;
+}
+
+inline void ProvisioningSession::consume(const Frame &frame, uint32_t now_ms)
+{
+    if (_state == State::DISCOVERING) {
+        if (frame.type != PROV_ANNOUNCE || elapsed_ms(now_ms, _since_ms, _window_ms)) {
+            return;
+        }
+        ProvAnnounce announce;
+        if (!decode_prov_announce(frame, announce) || uid_seen(announce.uid)) {
+            return;
+        }
+        if (_discovered == PROV_DISCOVERY_MAX_UID) {
+            return;
+        }
+        memcpy(_seen[_discovered], announce.uid, 7);
+        _discovered++;
+        // sequence carries the mode, node the address the node reports (0 while
+        // it is still unassigned), length echoes the round's seed.
+        push_result(UpdateResultStatus::DISCOVERED, announce.current_node, announce.uid,
+                    announce.mode, 0xFF);
+        return;
+    }
+
+    if (_state != State::WAITING_ACK || frame.type != PROV_ACK) {
+        return;
+    }
+    if (elapsed_ms(now_ms, _since_ms, _window_ms)) {
+        // tick() turns a silent round into TIMEOUT; a late ACK is not its answer.
+        return;
+    }
+
+    ProvAck ack;
+    if (!decode_prov_ack(frame, ack)) {
+        return;
+    }
+    if (ack.request != provision_wire_type(_command) || ack.request_seq != _seq ||
+        memcmp(ack.uid, _uid, sizeof(_uid)) != 0) {
+        return;   // stale, duplicate or another UID's reply
+    }
+
+    if (ack.status != PROV_OK) {
+        finish(UpdateResultStatus::FAILED, 0, ack.status);
+        return;
+    }
+    if (_command == UpdateCommand::PROV_IDENTIFY) {
+        // IDENTIFY names no new address: report the answering node when it has
+        // one, and 0 when the node is still unassigned.
+        const uint8_t node = frame.src <= NODE_COUNT ? frame.src : 0;
+        finish(UpdateResultStatus::COMPLETED, node, ack.status);
+        return;
+    }
+    finish(UpdateResultStatus::COMPLETED, ack.assigned_node, ack.status);
+}
+
+inline void ProvisioningSession::send_failed()
+{
+    if (_state == State::IDLE) {
+        return;
+    }
+    finish(UpdateResultStatus::FAILED, 0, 0xFF);
+}
+
+// The two maintenance sessions are mutually exclusive: both drive the same ESC
+// Bus UART, both hold the outputs at zero and both own the GCS reply context.
+// Both ADMISSION paths ask this before touching either session.
+inline bool update_admission_allowed(const UpdateSession &session,
+                                     const ProvisioningSession &provisioning)
+{
+    return session.state() == UpdateSession::State::IDLE && !provisioning.active();
 }
 
 } // namespace ESCBus
