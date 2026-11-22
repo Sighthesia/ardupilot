@@ -38,7 +38,7 @@ any LOCK is emitted. This FC does not downgrade or replay a refused request.
   per-command body:
   - ERASE (23 bytes total): `image_length` (u16), `image_crc32` (u32),
     absolute `image_origin` (u32) and `image_abi` (u16). The FC requires
-    `0x210 <= image_length <= 0xE600`, `image_origin == 0xFF1000` and
+    `0x210 <= image_length <= 0xA600`, `image_origin == 0xFF5000` and
     `image_abi == 1`, and forwards those declared values unchanged.
   - DATA: `sequence` (starts at 1), 24-bit app-relative `offset`,
     `chunk_len` (1..22) and exactly that many data bytes.

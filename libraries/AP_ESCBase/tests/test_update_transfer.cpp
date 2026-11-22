@@ -353,8 +353,8 @@ int main()
         CHECK(UPDATE_TRANSFER_ERASE_LEN == 23);
         CHECK(UPDATE_TRANSFER_MAX_LEN == 39);
         CHECK(UPDATE_MIN_IMAGE_LENGTH == 0x210);
-        CHECK(UPDATE_MAX_IMAGE_LENGTH == 0xE600);
-        CHECK(UPDATE_APP_ORIGIN == 0xFF1000);
+        CHECK(UPDATE_MAX_IMAGE_LENGTH == 0xA600);
+        CHECK(UPDATE_APP_ORIGIN == 0xFF5000);
         CHECK(UPDATE_IMAGE_ABI == 1);
         CHECK(UPDATE_MAX_CHUNK == MAINT_DATA_MAX_CHUNK);
         CHECK(UPDATE_MAX_CHUNK == 22);
@@ -469,7 +469,7 @@ int main()
         put_le16(changed + UPDATE_TRANSFER_HEADER_LEN, 0);
         CHECK(!parse_transfer_request(changed, len, parsed));
 
-        // The last DATA block must stay inside the 0xE600 image area.
+        // The last DATA block must stay inside the 0xA600 image area.
         len = make_transfer_request(
             data_request(1, UPDATE_MAX_IMAGE_LENGTH - 1, 2), raw);
         CHECK(!parse_transfer_request(raw, len, parsed));
@@ -683,8 +683,15 @@ int main()
         CHECK(!session.submit_transfer(source, bad, 2000));
         bad = erase_request(UPDATE_MAX_IMAGE_LENGTH + 1, crc);
         CHECK(!session.submit_transfer(source, bad, 2000));
+        // One byte over the approved maximum is the explicit oversize case.
+        bad = erase_request(0xA601, crc);
+        CHECK(!session.submit_transfer(source, bad, 2000));
         bad = erase_request(UPDATE_MIN_IMAGE_LENGTH, crc);
         bad.image_origin = UPDATE_APP_ORIGIN - 1;
+        CHECK(!session.submit_transfer(source, bad, 2000));
+        // 0xFF1000 was the previously approved origin; it must now be refused.
+        bad = erase_request(UPDATE_MIN_IMAGE_LENGTH, crc);
+        bad.image_origin = 0xFF1000;
         CHECK(!session.submit_transfer(source, bad, 2000));
         bad = erase_request(UPDATE_MIN_IMAGE_LENGTH, crc);
         bad.image_origin = 0xFF37FF;
@@ -1285,7 +1292,7 @@ int main()
         memcpy(result.uid, uid, sizeof(result.uid));
         result.status = UpdateResultStatus::COMPLETED;
         result.sequence = 0x1234;
-        result.offset = 0x00E5EA;
+        result.offset = 0x00A5EA;
         result.length = 22;
         result.esc_status = MAINT_ACCEPTED;
 

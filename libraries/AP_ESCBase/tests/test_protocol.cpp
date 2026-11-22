@@ -238,7 +238,7 @@ int main()
         chunk22[i] = uint8_t(i + 1);
     }
     mlen = encode_maint_data(0x55, escbus_gen_maint_dst[5], ESCBUS_GEN_MAINT_TOKEN, 0x0002,
-                             0xE5EA, chunk22, MAINT_DATA_MAX_CHUNK, mf);
+                             0xA5EA, chunk22, MAINT_DATA_MAX_CHUNK, mf);
     CHECK(mlen == escbus_gen_maint_len[5] && memcmp(mf, escbus_gen_maint[5], mlen) == 0);
     mlen = encode_maint_token(MAINT_VERIFY, 0x56, escbus_gen_maint_dst[6], ESCBUS_GEN_MAINT_TOKEN, mf);
     CHECK(mlen == escbus_gen_maint_len[6] && memcmp(mf, escbus_gen_maint[6], mlen) == 0);

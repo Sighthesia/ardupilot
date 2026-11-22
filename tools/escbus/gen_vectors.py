@@ -98,9 +98,9 @@ MAINT_ACK_LEN = 14                   # request status node request_seq series to
 # +0x210, so 0x210 is the smallest image that can carry it.
 MAINT_ERASE_LEN = 14                 # token(2) len(2) crc32(4) origin(4) abi(2)
 MAINT_IMAGE_LENGTH_MIN = 0x210       # 0x200 identity offset + 16-byte record
-MAINT_IMAGE_LENGTH_MAX = 0xE600      # ESCUPDATE_APP_LIMIT - ESCUPDATE_APP_ORIGIN
+MAINT_IMAGE_LENGTH_MAX = 0xA600      # ESCUPDATE_APP_LIMIT - ESCUPDATE_APP_ORIGIN
 MAINT_IMAGE_LENGTH = MAINT_IMAGE_LENGTH_MAX  # corpus sample length
-MAINT_IMAGE_ORIGIN = 0xFF1000        # approved application origin
+MAINT_IMAGE_ORIGIN = 0xFF5000        # approved application origin
 MAINT_IMAGE_ABI = 1                  # image/layout ABI, distinct from manifest ABI
 
 # G6 v2 records.  The manifest is not a wire frame; these vectors pin the
@@ -118,7 +118,7 @@ MANIFEST_PENDING = 0xFFFF
 MANIFEST_COMMIT_OFFSET = 22
 
 # Independent synthetic fixture from G6_BYTE_CONTRACT_DRAFT.md §4.  The
-# formal application origin stays 0xFF1000; 0xFF3800 appears only here so the
+# formal application origin stays 0xFF5000; 0xFF3800 appears only here so the
 # record can be checked without pretending the origin decision is open.
 G6_VECTOR_ORIGIN = 0xFF3800
 G6_VECTOR_IMAGE_LENGTH = 17110
@@ -337,7 +337,7 @@ def maint_enter(node: int, uid: list[int], nonce: int) -> list[int]:
 def maint_erase(token: int, image_length: int, image_crc32: int,
                 image_origin: int, image_abi: int) -> list[int]:
     if not MAINT_IMAGE_LENGTH_MIN <= image_length <= MAINT_IMAGE_LENGTH_MAX:
-        raise ValueError("image_length outside the 0x210..0xE600 gate")
+        raise ValueError("image_length outside the 0x210..0xA600 gate")
     if image_origin != MAINT_IMAGE_ORIGIN:
         raise ValueError("image_origin is not the approved origin")
     if image_abi != MAINT_IMAGE_ABI:
@@ -501,8 +501,10 @@ MAINT_CORPUS = [
                  MAINT_IMAGE_ORIGIN, MAINT_IMAGE_ABI)),
     ("MAINT_DATA node3 4 bytes at 0", "MAINT_DATA", FC, MAINT_NODE, 0x54,
      maint_data(MAINT_TOKEN, 0x0001, 0x000000, [0xDE, 0xAD, 0xBE, 0xEF])),
-    ("MAINT_DATA node3 22 bytes at 0xE5EA", "MAINT_DATA", FC, MAINT_NODE, 0x55,
-     maint_data(MAINT_TOKEN, 0x0002, 0xE5EA, list(range(1, 23)))),
+    # The largest chunk starts at the last 22 bytes of the maximum image, so a
+    # reader can check the end-of-image boundary without a second fixture.
+    ("MAINT_DATA node3 22 bytes at 0xA5EA", "MAINT_DATA", FC, MAINT_NODE, 0x55,
+     maint_data(MAINT_TOKEN, 0x0002, 0xA5EA, list(range(1, 23)))),
     ("MAINT_VERIFY node3", "MAINT_VERIFY", FC, MAINT_NODE, 0x56,
      maint_token(MAINT_TOKEN)),
     ("MAINT_RUN node3", "MAINT_RUN", FC, MAINT_NODE, 0x57,

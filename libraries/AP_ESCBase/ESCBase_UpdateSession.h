@@ -64,8 +64,8 @@ struct UpdateRequest {
 // The session token is deliberately absent: it is minted by the target during
 // ENTER and remains internal to the admitted session.
 constexpr uint16_t UPDATE_MIN_IMAGE_LENGTH = 0x210;  // identity record ends at origin + 0x210
-constexpr uint16_t UPDATE_MAX_IMAGE_LENGTH = 0xE600;  // ESCUPDATE_MAX_IMAGE_BYTES
-constexpr uint32_t UPDATE_APP_ORIGIN = 0xFF1000;      // approved application origin
+constexpr uint16_t UPDATE_MAX_IMAGE_LENGTH = 0xA600;  // ESCUPDATE_APP_LIMIT - ESCUPDATE_APP_ORIGIN
+constexpr uint32_t UPDATE_APP_ORIGIN = 0xFF5000;      // approved application origin
 constexpr uint16_t UPDATE_IMAGE_ABI = 1;              // BootApp image/layout contract
 constexpr uint8_t UPDATE_MAX_CHUNK = MAINT_DATA_MAX_CHUNK;
 

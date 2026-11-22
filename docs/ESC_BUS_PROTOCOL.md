@@ -724,7 +724,7 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 | 0 | 2 | `token` | 会话 token |
 | 2 | 2 | `image_length` | 期望镜像字节数，与 CRC 是**两个独立字段** |
 | 4 | 4 | `image_crc32` | 期望镜像 CRC32/ISO-HDLC |
-| 8 | 4 | `target_origin` | 声明的目标绝对地址，必须等于 `0xFF1000` |
+| 8 | 4 | `target_origin` | 声明的目标绝对地址，必须等于 `0xFF5000` |
 | 12 | 2 | `image_abi` | 声明的镜像 ABI，必须等于 `1` |
 
 `image_crc32` 在线格式上就叫 CRC，**永远不写成地址**。语义层把 CRC 放在
@@ -739,8 +739,8 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 ### 6.4.2.1 更新声明、镜像 ABI 与 manifest v2
 
 ERASE 里的 `target_origin` / `image_abi` 不是提示字段，而是更新契约的一部分。
-当前批准的布局是：应用起点 `APP_ORIGIN = 0xFF1000`，镜像上限
-`APP_LIMIT = 0xFFF600`，最大镜像 `APP_LIMIT - APP_ORIGIN = 0xE600`，
+当前批准的布局是：应用起点 `APP_ORIGIN = 0xFF5000`，镜像上限
+`APP_LIMIT = 0xFFF600`，最大镜像 `APP_LIMIT - APP_ORIGIN = 0xA600`，
 镜像 ABI `1`。这些值同时约束飞控、电调和上传器；任何一方都不得用本地默认
 值替换对方声明的值。
 
@@ -752,7 +752,7 @@ ERASE 里的 `target_origin` / `image_abi` 不是提示字段，而是更新契�
 | 4 | 1 | `record_format` | `1`；其它值拒绝，不重新解释 |
 | 5 | 1 | `reserved` | `0`；非 0 拒绝 |
 | 6 | 2 | `image_abi` | `1` |
-| 8 | 4 | `link_origin` | 绝对地址，必须等于 `0xFF1000` |
+| 8 | 4 | `link_origin` | 绝对地址，必须等于 `0xFF5000` |
 | 12 | 4 | `record_crc32` | CRC32/ISO-HDLC，只覆盖字节 `0..11` |
 
 `IDENTITY_OFFSET = 0x200` 使记录避开 C251 的中断向量窗口，并让记录结束于
@@ -765,10 +765,10 @@ ERASE 里的 `target_origin` / `image_abi` 不是提示字段，而是更新契�
 |---|---|---|---|
 | 0 | 4 | `magic` | `0x314D4241`（v1 起未变） |
 | 4 | 2 | `manifest_format` | `2`；`1` 和其它值拒绝 |
-| 6 | 2 | `image_length` | `0x210 .. 0xE600` |
+| 6 | 2 | `image_length` | `0x210 .. 0xA600` |
 | 8 | 4 | `image_crc32` | 覆盖 `[origin, origin + image_length)` |
 | 12 | 2 | `generation` | 生成器提供，含义不变 |
-| 14 | 4 | `target_origin` | 绝对地址，必须等于 identity record 与 loader 的 `0xFF1000` |
+| 14 | 4 | `target_origin` | 绝对地址，必须等于 identity record 与 loader 的 `0xFF5000` |
 | 18 | 2 | `image_abi` | 必须等于 identity record 与 loader 的 `1` |
 | 20 | 2 | `reserved` | `0`；非 0 拒绝 |
 | 22 | 2 | `commit` | 已提交 `0xA55A`（线上 `5A A5`）；未提交 `0xFFFF` |
@@ -781,7 +781,7 @@ commit 时只改写 `[22, 24)`，其余 22 字节不再编程。manifest 地址�
 **门限顺序**
 
 1. **擦除前**：在 `escupdate_session_accept()` 之前、任何持久回调之前检查
-   `0x210 <= image_length <= 0xE600`、`target_origin == 0xFF1000` 和
+   `0x210 <= image_length <= 0xA600`、`target_origin == 0xFF5000` 和
    `image_abi == 1`。长度不合法回 `ERR_LENGTH`，origin/ABI 不匹配回
    `ERR_DECLARATION`。拒绝不改变会话状态、manifest 或应用字节。
 2. **提交时**：在 VERIFY 内、编程 commit 字段之前，重新检查长度下限；从
@@ -805,7 +805,7 @@ commit 时只改写 `[22, 24)`，其余 22 字节不再编程。manifest 地址�
 |---|---|---|---|
 | 0 | 2 | `token` | 会话 token |
 | 2 | 2 | `sequence` | 块序号，从 1 开始，逐块 +1 |
-| 4 | 3 | `offset` | 应用区偏移（24 位）；`0` 对应 `0xFF1000`，不是绝对地址 |
+| 4 | 3 | `offset` | 应用区偏移（24 位）；`0` 对应 `0xFF5000`，不是绝对地址 |
 | 7 | 1 | `chunk_len` | `n`，1..22 |
 | 8 | n | `chunk[n]` | 块数据 |
 
@@ -938,7 +938,7 @@ commit 时只改写 `[22, 24)`，其余 22 字节不再编程。manifest 地址�
    ESC 新生成的**非零**会话 token。该 token 在发送 ENTER 之前无法知道，只能
    从这条应答里取；取不到（为 0）就按失败处理。
 5. `MAINT_ERASE(token, image_length, image_crc32, target_origin, image_abi)`；
-   飞控要求 `0x210 <= image_length <= 0xE600`、`target_origin == 0xFF1000`、
+   飞控要求 `0x210 <= image_length <= 0xA600`、`target_origin == 0xFF5000`、
    `image_abi == 1`，并把声明原样转发，不用本地值替换。ACK 为 `ACCEPTED`
    才进入数据阶段；`ERR_LENGTH` / `ERR_DECLARATION` 都是失败。
 6. `MAINT_DATA(token, sequence, offset, chunk)`，从 `sequence = 1`、
@@ -978,8 +978,8 @@ v2 GCS 接口拒绝 `EXIT`。持久化和启动恢复仍待验证。
 | `MAINT_ABORT` | `ESCUPDATE_KIND_ABORT` |
 | `MAINT_EXIT` | 无对应语义（退出维护模式） |
 
-`DATA` 的 `offset` 是应用区内偏移：`应用绝对地址 = 0xFF1000 + offset`，
-有效范围 `0 <= offset < 0xE600`（`ESCUPDATE_MAX_IMAGE_BYTES`）。
+`DATA` 的 `offset` 是应用区内偏移：`应用绝对地址 = 0xFF5000 + offset`，
+有效范围 `0 <= offset < 0xA600`（`ESCUPDATE_MAX_IMAGE_BYTES`）。
 
 ### 6.4.7 本节**不**证明的事（运行期阻塞项）
 
@@ -1353,9 +1353,9 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | MAINT_LOCK node3 | `B5 EB 48 03 50 01 03 C4 09` | 9 | 198 us |
 | MAINT_HELLO node3 | `B5 EB 49 03 51 08 03 11 22 33 44 55 66 77 3C 1C` | 16 | 352 us |
 | MAINT_ENTER node3 | `B5 EB 4A 03 52 0A 03 11 22 33 44 55 66 77 34 12 40 E8` | 18 | 396 us |
-| MAINT_ERASE node3 | `B5 EB 4B 03 53 0E 02 01 00 E6 26 39 F4 CB 00 10 FF 00 01 00 92 60` | 22 | 484 us |
+| MAINT_ERASE node3 | `B5 EB 4B 03 53 0E 02 01 00 A6 26 39 F4 CB 00 50 FF 00 01 00 C7 DD` | 22 | 484 us |
 | MAINT_DATA node3 4 bytes at 0 | `B5 EB 4C 03 54 0C 02 01 01 00 00 00 00 04 DE AD BE EF 76 FD` | 20 | 440 us |
-| MAINT_DATA node3 22 bytes at 0xE5EA | `B5 EB 4C 03 55 1E 02 01 02 00 EA E5 00 16 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 A6 38` | 38 | 836 us |
+| MAINT_DATA node3 22 bytes at 0xA5EA | `B5 EB 4C 03 55 1E 02 01 02 00 EA A5 00 16 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 C9 28` | 38 | 836 us |
 | MAINT_VERIFY node3 | `B5 EB 4D 03 56 02 02 01 8E 10` | 10 | 220 us |
 | MAINT_RUN node3 | `B5 EB 4E 03 57 02 02 01 36 44` | 10 | 220 us |
 | MAINT_ABORT node3 | `B5 EB 4F 03 58 00 E0 F4` | 8 | 176 us |
@@ -1376,9 +1376,9 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | MAINT_LOCK node3 | `0x08` | 0 | `0x3` | `0x50` | node=0x03 |
 | MAINT_HELLO node3 | `0x09` | 0 | `0x3` | `0x51` | node=0x03, uid=11 22 33 44 55 66 77 |
 | MAINT_ENTER node3 | `0x0A` | 0 | `0x3` | `0x52` | node=0x03, uid=11 22 33 44 55 66 77, nonce=0x1234 |
-| MAINT_ERASE node3 | `0x0B` | 0 | `0x3` | `0x53` | token=0x0102, image_length=0xE600, image_crc32=0xCBF43926, image_origin=0x00FF1000, image_abi=0x0001 |
+| MAINT_ERASE node3 | `0x0B` | 0 | `0x3` | `0x53` | token=0x0102, image_length=0xA600, image_crc32=0xCBF43926, image_origin=0x00FF5000, image_abi=0x0001 |
 | MAINT_DATA node3 4 bytes at 0 | `0x0C` | 0 | `0x3` | `0x54` | token=0x0102, sequence=0x0001, offset=0x000000, chunk_len=0x04, chunk=DE AD BE EF |
-| MAINT_DATA node3 22 bytes at 0xE5EA | `0x0C` | 0 | `0x3` | `0x55` | token=0x0102, sequence=0x0002, offset=0x00E5EA, chunk_len=0x16, chunk=01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 |
+| MAINT_DATA node3 22 bytes at 0xA5EA | `0x0C` | 0 | `0x3` | `0x55` | token=0x0102, sequence=0x0002, offset=0x00A5EA, chunk_len=0x16, chunk=01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 |
 | MAINT_VERIFY node3 | `0x0D` | 0 | `0x3` | `0x56` | token=0x0102 |
 | MAINT_RUN node3 | `0x0E` | 0 | `0x3` | `0x57` | token=0x0102 |
 | MAINT_ABORT node3 | `0x0F` | 0 | `0x3` | `0x58` |  |
@@ -1397,7 +1397,7 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 合成镜像使用 origin `0xFF3800`、image ABI `1`、长度 `17110`、generation `7`；
 偏移 `0x200` 处放 16 字节 identity record，其余填 `0xFF`（前四字节
 `02 38 03 00`），整幅 CRC32 为 `0xB41F7461`。这是独立的记录编码夹具，
-不表示最终 `APP_ORIGIN`；正式 origin 仍是 `0xFF1000`。24 字节 v2 manifest
+不表示最终 `APP_ORIGIN`；正式 origin 仍是 `0xFF5000`。24 字节 v2 manifest
 的 pending/committed 两态都在这里固定，committed 只把偏移 `22` 的两个字节
 从 `FF FF` 改成 `5A A5`。
 
