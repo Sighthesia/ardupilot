@@ -1510,6 +1510,9 @@ inline uint8_t UpdateSession::next_exit_node() const
 
 constexpr uint32_t PROV_DISCOVER_MAX_WINDOW_MS = 500;
 constexpr uint32_t PROV_DISCOVER_SLACK_MS = 40;
+// One provisioning request is sent this many times, PROV_REPEAT_MS apart.
+constexpr uint8_t PROV_REPEAT_COUNT = 3;
+constexpr uint32_t PROV_REPEAT_MS = 5;
 constexpr uint32_t PROV_IDENTIFY_TIMEOUT_MS = 80;
 constexpr uint32_t PROV_ASSIGN_TIMEOUT_MS = 250;
 // One announce per node: the bus carries at most NODE_COUNT nodes, so a
@@ -1588,6 +1591,8 @@ private:
     uint8_t _new_node = 0;
     uint8_t _seq = 0;
     bool _sent = false;
+    uint8_t _repeats_left = 0;
+    uint32_t _repeat_ms = 0;
     uint32_t _since_ms = 0;
     uint32_t _window_ms = 0;
     uint8_t _discovered = 0;
@@ -1660,6 +1665,8 @@ inline bool ProvisioningSession::begin(const UpdateRequestContext &source,
     _new_node = request.node;
     _discovered = 0;
     _sent = false;
+    _repeats_left = PROV_REPEAT_COUNT;
+    _repeat_ms = now_ms;
     _since_ms = now_ms;
     _seq = uint8_t(_seq + 1);
 
@@ -1713,8 +1720,18 @@ inline void ProvisioningSession::tick(uint32_t now_ms, bool disarmed,
 
 inline bool ProvisioningSession::next_frame(uint32_t now_ms, OutFrame &out)
 {
-    if (_state == State::IDLE || _sent) {
+    if (_state == State::IDLE) {
         return false;
+    }
+    // A provisioning request is a broadcast with an idempotent meaning, so the
+    // same bytes are repeated a few times inside the round: single frames were
+    // observed to be lost between the flight controller and the node, and a
+    // lost request is indistinguishable from a silent node.  Update-session
+    // requests are never repeated this way.
+    if (_sent) {
+        if (_repeats_left == 0 || uint32_t(now_ms - _repeat_ms) < PROV_REPEAT_MS) {
+            return false;
+        }
     }
 
     out = OutFrame {};
@@ -1740,6 +1757,10 @@ inline bool ProvisioningSession::next_frame(uint32_t now_ms, OutFrame &out)
     }
 
     _sent = true;
+    _repeat_ms = now_ms;
+    if (_repeats_left != 0) {
+        _repeats_left--;
+    }
     // The listen window starts when the request is actually on the wire.
     _since_ms = now_ms;
     out.len = len;
