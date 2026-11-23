@@ -126,3 +126,30 @@ undoes your write before the transfer happens.
 - "It crashed at address X" - from a halted PC, or from a captured frame?
 - "The register reads 0" - is 0 the reset value, or the wrong address?
 - "My feature never runs" - does the scheduler run at all?
+
+## A diagnostic pin that encodes state as "zero" cannot be distinguished from an undriven pin
+
+Encoding a state value as a duty cycle or blink count is a good instrument, but
+the *idle* value must not be the one that also means "the pin is not being
+driven at all".
+
+Seen on the AI8051U loader: `P41 = (now_us & 0x3FF) < (state << 7)` was meant to
+show the UART parser state as a 1 kHz duty cycle. With `state == 0` (idle) the
+duty is 0, so the LED is dark - exactly what a pin still left in its reset input
+mode looks like. Two wrong conclusions followed from one dark LED, and the
+actual fault (the pin-mode setup had been deleted together with a helper
+function) stayed hidden until the idle state was given a non-zero duty.
+
+Rules that would have caught it:
+
+- Give every encoded state a non-zero, distinguishable duty, `(state + 1)`
+  rather than `state`.
+- After deleting a helper function, grep the register writes it owned: pin mode,
+  pull-up and peripheral routing are frequently initialised there and nowhere
+  else. `P4M0`/`P4M1` for the LED lived inside `bootloader_hw_led_set()`.
+- Confirm the pin actually moves before interpreting the pattern: a scope
+  channel reading a flat 0 V while every other channel shows traffic means
+  "not driven or no ground", not "state 0".
+- Check the probe ground per board. On a multi-MCU ESC board the scope ground
+  has to be on that board's GND; a floating reference turns every channel
+  except the one driven by the other board into noise near 0 V.
