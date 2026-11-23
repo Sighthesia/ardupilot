@@ -153,3 +153,34 @@ Rules that would have caught it:
 - Check the probe ground per board. On a multi-MCU ESC board the scope ground
   has to be on that board's GND; a floating reference turns every channel
   except the one driven by the other board into noise near 0 V.
+
+## "No reply" is a hardware claim: prove the return path first
+
+A node that never answers looks identical whether the responder logic is broken
+or the wire that carries its answer is broken. Everything downstream of that
+question - protocol decoders, session state machines, retransmission policies -
+is being debugged against a device that physically cannot speak.
+
+Seen on the AI8051U ESC bring-up: `discover` reported `0 ESC answered` for
+several sessions while the request frame was proven on the wire (scope decoding
+`B5 EB 52 0F ...`, CRC recomputed and matching `3E07`) and the responder LED
+showed the loader alive. The PCB's ESC-to-flight-controller TX trace had been
+damaged during earlier probing; once the operator mentioned it, every
+observation fitted immediately - including that the ESC's TX pin showed only
+traffic coupled from the flight controller's own transmissions.
+
+Cheap rulings to apply *before* diagnosing the answering side:
+
+- **Look for coupling-only traffic.** If the "responder" channel shows exactly
+  the same bytes as the requester channel and nothing of its own, the responder
+  is silent, not answering slowly.
+- **Ask about prior hardware damage**, and whether the board ever answered a
+  request of any kind. A board that used to unlock and spin proves the receive
+  direction, not the return direction.
+- **Test the receive direction alone.** A counter on the receiving node (LED duty
+  cycle, spare pin, or a debug UART that does not use the broken net) distinguishes
+  "hears nothing" from "hears but does not answer" without needing the return path.
+- **Multiplexed diagnostic reports need a time reference you can align.** A
+  four-slot duty-cycle report could not be aligned to its slots when the capture
+  start phase was unknown; a single value that changes on its own (a counter
+  cycling while traffic streams) needs no alignment and is the better instrument.
