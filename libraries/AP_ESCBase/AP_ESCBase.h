@@ -70,6 +70,8 @@ private:
     uint32_t _generation = 0;
     uint32_t _normal_frame_sequence = 0;
     uint16_t _nonce = 0;
+    // Diagnostics for a provisioning round that produces no frame.
+    uint32_t _prov_report_ms = 0;
     uint8_t _seq = 0;
     uint8_t _next_node = 1;
     uint32_t _sent_frames = 0;

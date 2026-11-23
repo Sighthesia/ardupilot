@@ -210,6 +210,10 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
                                               ESCBus::update_admission_allowed(_session, _provisioning),
                                               now_ms);
     if (accepted) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ESCB prov begin cmd=%u win=%lu st=%u",
+                      unsigned(request.command),
+                      (unsigned long)_provisioning.window_ms(),
+                      unsigned(_provisioning.state()));
         _reply_context = context;
         // A provisioning round is an output inhibition even before the first
         // frame leaves the UART: the nodes being addressed are told to ignore
@@ -218,6 +222,8 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
         memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
         _suppress_push = true;
     } else {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ESCB prov refused cmd=%u",
+                      unsigned(request.command));
         queue_reply(rejected_provision_result(request, context.owner), context);
     }
     return accepted;
@@ -429,7 +435,10 @@ void AP_ESCBase::thread()
             }
 
             bool sent_maintenance = false;
-            if (!_uart->tx_pending() && _uart->txspace() >= ESCBus::MAX_FRAME) {
+            // A maintenance frame is gated on write space only: gating it on
+            // tx_pending() let a round expire without ever putting its one
+            // request on the wire, which looked like an unanswered node.
+            if (_uart->txspace() >= ESCBus::MAX_FRAME) {
                 ESCBus::MaintenanceFrame out;
                 bool have_maintenance = false;
                 {
@@ -438,9 +447,29 @@ void AP_ESCBase::thread()
                     // these can produce a frame.
                     have_maintenance = _provisioning.next_frame(now_ms, out) ||
                                        _session.next_frame(now_ms, out);
+                    if (!have_maintenance && _provisioning.active()) {
+                        // The round is open but produced no frame: report why
+                        // rather than letting it expire silently.
+                        if (uint32_t(now_ms - _prov_report_ms) >= 500u) {
+                            _prov_report_ms = now_ms;
+                            GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                                          "ESCB prov noframe st=%u win=%lu txp=%u sp=%u",
+                                          unsigned(_provisioning.state()),
+                                          (unsigned long)_provisioning.window_ms(),
+                                          unsigned(_uart->tx_pending()),
+                                          unsigned(_uart->txspace()));
+                        }
+                    }
                 }
                 if (have_maintenance) {
-                    if (_uart->write(out.bytes, out.len) == out.len) {
+                    const size_t wrote = _uart->write(out.bytes, out.len);
+                    if (wrote != out.len) {
+                        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                                      "ESCB prov short %u/%u sp=%u",
+                                      unsigned(wrote), unsigned(out.len),
+                                      unsigned(_uart->txspace()));
+                    }
+                    if (wrote == out.len) {
                         _sent_frames++;
                         sent_maintenance = true;
                     } else {
@@ -459,6 +488,8 @@ void AP_ESCBase::thread()
                 WITH_SEMAPHORE(_sem);
                 // A provisioning round pauses the CTRL cadence: the node being
                 // addressed is in provisioning mode and must not see throttle.
+                // Diagnostic: keep the CTRL cadence running so the PROV frame is
+                // delivered inside the same 1 kHz stream the node already decodes.
                 normal_frame_allowed = _session.normal_frame_allowed() &&
                                        !_provisioning.active();
             }
