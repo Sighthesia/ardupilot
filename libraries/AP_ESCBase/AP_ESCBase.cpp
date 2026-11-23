@@ -203,6 +203,9 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
 
     const uint32_t now_ms = AP_HAL::millis();
     WITH_SEMAPHORE(_sem);
+    // Expire a stale round first: the worker may have been starved, and a
+    // refused request would otherwise look like a silent, permanent failure.
+    _provisioning.tick(now_ms, true, true, false);
     const bool accepted = _provisioning.begin(context, request,
                                               !hal.util->get_soft_armed(),
                                               safety_switch_not_engaged(),

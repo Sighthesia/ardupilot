@@ -1636,6 +1636,14 @@ inline bool ProvisioningSession::begin(const UpdateRequestContext &source,
                                        bool emergency_stop, bool update_session_idle,
                                        uint32_t now_ms)
 {
+    // Self-heal: a round whose window expired long ago can only mean the
+    // worker never ran its tick (a starved thread, a reset of millis, a lost
+    // reply).  Clear it rather than refusing every later request until reboot.
+    if (_state != State::IDLE
+        && elapsed_ms(now_ms, _since_ms,
+                      _window_ms + PROV_DISCOVER_MAX_WINDOW_MS)) {
+        _state = State::IDLE;
+    }
     if (_state != State::IDLE || source.owner == 0 || !update_session_idle ||
         !disarmed || !safety_switch_not_engaged || emergency_stop ||
         !provision_request_valid(request)) {
