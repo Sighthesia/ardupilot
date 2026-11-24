@@ -654,6 +654,20 @@ public:
     bool pop_result(UpdateResult &result) { return _results.pop(result); }
     UpdateResultQueue &results() { return _results; }
     uint32_t dropped_results() const { return _results.dropped(); }
+
+    // Nodes whose LOCK must be acknowledged before the session may continue.
+    // The default is every node the bus can carry, which is the fail-closed
+    // behaviour; a bench with a subset of nodes fitted asks for that subset.
+    void set_lock_nodes(uint8_t mask)
+    {
+        mask = uint8_t(mask & 0x3Fu);
+        _lock_nodes = mask == 0 ? uint8_t(0x3Fu) : mask;
+    }
+    bool locks_complete() const
+    {
+        return (_locks.acked() & _lock_nodes) == _lock_nodes;
+    }
+
     // Zero-valued CTRL frames are still needed while waiting for the fresh
     // post-exit link handshake; throttle/output permission remains blocked.
     // WAIT_NORMAL_LINK is unreachable until recovery is implemented.
@@ -726,6 +740,7 @@ private:
     bool _safety_ok = false;
 
     MaintLockBarrier _locks;
+    uint8_t _lock_nodes = 0x3Fu;
     MaintReplyMatcher _matcher;
 
     TransferRequest _pending;
@@ -1110,7 +1125,7 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
         return false;
     }
 
-    if (_state == State::LOCKING && _locks.all_locked()) {
+    if (_state == State::LOCKING && locks_complete()) {
         _state = State::HELLO;
     }
     if (_state == State::EXITING && next_exit_node() == 0) {
@@ -1127,6 +1142,11 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
     switch (_state) {
     case State::LOCKING:
         for (node = 1; node <= NODE_COUNT; node++) {
+            if ((_lock_nodes & node_bit(node)) == 0) {
+                // Not part of this session's lock set (bench bring-up with a
+                // subset of nodes fitted); nothing to wait for.
+                continue;
+            }
             if ((_locks.acked() & node_bit(node)) == 0) {
                 break;
             }
@@ -1263,7 +1283,7 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
         }
         if (reply == MaintReply::COMPLETED) {
             _outstanding = false;
-            if (_locks.all_locked()) {
+            if (locks_complete()) {
                 _state = State::HELLO;
             }
             return;

@@ -32,6 +32,14 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Bitmask: 4:Current,5:Voltage,6:Temperature
     // @User: Advanced
     AP_GROUPINFO("CAPS", 3, AP_ESCBase, _caps, 0),
+
+    // @Param: LOCKS
+    // @DisplayName: ESC Bus update lock set
+    // @Description: Nodes whose LOCK must be acknowledged before a firmware update session may continue. The default requires all six, which is the production behaviour. Reduce it only for a bench with a subset of nodes fitted: a session admits no other node, and a node that is fitted but not in this set is never locked or written.
+    // @Bitmask: 0:Node1,1:Node2,2:Node3,3:Node4,4:Node5,5:Node6
+    // @Range: 1 63
+    // @User: Advanced
+    AP_GROUPINFO("LOCKS", 4, AP_ESCBase, _lock_nodes, 0x3F),
     AP_GROUPEND
 };
 
@@ -126,6 +134,7 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         const bool emergency_stop = SRV_Channels::get_emergency_stop();
         // A provisioning round owns the same UART and the same output
         // inhibition, so an update session may not be admitted beside it.
+        _session.set_lock_nodes(uint8_t(_lock_nodes));
         accepted = ESCBus::update_admission_allowed(_session, _provisioning) &&
                    _session.begin(admission, disarmed, safety_switch_not_engaged,
                                   emergency_stop, now_ms);

@@ -62,6 +62,7 @@ private:
     ESCBus::Safety _safety;
     ESCBus::ReplyWindow _reply;
     ESCBus::UpdateSession _session;
+    AP_Int8 _lock_nodes;
     ESCBus::ProvisioningSession _provisioning;
     ESCBus::UpdateReplyQueue _replies;
     ESCBus::UpdateRequestContext _reply_context;
