@@ -153,7 +153,7 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
             // otherwise refuse every later BEGIN until the flight controller is
             // rebooted.  Clearing it here is safe: this path re-checks the same
             // gates and begin() re-inhibits every output.
-            _session.clear_fault();
+            _session.clear_fault(now_ms);
         }
         accepted = ESCBus::update_admission_allowed(_session, _provisioning) &&
                    _session.begin(admission, disarmed, safety_switch_not_engaged,

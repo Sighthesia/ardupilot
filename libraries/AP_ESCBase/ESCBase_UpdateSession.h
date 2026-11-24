@@ -676,9 +676,26 @@ public:
     // refuses to reuse an aborted admission.  The driver calls this only for a
     // fresh BEGIN whose safety gates already hold, so recovery does not weaken
     // that rule: it clears the latch, and the retry must pass every check again.
-    void clear_fault()
+    void clear_fault(uint32_t now_ms)
     {
         if (_state == State::FAULT) {
+            _state = State::IDLE;
+            return;
+        }
+        // A session that timed out waits for the node's ABORT/EXIT answer.  A
+        // node that never answers (dead link, latched gate, powered down) would
+        // otherwise hold the one session slot until the flight controller is
+        // rebooted, which is exactly what happened on the bench.  After the
+        // normal-link window with no activity the session is abandoned: outputs
+        // stay inhibited because the caller re-asserts that on every BEGIN.
+        if (_state != State::IDLE &&
+            elapsed_ms(now_ms, _last_activity_ms, UPDATE_NORMAL_LINK_TIMEOUT_MS)) {
+            _abort_pending = false;
+            _begin_pending = false;
+            _transfer_active = false;
+            _outstanding = false;
+            _matcher.reset();
+            _locks.cancel();
             _state = State::IDLE;
         }
     }
