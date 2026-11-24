@@ -40,9 +40,14 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
         return ;
     }
     //init GPIO
+    /* CY_GPIO_DM_HIGHZ is drive mode 0 on this part, i.e. ANALOG with the input
+     * buffer on: the pin cannot read a logic level at all, so the UART receives
+     * nothing while its transmit half works.  Measured on P0.0 (SERIAL0 RX),
+     * CFG nibble 0x8.  A resistive pull-up keeps the input digital and defines
+     * the idle level when the far end is unplugged. */
      Cy_GPIO_Pin_FastInit(MAKE_PORT(def_uart_info.rx),
                         MAKE_NUM(def_uart_info.rx),
-                        CY_GPIO_DM_HIGHZ,
+                        CY_GPIO_DM_PULLUP,
                         1u,
                         (en_hsiom_sel_t)def_uart_info.rxhsiom);
 
