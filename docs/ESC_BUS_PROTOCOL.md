@@ -870,6 +870,7 @@ commit 时只改写 `[22, 24)`，其余 22 字节不再编程。manifest 地址�
 | `0x1A` | `ERR_CRC` | VERIFY 时镜像 CRC 不符 |
 | `0x1B` | `ERR_MANIFEST` | manifest 非法或回读不符 |
 | `0x1C` | `ERR_DECLARATION` | ERASE 声明的 origin 或 image ABI 与本地不符 |
+| `0x1D` | `ERR_IO` | 持久化回调缺失或返回失败（擦除/写入/回读未到达持久边界）；**不是**状态问题 |
 
 **成功阶梯是单调的**：`ACCEPTED < CRC_MATCHED < VERIFIED < COMMITTED`。
 `status >= 0x10` 一律是失败。

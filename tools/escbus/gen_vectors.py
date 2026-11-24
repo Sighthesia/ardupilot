@@ -78,6 +78,7 @@ MAINT_STATUS = {
     "ERR_CRC": 0x1A,
     "ERR_MANIFEST": 0x1B,
     "ERR_DECLARATION": 0x1C,
+    "ERR_IO": 0x1D,
 }
 
 # Node provisioning (docs/ESC_BUS_PROTOCOL.md §6.5).  A third type range: the

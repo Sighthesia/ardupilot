@@ -103,7 +103,11 @@ enum MaintStatus : uint8_t {
     MAINT_ERR_RANGE = 0x19,
     MAINT_ERR_CRC = 0x1A,
     MAINT_ERR_MANIFEST = 0x1B,
-    MAINT_ERR_DECLARATION = 0x1C
+    MAINT_ERR_DECLARATION = 0x1C,
+    // A durable callback was missing or reported failure.  Distinct from
+    // MAINT_ERR_STATE on purpose: a failed erase/write/readback is not a
+    // broken handshake, and reporting both as ERR_STATE hid the real cause.
+    MAINT_ERR_IO = 0x1D
 };
 
 inline bool is_maint_type(uint8_t type)
@@ -131,7 +135,7 @@ inline bool maint_status_known(uint8_t status)
     if (status <= MAINT_COMMITTED) {
         return true;
     }
-    return status >= MAINT_ERR_KIND && status <= MAINT_ERR_DECLARATION;
+    return status >= MAINT_ERR_KIND && status <= MAINT_ERR_IO;
 }
 
 inline bool maint_status_known(MaintStatus status)

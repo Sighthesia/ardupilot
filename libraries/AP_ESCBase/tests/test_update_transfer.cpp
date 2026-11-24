@@ -744,6 +744,32 @@ int main()
         CHECK(!session.image_crc32());
     }
 
+    // ---- a node-side durable-operation refusal keeps its own reason
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateSession::OutFrame out;
+        CHECK(session.submit_transfer(
+            source, erase_request(UPDATE_MIN_IMAGE_LENGTH, 0x11223344), 2000));
+        CHECK(session.next_frame(2000, out));
+        // The erase itself failed on the node.  That must reach the GCS as
+        // ERR_IO and never as ERR_STATE, which would read as "the handshake
+        // is gone" and hide a flash failure behind a session problem.
+        CHECK(reply(session, out, MAINT_ERR_IO, token, 0, 2000));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        UpdateResult result;
+        bool failed = false;
+        while (session.pop_result(result)) {
+            if (result.command == uint8_t(TransferCommand::ERASE) &&
+                result.status == UpdateResultStatus::FAILED) {
+                CHECK(result.esc_status == MAINT_ERR_IO);
+                CHECK(result.esc_status != MAINT_ERR_STATE);
+                failed = true;
+            }
+        }
+        CHECK(failed);
+    }
+
     // ---- request bounds, exact target and one outstanding transaction
     {
         UpdateSession session;

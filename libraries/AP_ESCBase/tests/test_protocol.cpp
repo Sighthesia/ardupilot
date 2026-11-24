@@ -317,7 +317,11 @@ int main()
     CHECK(maint_status_known(MAINT_ACCEPTED) && maint_status_known(MAINT_COMMITTED));
     CHECK(maint_status_known(MAINT_ERR_KIND) && maint_status_known(MAINT_ERR_MANIFEST));
     CHECK(maint_status_known(MAINT_ERR_DECLARATION));
-    CHECK(!maint_status_known(uint8_t(0x04)) && !maint_status_known(uint8_t(0x1D)));
+    // 0x1D is a durable-callback failure, not an unknown status: an ERASE the
+    // node refused for that reason must still decode so the reason survives.
+    CHECK(maint_status_known(MAINT_ERR_IO) && maint_status_is_failure(MAINT_ERR_IO));
+    CHECK(!maint_status_is_success_for(MAINT_ERASE, MAINT_ERR_IO));
+    CHECK(!maint_status_known(uint8_t(0x04)) && !maint_status_known(uint8_t(0x1E)));
     CHECK(MAINT_ACCEPTED < MAINT_CRC_MATCHED && MAINT_CRC_MATCHED < MAINT_VERIFIED);
     CHECK(MAINT_VERIFIED < MAINT_COMMITTED);
     CHECK(!maint_status_is_success_for(MAINT_VERIFY, MAINT_ACCEPTED));
@@ -454,6 +458,16 @@ int main()
         CHECK(matcher.consume(run_verified) == MaintReply::FAILED);
         matcher.expect(MAINT_RUN, 3, 0x57, session_token);
         CHECK(matcher.consume(run_committed) == MaintReply::COMPLETED);
+
+        // A refused ERASE keeps its reason: a failed durable callback is ERR_IO,
+        // never ERR_STATE, so "the erase failed" and "the handshake is gone"
+        // stay distinguishable all the way to the GCS.
+        Frame erase_io {};
+        CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ERR_IO, 0x55, 0, session_token, erase_io));
+        matcher.expect(MAINT_ERASE, 3, 0x55, session_token);
+        CHECK(matcher.consume(erase_io) == MaintReply::FAILED);
+        CHECK(matcher.ack().status == MAINT_ERR_IO);
+        CHECK(matcher.ack().status != MAINT_ERR_STATE);
 
         // Arming guards: dedicated entry points and token presence.
         matcher.expect(MAINT_ENTER, 3, 1, session_token);
