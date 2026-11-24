@@ -477,6 +477,62 @@ int main()
         CHECK(matcher.consume(erase_io_step) == MaintReply::FAILED);
         CHECK(matcher.ack().status == MAINT_ERR_IO && matcher.ack().series == 4);
 
+        // A staged ERASE answers once per erased page: ACCEPTED with a nonzero
+        // series is progress, and only ACCEPTED with series 0 completes it.
+        {
+            Frame erase_page_1 {}, erase_page_2 {}, erase_done {};
+            CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ACCEPTED, 0x58, 1, session_token,
+                                  erase_page_1));
+            CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ACCEPTED, 0x58, 2, session_token,
+                                  erase_page_2));
+            CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ACCEPTED, 0x58, 0, session_token,
+                                  erase_done));
+
+            matcher.expect(MAINT_ERASE, 3, 0x58, session_token);
+            CHECK(matcher.consume(erase_page_1) == MaintReply::PROGRESS);
+            CHECK(matcher.pending());                 // progress is not completion
+            CHECK(matcher.ack().series == 1);
+            CHECK(matcher.consume(erase_page_2) == MaintReply::PROGRESS);
+            CHECK(matcher.pending());
+            CHECK(matcher.ack().series == 2);
+            CHECK(matcher.consume(erase_done) == MaintReply::COMPLETED);
+            CHECK(matcher.ack().status == MAINT_ACCEPTED && matcher.ack().series == 0);
+            CHECK(!matcher.pending());
+
+            // One answer per request: a late progress frame from the same
+            // request is stale, not a second completion.
+            CHECK(matcher.consume(erase_page_2) == MaintReply::IGNORED);
+
+            // Backward compatibility: an ESC that never sends progress still
+            // completes on its first and only ACCEPTED answer.
+            matcher.expect(MAINT_ERASE, 3, 0x59, session_token);
+            CHECK(matcher.consume(erase_done) == MaintReply::IGNORED);  // stale SEQ
+            {
+                Frame old_erase {};
+                CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ACCEPTED, 0x59, 0, session_token,
+                                      old_erase));
+                CHECK(matcher.consume(old_erase) == MaintReply::COMPLETED);
+            }
+
+            // A failure is still terminal even with a nonzero series, and a
+            // progress frame is not a success for any other request.
+            matcher.expect(MAINT_ERASE, 3, 0x5A, session_token);
+            {
+                Frame failed_erase {};
+                CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ERR_IO, 0x5A, 3, session_token,
+                                      failed_erase));
+                CHECK(matcher.consume(failed_erase) == MaintReply::FAILED);
+                CHECK(!matcher.pending());
+            }
+            matcher.expect(MAINT_VERIFY, 3, 0x5B, session_token);
+            {
+                Frame verify_with_series {};
+                CHECK(build_ack_frame(3, MAINT_VERIFY, MAINT_ACCEPTED, 0x5B, 3, session_token,
+                                      verify_with_series));
+                CHECK(matcher.consume(verify_with_series) == MaintReply::FAILED);
+            }
+        }
+
         // Arming guards: dedicated entry points and token presence.
         matcher.expect(MAINT_ENTER, 3, 1, session_token);
         CHECK(!matcher.pending());

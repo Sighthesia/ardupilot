@@ -603,14 +603,17 @@ public:
         }
 
         // Block sequence: only a DATA reply may carry one, and it must be the
-        // block that was sent.  MAINT_ERR_IO is the one exception: ERASE uses
-        // series to carry the ESC's flash-failure step code so the cause can
-        // be told apart on the bench.  Every other status still requires zero.
+        // block that was sent.  ERASE has two series meanings of its own, told
+        // apart by the status: ACCEPTED carries the pages erased so far, and
+        // MAINT_ERR_IO carries the ESC's flash-failure step code so the cause
+        // can be told apart on the bench.  Every other status still requires
+        // zero.
         if (_request == MAINT_DATA) {
             if (ack.series != _series) {
                 return finish(MaintReply::FAILED, ack);
             }
-        } else if (ack.series != 0 && ack.status != MAINT_ERR_IO) {
+        } else if (ack.series != 0 && ack.status != MAINT_ERR_IO
+                   && !(_request == MAINT_ERASE && ack.status == MAINT_ACCEPTED)) {
             return finish(MaintReply::FAILED, ack);
         }
 
@@ -635,6 +638,16 @@ public:
 
         if (maint_status_is_failure(ack.status)) {
             return finish(MaintReply::FAILED, ack);
+        }
+        if (_request == MAINT_ERASE && ack.status == MAINT_ACCEPTED
+            && ack.series != 0) {
+            // A staged ERASE answers once per erased page.  ACCEPTED with a
+            // nonzero series says pages are still to come; only ACCEPTED with
+            // series 0 means the whole window is erased.  The request stays
+            // outstanding, exactly like VERIFY's CRC progress, and the caller
+            // must not start the data phase on this reply.
+            _ack = ack;
+            return MaintReply::PROGRESS;
         }
         if (maint_status_is_success_for(_request, ack.status)) {
             return finish(MaintReply::COMPLETED, ack);

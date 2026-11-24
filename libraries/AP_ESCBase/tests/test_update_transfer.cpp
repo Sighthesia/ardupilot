@@ -1051,6 +1051,50 @@ int main()
         CHECK(session.state() == UpdateSession::State::COMMITTED);
     }
 
+    // ---- staged ERASE progress does not extend the request's own window
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        UpdateSession::OutFrame out;
+        CHECK(session.submit_transfer(source, erase_request(UPDATE_MIN_IMAGE_LENGTH, 0x12345678), 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_ERASE);
+
+        // One answer per erased page: ACCEPTED with a nonzero series is
+        // progress, so the request stays outstanding and the session stays in
+        // ERASING -- no DATA may be sent on this reply.
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2500));
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        CHECK(session.request_outstanding());
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 2, 3500));
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        CHECK(session.request_outstanding());
+
+        // Progress refreshes the activity clock, not the request window: a node
+        // that stops mid-erase still fails closed on the first deadline.
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ERASING);
+        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(!session.request_outstanding());
+        CHECK(session.output_blocked());
+        CHECK(!session.normal_output_allowed());
+
+        // A late progress answer is not a second admission of the erase.
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 3,
+                    2000 + UPDATE_TRANSFER_TIMEOUT_MS));
+        CHECK(session.state() == UpdateSession::State::ABORTING);
+        CHECK(session.output_blocked());
+    }
+
+    // ---- an ESC that never sends progress completes on its single ACK
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(start_receiving(session, UPDATE_MIN_IMAGE_LENGTH));
+        CHECK(session.state() == UpdateSession::State::RECEIVING);
+    }
+
     // ---- lost ACK: bounded timeout aborts, never replays or succeeds
     {
         UpdateSession session;
