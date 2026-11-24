@@ -50,6 +50,19 @@ AP_ESCBase::AP_ESCBase()
 
 uint16_t AP_ESCBase::next_nonce()
 {
+    // The node keeps the last accepted nonce for replay protection, so a
+    // counter that restarts at 1 after a flight-controller reboot always
+    // collides with the previous session and the node refuses LOCK with
+    // ESCBUS_MAINT_ERR_NONCE (0x14).  Seed the sequence from the boot clock,
+    // which differs by orders of magnitude between boots, and keep it strictly
+    // increasing within one boot.
+    if (_nonce == 0) {
+        const uint32_t now = AP_HAL::micros();
+        _nonce = uint16_t((now ^ (now >> 16)) * 2654435761u);
+        if (_nonce == 0) {
+            _nonce = 1;
+        }
+    }
     _nonce++;
     if (_nonce == 0) {
         _nonce++;
