@@ -847,3 +847,19 @@ The remaining suspects are all outside the firmware: the FPC contacts for the
 data and FV lines (PCLK and SCCB share the same cable and do work), or the
 module itself. Before spending more time on the driver, prove the module on a
 known-good board or swap the cable.
+
+## ESC Bus bench notes (2026-11)
+
+- `AP_ESCBase` parameters are named with a **`SERVO_` prefix**: the subgroup in
+  `SRV_Channels.cpp` is `_ESCB_`, so `AP_GROUPINFO("POLL", ...)` becomes
+  `SERVO_ESCB_POLL`. Keep the suffix short: the full name is limited to 16
+  characters, and one character over does not fail the build. It panics at boot
+  in `AP_Param::check_var_info()` with the release-mode text
+  `Bad parameter table`, repeated every 200 ms, which looks like a dead UART.
+  `SERVO_ESCB_` alone is 11 characters, so only five remain for the name.
+- `SERVO_ESCB_LOCKS` (bitmask of nodes whose LOCK must be acknowledged, value
+  `0` meaning all six) is the only way to run an update session on a bench with
+  a subset of ESCs fitted. Leave the default in the field.
+- A failed live update leaves the FC session occupied: provisioning is then
+  refused with `REJECTED` until the session aborts or the FC is reset. Reset the
+  FC core (`pyocd ... -c "core 1" -c "reset" -c "go"`) between attempts.
