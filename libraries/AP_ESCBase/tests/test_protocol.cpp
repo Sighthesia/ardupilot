@@ -469,6 +469,14 @@ int main()
         CHECK(matcher.ack().status == MAINT_ERR_IO);
         CHECK(matcher.ack().status != MAINT_ERR_STATE);
 
+        // An ERR_IO ERASE may carry the ESC's flash-failure step code in
+        // series; other requests and statuses still require zero.
+        Frame erase_io_step {};
+        CHECK(build_ack_frame(3, MAINT_ERASE, MAINT_ERR_IO, 0x55, 4, session_token, erase_io_step));
+        matcher.expect(MAINT_ERASE, 3, 0x55, session_token);
+        CHECK(matcher.consume(erase_io_step) == MaintReply::FAILED);
+        CHECK(matcher.ack().status == MAINT_ERR_IO && matcher.ack().series == 4);
+
         // Arming guards: dedicated entry points and token presence.
         matcher.expect(MAINT_ENTER, 3, 1, session_token);
         CHECK(!matcher.pending());

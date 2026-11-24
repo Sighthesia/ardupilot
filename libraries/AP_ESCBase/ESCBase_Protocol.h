@@ -603,12 +603,14 @@ public:
         }
 
         // Block sequence: only a DATA reply may carry one, and it must be the
-        // block that was sent.
+        // block that was sent.  MAINT_ERR_IO is the one exception: ERASE uses
+        // series to carry the ESC's flash-failure step code so the cause can
+        // be told apart on the bench.  Every other status still requires zero.
         if (_request == MAINT_DATA) {
             if (ack.series != _series) {
                 return finish(MaintReply::FAILED, ack);
             }
-        } else if (ack.series != 0) {
+        } else if (ack.series != 0 && ack.status != MAINT_ERR_IO) {
             return finish(MaintReply::FAILED, ack);
         }
 
