@@ -151,6 +151,17 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         accepted = ESCBus::update_admission_allowed(_session, _provisioning) &&
                    _session.begin(admission, disarmed, safety_switch_not_engaged,
                                   emergency_stop, now_ms);
+        if (!accepted) {
+            // Temporary bring-up diagnostics: one line naming the condition that
+            // refused the session, so a bench failure is not silent.
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                          "ESCB begin no: adm=%u sess=%u prov=%u dis=%u sw=%u es=%u own=%lu nonce=%u",
+                          unsigned(ESCBus::update_admission_allowed(_session, _provisioning)),
+                          unsigned(_session.state() != ESCBus::UpdateSession::State::IDLE),
+                          unsigned(_provisioning.active()), unsigned(disarmed),
+                          unsigned(safety_switch_not_engaged), unsigned(emergency_stop),
+                          (unsigned long)context.owner, unsigned(admission.nonce));
+        }
         if (accepted) {
             _reply_context = context;
             // Admission is an output inhibition even before the first
