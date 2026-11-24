@@ -258,8 +258,14 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
         memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
         _suppress_push = true;
     } else {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ESCB prov refused cmd=%u",
-                      unsigned(request.command));
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "ESCB prov no: cmd=%u dis=%u sw=%u es=%u upd=%u prov=%u own=%lu",
+                      unsigned(request.command),
+                      unsigned(!hal.util->get_soft_armed()),
+                      unsigned(safety_switch_not_engaged()),
+                      unsigned(SRV_Channels::get_emergency_stop()),
+                      unsigned(_session.state() != ESCBus::UpdateSession::State::IDLE),
+                      unsigned(_provisioning.active()), (unsigned long)context.owner);
         queue_reply(rejected_provision_result(request, context.owner), context);
     }
     return accepted;
