@@ -351,7 +351,7 @@ int main()
         CHECK(session.state() == UpdateSession::State::ABORTING);
     }
 
-    // ---- the version 2 result envelope is fixed at 20 bytes
+    // ---- the version 2 result envelope is a 20-byte body plus the series byte
     {
         UpdateResult result;
         result.owner = source.owner;
@@ -363,7 +363,7 @@ int main()
         CHECK(encode_update_result(result, encoded) == UPDATE_RESULT_LEN);
         const uint8_t expected[UPDATE_RESULT_LEN] = {
             0xE2, 0x02, 0x01, 0x03, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
-            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00
         };
         CHECK(memcmp(encoded, expected, sizeof(expected)) == 0);
         UpdateResult decoded;

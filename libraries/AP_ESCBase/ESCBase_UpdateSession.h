@@ -370,6 +370,9 @@ struct UpdateResult {
     uint32_t offset = 0;   // DATA app-relative offset
     uint16_t length = 0;   // ERASE image length or DATA chunk length
     uint8_t esc_status = 0xFF; // raw MAINT_ACK status, 0xFF when not applicable
+    uint8_t series = 0;    // MAINT_ACK series byte as received; a refused
+                           // ERR_IO ERASE carries the flash-failure step
+                           // code there.  Zero when no ACK produced the result.
 };
 
 // Bounded event queue.  A slow consumer loses the oldest event rather than
@@ -412,15 +415,19 @@ private:
 
 // MAVLink-facing version 2 result carried in a SERIAL_CONTROL reply.  The
 // request envelope starts with word 0x02E1; the result starts with 0x02E2 so a
-// request can never be mistaken for a result.  The layout is fixed at 20
-// bytes:
+// request can never be mistaken for a result.  The layout is the fixed 20-byte
+// body below plus the series byte appended after it:
 //   0..1 word, 2 command, 3 node, 4..10 uid, 11 status,
-//   12..13 sequence, 14..16 offset, 17..18 length, 19 esc_status.
+//   12..13 sequence, 14..16 offset, 17..18 length, 19 esc_status, 20 series.
+// A reply that stops at the 20-byte body still decodes and its series reads as
+// zero.  The older uploader accepts only the 20-byte body, so it rejects the
+// extended reply instead of misreading the trailing byte as part of a field.
 constexpr uint8_t UPDATE_RESULT_MAGIC = 0xE2;
 constexpr uint8_t UPDATE_RESULT_VERSION = 0x02;
 constexpr uint16_t UPDATE_RESULT_WORD =
     uint16_t(UPDATE_RESULT_MAGIC) | (uint16_t(UPDATE_RESULT_VERSION) << 8);
-constexpr uint8_t UPDATE_RESULT_LEN = 20;
+constexpr uint8_t UPDATE_RESULT_BODY_LEN = 20;
+constexpr uint8_t UPDATE_RESULT_LEN = UPDATE_RESULT_BODY_LEN + 1;
 
 inline uint8_t encode_update_result(const UpdateResult &result, uint8_t out[UPDATE_RESULT_LEN])
 {
@@ -433,12 +440,13 @@ inline uint8_t encode_update_result(const UpdateResult &result, uint8_t out[UPDA
     put_le24(out + 14, result.offset);
     put_le16(out + 17, result.length);
     out[19] = result.esc_status;
+    out[UPDATE_RESULT_BODY_LEN] = result.series;
     return UPDATE_RESULT_LEN;
 }
 
 inline bool decode_update_result(const uint8_t *data, uint8_t len, UpdateResult &out)
 {
-    if (data == nullptr || len != UPDATE_RESULT_LEN ||
+    if (data == nullptr || (len != UPDATE_RESULT_LEN && len != UPDATE_RESULT_BODY_LEN) ||
         le16(data) != UPDATE_RESULT_WORD) {
         return false;
     }
@@ -475,6 +483,7 @@ inline bool decode_update_result(const uint8_t *data, uint8_t len, UpdateResult 
     out.offset = get_le24(data + 14);
     out.length = le16(data + 17);
     out.esc_status = data[19];
+    out.series = len > UPDATE_RESULT_BODY_LEN ? data[UPDATE_RESULT_BODY_LEN] : 0;
     return true;
 }
 
@@ -704,12 +713,14 @@ private:
     uint32_t reply_timeout_ms() const;
     void push_result(UpdateResultStatus status, uint8_t command, uint8_t node,
                      const uint8_t uid[7], uint16_t sequence, uint32_t offset,
-                     uint16_t length, uint8_t esc_status = 0xFF);
-    void push_active_result(UpdateResultStatus status, uint8_t esc_status = 0xFF);
-    void push_abort_result(UpdateResultStatus status, uint8_t esc_status = 0xFF);
+                     uint16_t length, uint8_t esc_status = 0xFF, uint8_t series = 0);
+    void push_active_result(UpdateResultStatus status, uint8_t esc_status = 0xFF,
+                            uint8_t series = 0);
+    void push_abort_result(UpdateResultStatus status, uint8_t esc_status = 0xFF,
+                           uint8_t series = 0);
     void start_abort(uint32_t now_ms,
                      UpdateResultStatus status = UpdateResultStatus::ABORTED,
-                     uint8_t esc_status = 0xFF);
+                     uint8_t esc_status = 0xFF, uint8_t series = 0);
     void fail_closed();
     bool arm_lock(uint8_t node, uint8_t seq);
     bool arm_identity(uint8_t request, uint8_t node, uint8_t seq);
@@ -881,14 +892,14 @@ inline bool UpdateSession::submit_transfer(const UpdateRequestContext &source,
 }
 
 inline void UpdateSession::start_abort(uint32_t now_ms, UpdateResultStatus status,
-                                       uint8_t esc_status)
+                                       uint8_t esc_status, uint8_t series)
 {
     if (_state == State::IDLE || _state == State::FAULT || _state == State::ABORTING ||
         _state == State::ABORTED || _state == State::EXITING ||
         _state == State::WAIT_NORMAL_LINK) {
         return;
     }
-    push_active_result(status, esc_status);
+    push_active_result(status, esc_status, series);
     _outstanding = false;
     _transfer_pending = false;
     _pending = TransferRequest {};
@@ -919,7 +930,7 @@ inline void UpdateSession::fail_closed()
 inline void UpdateSession::push_result(UpdateResultStatus status, uint8_t command,
                                        uint8_t node, const uint8_t uid[7],
                                        uint16_t sequence, uint32_t offset,
-                                       uint16_t length, uint8_t esc_status)
+                                       uint16_t length, uint8_t esc_status, uint8_t series)
 {
     UpdateResult result;
     result.owner = _source.owner;
@@ -933,14 +944,16 @@ inline void UpdateSession::push_result(UpdateResultStatus status, uint8_t comman
     result.offset = offset;
     result.length = length;
     result.esc_status = esc_status;
+    result.series = series;
     _results.push(result);
 }
 
-inline void UpdateSession::push_active_result(UpdateResultStatus status, uint8_t esc_status)
+inline void UpdateSession::push_active_result(UpdateResultStatus status, uint8_t esc_status,
+                                              uint8_t series)
 {
     if (_begin_pending) {
         push_result(status, uint8_t(UpdateCommand::BEGIN), _target, _uid,
-                    0, 0, 0, esc_status);
+                    0, 0, 0, esc_status, series);
         _begin_pending = false;
     }
     if (_transfer_active) {
@@ -948,18 +961,19 @@ inline void UpdateSession::push_active_result(UpdateResultStatus status, uint8_t
             _pending.command == TransferCommand::ERASE ? _pending.image_length :
             (_pending.command == TransferCommand::DATA ? _pending.chunk_len : 0);
         push_result(status, uint8_t(_pending.command), _pending.node, _pending.uid,
-                    _pending.sequence, _pending.offset, length, esc_status);
+                    _pending.sequence, _pending.offset, length, esc_status, series);
         _transfer_active = false;
     }
 }
 
-inline void UpdateSession::push_abort_result(UpdateResultStatus status, uint8_t esc_status)
+inline void UpdateSession::push_abort_result(UpdateResultStatus status, uint8_t esc_status,
+                                             uint8_t series)
 {
     if (!_abort_pending) {
         return;
     }
     push_result(status, uint8_t(UpdateCommand::ABORT), _target, _uid,
-                0, 0, 0, esc_status);
+                0, 0, 0, esc_status, series);
     _abort_pending = false;
 }
 
@@ -1316,7 +1330,8 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
     if (_state == State::ABORTING) {
         // ABORT is cleanup; a matching error reply still means the command
         // reached the node, and EXIT remains mandatory before normal output.
-        push_abort_result(UpdateResultStatus::COMPLETED, _matcher.ack().status);
+        push_abort_result(UpdateResultStatus::COMPLETED, _matcher.ack().status,
+                          _matcher.ack().series);
         _state = State::ABORTED;
         return;
     }
@@ -1325,7 +1340,8 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
         if (_state == State::EXITING) {
             fail_closed();
         } else {
-            start_abort(now_ms, UpdateResultStatus::FAILED, _matcher.ack().status);
+            start_abort(now_ms, UpdateResultStatus::FAILED, _matcher.ack().status,
+                        _matcher.ack().series);
         }
         return;
     }
@@ -1343,7 +1359,8 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
         _last_accepted_nonce = _nonce;
         _state = State::MAINTENANCE;
         _last_activity_ms = now_ms;
-        push_active_result(UpdateResultStatus::COMPLETED, _matcher.ack().status);
+        push_active_result(UpdateResultStatus::COMPLETED, _matcher.ack().status,
+                           _matcher.ack().series);
         return;
     }
     if (_state == State::EXITING) {
@@ -1398,7 +1415,8 @@ inline void UpdateSession::consume(const Frame &frame, uint32_t now_ms)
         fail_closed();
         return;
     }
-    push_active_result(UpdateResultStatus::COMPLETED, _matcher.ack().status);
+    push_active_result(UpdateResultStatus::COMPLETED, _matcher.ack().status,
+                       _matcher.ack().series);
     _pending = TransferRequest {};
     _transfer_pending = false;
     _last_activity_ms = now_ms;

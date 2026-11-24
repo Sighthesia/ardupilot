@@ -754,8 +754,11 @@ int main()
         CHECK(session.next_frame(2000, out));
         // The erase itself failed on the node.  That must reach the GCS as
         // ERR_IO and never as ERR_STATE, which would read as "the handshake
-        // is gone" and hide a flash failure behind a session problem.
-        CHECK(reply(session, out, MAINT_ERR_IO, token, 0, 2000));
+        // is gone" and hide a flash failure behind a session problem.  The
+        // ACK's series byte carries the flash step that failed and travels
+        // with the result so the uploader can tell a refused ERASE command
+        // from a read-back mismatch.
+        CHECK(reply(session, out, MAINT_ERR_IO, token, 6, 2000));
         CHECK(session.state() == UpdateSession::State::ABORTING);
         UpdateResult result;
         bool failed = false;
@@ -764,10 +767,28 @@ int main()
                 result.status == UpdateResultStatus::FAILED) {
                 CHECK(result.esc_status == MAINT_ERR_IO);
                 CHECK(result.esc_status != MAINT_ERR_STATE);
+                CHECK(result.series == 6);
                 failed = true;
             }
         }
         CHECK(failed);
+    }
+
+    // ---- results that no ACK produced carry no series byte
+    {
+        UpdateSession session;
+        CHECK(setup_maintenance(session));
+        CHECK(session.submit_transfer(
+            source, erase_request(UPDATE_MIN_IMAGE_LENGTH, 0), 2000));
+        UpdateResult result;
+        bool queued = false;
+        while (session.pop_result(result)) {
+            if (result.command == uint8_t(TransferCommand::ERASE)) {
+                CHECK(result.series == 0);
+                queued = true;
+            }
+        }
+        CHECK(queued);
     }
 
     // ---- request bounds, exact target and one outstanding transaction
@@ -1321,6 +1342,7 @@ int main()
         result.offset = 0x00A5EA;
         result.length = 22;
         result.esc_status = MAINT_ACCEPTED;
+        result.series = 6;
 
         uint8_t data[UPDATE_RESULT_LEN] {};
         CHECK(encode_update_result(result, data) == UPDATE_RESULT_LEN);
@@ -1328,7 +1350,9 @@ int main()
         CHECK(data[0] == UPDATE_RESULT_MAGIC);
         CHECK(data[1] == UPDATE_RESULT_VERSION);
         CHECK(UPDATE_RESULT_WORD == 0x02E2);
-        CHECK(UPDATE_RESULT_LEN == 20);
+        CHECK(UPDATE_RESULT_BODY_LEN == 20);
+        CHECK(UPDATE_RESULT_LEN == 21);
+        CHECK(data[UPDATE_RESULT_BODY_LEN] == result.series);
 
         UpdateResult parsed;
         CHECK(decode_update_result(data, sizeof(data), parsed));
@@ -1340,6 +1364,12 @@ int main()
         CHECK(parsed.offset == result.offset);
         CHECK(parsed.length == result.length);
         CHECK(parsed.esc_status == result.esc_status);
+        CHECK(parsed.series == result.series);
+
+        // A reply that stops at the 20-byte body still decodes with no series,
+        // which is what the older uploader accepts.
+        CHECK(decode_update_result(data, UPDATE_RESULT_BODY_LEN, parsed));
+        CHECK(parsed.series == 0);
 
         uint8_t changed[UPDATE_RESULT_LEN] {};
         memcpy(changed, data, sizeof(changed));
@@ -1366,7 +1396,7 @@ int main()
         memcpy(changed, data, sizeof(changed));
         changed[11] = uint8_t(UpdateResultStatus::ABORTED) + 1;
         CHECK(!decode_update_result(changed, sizeof(changed), parsed));
-        CHECK(!decode_update_result(data, UPDATE_RESULT_LEN - 1, parsed));
+        CHECK(!decode_update_result(data, UPDATE_RESULT_BODY_LEN - 1, parsed));
         CHECK(!decode_update_result(data, UPDATE_RESULT_LEN + 1, parsed));
         CHECK(!decode_update_result(nullptr, sizeof(data), parsed));
     }
