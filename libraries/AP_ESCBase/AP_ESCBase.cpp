@@ -246,6 +246,10 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
     // Expire a stale round first: the worker may have been starved, and a
     // refused request would otherwise look like a silent, permanent failure.
     _provisioning.tick(now_ms, true, true, false);
+    // An update session that the node never answered would otherwise hold the
+    // single slot and refuse provisioning too, which is what made a powered-down
+    // node need a flight-controller reboot before it could be assigned again.
+    _session.clear_fault(now_ms);
     const bool accepted = _provisioning.begin(context, request,
                                               !hal.util->get_soft_armed(),
                                               safety_switch_not_engaged(),
