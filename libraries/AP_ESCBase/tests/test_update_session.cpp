@@ -516,6 +516,16 @@ int main()
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.begin(admission, true, true, false, 1300));
+        // The driver clears the latch before a fresh BEGIN, so one failed
+        // session no longer parks every later attempt until a reboot.  begin()
+        // itself stays strict: it still refuses until the latch is cleared.
+        session.clear_fault();
+        CHECK(session.state() == UpdateSession::State::IDLE);
+        // The nonce is still single-use, so recovery needs a fresh one exactly
+        // as the driver's next_nonce() provides.
+        UpdateSession::Admission retry = admission;
+        retry.nonce = uint16_t(admission.nonce + 7);
+        CHECK(session.begin(retry, true, true, false, 1300));
     }
 
     // ---- an aborted admission cannot be reused or exited

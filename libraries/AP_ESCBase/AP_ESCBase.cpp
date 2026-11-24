@@ -148,6 +148,13 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
         // A provisioning round owns the same UART and the same output
         // inhibition, so an update session may not be admitted beside it.
         _session.set_lock_nodes(uint8_t(_lock_nodes));
+        if (disarmed && safety_switch_not_engaged && !emergency_stop) {
+            // A previous session that failed closed latches FAULT, which would
+            // otherwise refuse every later BEGIN until the flight controller is
+            // rebooted.  Clearing it here is safe: this path re-checks the same
+            // gates and begin() re-inhibits every output.
+            _session.clear_fault();
+        }
         accepted = ESCBus::update_admission_allowed(_session, _provisioning) &&
                    _session.begin(admission, disarmed, safety_switch_not_engaged,
                                   emergency_stop, now_ms);

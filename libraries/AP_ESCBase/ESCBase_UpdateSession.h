@@ -672,6 +672,16 @@ public:
         mask = uint8_t(mask & 0x3Fu);
         _lock_nodes = mask == 0 ? uint8_t(0x3Fu) : mask;
     }
+    // A session that failed closed latches FAULT, and begin() deliberately
+    // refuses to reuse an aborted admission.  The driver calls this only for a
+    // fresh BEGIN whose safety gates already hold, so recovery does not weaken
+    // that rule: it clears the latch, and the retry must pass every check again.
+    void clear_fault()
+    {
+        if (_state == State::FAULT) {
+            _state = State::IDLE;
+        }
+    }
     bool locks_complete() const
     {
         return (_locks.acked() & _lock_nodes) == _lock_nodes;
