@@ -607,26 +607,30 @@ int main()
         UpdateSession::OutFrame out;
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        // A DATA chunk is answered only after the node has programmed the
+        // chunk, so its window is the transfer window, not the control one.
+        // Every timestamp below moves with it: going back to an earlier instant
+        // would make the elapsed-time checks meaningless.
+        const uint32_t late = 2000 + UPDATE_TRANSFER_TIMEOUT_MS;
+        session.tick(late, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
-        CHECK(!session.submit_transfer(source, parsed, 2000 + UPDATE_REPLY_TIMEOUT_MS));
-        CHECK(session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(!session.submit_transfer(source, parsed, late));
+        CHECK(session.next_frame(late, out));
         CHECK(out.request == MAINT_ABORT);
         CHECK(out.request != MAINT_DATA);
 
         // Recovery is still unsafe: ABORT does not unlock, and EXIT after
         // ABORT terminates in a permanent FAULT with output blocked.
-        CHECK(reply(session, out, MAINT_ACCEPTED, 0, 0,
-                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(reply(session, out, MAINT_ACCEPTED, 0, 0, late));
         CHECK(session.state() == UpdateSession::State::ABORTED);
         CHECK(session.output_blocked());
-        CHECK(!session.request_exit(source, 3, uid, 2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(!session.request_exit(source, 3, uid, late));
         CHECK(session.state() == UpdateSession::State::FAULT);
         CHECK(session.output_blocked());
         CHECK(!session.normal_output_allowed());
-        CHECK(!session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(!session.next_frame(late, out));
         // The failed request cannot be replayed, even after the fault.
-        CHECK(!session.submit_transfer(source, parsed, 2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(!session.submit_transfer(source, parsed, late));
     }
 
     // ---- a reply that contradicts the parsed request fails closed
@@ -1128,15 +1132,17 @@ int main()
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         const UpdateSession::OutFrame data_sent = out;
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        // A DATA chunk waits for the node's program-and-ack, so this window is
+        // the transfer one; every timestamp moves with it.
+        const uint32_t late = 2000 + UPDATE_TRANSFER_TIMEOUT_MS;
+        session.tick(late, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.next_offset() == 0);
         CHECK(session.next_sequence() == 1);
-        CHECK(reply(session, data_sent, MAINT_ACCEPTED, token, 1,
-                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(reply(session, data_sent, MAINT_ACCEPTED, token, 1, late));
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.next_offset() == 0);
-        CHECK(session.next_frame(2000 + UPDATE_REPLY_TIMEOUT_MS, out));
+        CHECK(session.next_frame(late, out));
         CHECK(out.request == MAINT_ABORT);
     }
 
@@ -1147,14 +1153,14 @@ int main()
         CHECK(setup_maintenance(session));
         CHECK(start_receiving(session, UPDATE_MIN_IMAGE_LENGTH));
         UpdateSession::OutFrame out;
+        const uint32_t late = 2000 + UPDATE_TRANSFER_TIMEOUT_MS;
         CHECK(session.submit_transfer(source, data_request(1, 0, 1), 2000));
         CHECK(session.next_frame(2000, out));
-        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1,
-                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, late));
         CHECK(session.state() == UpdateSession::State::RECEIVING);
         CHECK(session.request_outstanding());
         CHECK(session.next_offset() == 0);
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        session.tick(late, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
     }
 
@@ -1614,20 +1620,20 @@ int main()
         UpdateResult result;
         while (session.pop_result(result)) {}
 
+        const uint32_t late = 2000 + UPDATE_TRANSFER_TIMEOUT_MS;
         CHECK(session.submit_transfer(source, data_request(1, 0, 1), 2000));
         CHECK(session.pop_result(result)); // DATA QUEUED
         UpdateSession::OutFrame out;
         CHECK(session.next_frame(2000, out));
         const UpdateSession::OutFrame sent = out;
-        session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
+        session.tick(late, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.pop_result(result));
         CHECK(result.command == uint8_t(TransferCommand::DATA));
         CHECK(result.status == UpdateResultStatus::TIMEOUT);
 
         // A late ACK cannot change the result or advance the transfer.
-        CHECK(reply(session, sent, MAINT_ACCEPTED, token, 1,
-                    2000 + UPDATE_REPLY_TIMEOUT_MS));
+        CHECK(reply(session, sent, MAINT_ACCEPTED, token, 1, late));
         CHECK(!session.pop_result(result));
         CHECK(session.next_offset() == 0);
         CHECK(session.next_sequence() == 1);

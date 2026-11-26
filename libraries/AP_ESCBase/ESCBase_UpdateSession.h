@@ -1009,6 +1009,12 @@ inline uint32_t UpdateSession::reply_timeout_ms() const
     switch (_state) {
     case State::ERASING:
     case State::VERIFYING:
+    // A DATA chunk makes the node program up to a chunk of flash bytes before it
+    // answers, and one IAP command per byte costs far more than the 20 ms a
+    // control-frame reply needs.  Timing out mid-chunk looked exactly like the
+    // node dropping off the bus: no answer, no reset flag, and the next request
+    // was served normally once the write finished.
+    case State::RECEIVING:
         return UPDATE_TRANSFER_TIMEOUT_MS;
     default:
         return UPDATE_REPLY_TIMEOUT_MS;

@@ -216,6 +216,12 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
     _session.tick(now_ms, !hal.util->get_soft_armed(),
                   safety_switch_not_engaged(),
                   SRV_Channels::get_emergency_stop());
+    // A transfer refused or timed out earlier latches the session, and every
+    // later ERASE then comes back REJECTED until the flight controller is
+    // rebooted.  clear_fault() only abandons a session that has been silent for
+    // the normal-link window (or a latched FAULT), so the retry still has to
+    // pass every admission check from scratch.
+    _session.clear_fault(now_ms);
     const bool accepted = _session.submit_transfer(context, request, now_ms);
     if (!accepted) {
         queue_reply(rejected_transfer_result(request, context.owner), context);
