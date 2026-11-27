@@ -864,17 +864,26 @@ known-good board or swap the cable.
   refused with `REJECTED` until the session aborts or the FC is reset. Reset the
   FC core (`pyocd ... -c "core 1" -c "reset" -c "go"`) between attempts.
 
-### The flight controller can hang during long ESC-Bus update runs
+### The console goes silent during long update runs without the FC hanging
 
-Bench observation (2026-11-26): while driving a 1309-chunk ESC firmware transfer
-over SERIAL_CONTROL, the flight controller sometimes stops emitting heartbeats
-entirely.  It is not a wiring fault - a manual reset brings it straight back, and
-the ESC keeps answering provisioning the whole time.  Treat "console is dead"
-during these runs as "the FC hung" first, and only then check the wires.
+Bench observation (2026-11-26): during a 1309-chunk SERIAL_CONTROL transfer the
+console sometimes stops emitting heartbeats and the uploader reports "no
+matching FC heartbeat".  A manual reset brings it back, which made it look like
+a hung MCU.
 
-Nothing has root-caused it yet.  Candidates, in order: a busy-wait or unbounded
-loop in the SERIAL_CONTROL path while a transfer is outstanding, the update
-session's own timeout bookkeeping, or the 20 s long-work window interacting with
-the 400 Hz scheduler.  When it reproduces, read `infineon_boot_marker` over SWD
-(15 means the main loop is alive) and dump the task stacks with
-`Tools/scripts/ululu_task_probe.py` before resetting.
+It is not a hang.  Measured while the console was silent:
+
+```
+xTickCount        advancing (~1000 ticks/s), task switches between APM_MAIN
+                  and Timer Process
+SCB0_CTRL         0x82000007   (UART enabled)
+UART_TX_FIFO_STATUS 0          (empty)
+DW1 ch16 (console TX) enabled=0 (idle)
+```
+
+So the scheduler runs and the UART is idle: nobody is writing to SERIAL0.  The
+next thing to find is which task holds the GCS link or the ESC-bus semaphore at
+that moment - the ESC-bus thread takes `_sem` around every frame at 1 kHz and
+the SERIAL_CONTROL path takes the same lock, so a stalled ESC-bus write is the
+prime suspect.  `Tools/scripts/ululu_task_probe.py` prints only the running
+task; dumping every TCB (or the mutex owner) is what this needs next.
