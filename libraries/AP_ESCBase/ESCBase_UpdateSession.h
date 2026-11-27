@@ -552,6 +552,9 @@ private:
 // resending the request.
 constexpr uint32_t UPDATE_REPLY_TIMEOUT_MS = 20;
 constexpr uint32_t UPDATE_TRANSFER_TIMEOUT_MS = 5000;
+// Bounded long-work window: erase progress and the whole-image verify both
+// answer inside it, and a single lost answer does not end the session.
+constexpr uint32_t UPDATE_LONG_WORK_TIMEOUT_MS = 20000;
 constexpr uint32_t UPDATE_ADMISSION_TIMEOUT_MS = 3000;
 constexpr uint32_t UPDATE_MAINTENANCE_TIMEOUT_MS = 30000;
 constexpr uint32_t UPDATE_NORMAL_LINK_TIMEOUT_MS = 1000;
@@ -621,8 +624,36 @@ public:
     // image contract before the session advances.  Exactly one request may be
     // outstanding, and next_frame() is what actually puts it on the wire.  A
     // rejected request changes nothing.
+    // reject_reason, when given, receives the code of the first precondition
+    // that refused the request; the driver puts it in the reply's series byte.
+    // Two requests are the same transfer when every field that reaches the wire
+    // matches; chunk bytes are compared too, so a retry can never smuggle
+    // different data under the same sequence number.
+    static bool same_transfer(const TransferRequest &a, const TransferRequest &b)
+    {
+        if (a.command != b.command || a.node != b.node ||
+            a.image_length != b.image_length || a.image_crc32 != b.image_crc32 ||
+            a.image_origin != b.image_origin || a.image_abi != b.image_abi ||
+            a.sequence != b.sequence || a.offset != b.offset ||
+            a.chunk_len != b.chunk_len) {
+            return false;
+        }
+        for (uint8_t index = 0; index < sizeof(a.uid); index++) {
+            if (a.uid[index] != b.uid[index]) {
+                return false;
+            }
+        }
+        for (uint8_t index = 0; index < a.chunk_len; index++) {
+            if (a.chunk[index] != b.chunk[index]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool submit_transfer(const UpdateRequestContext &source,
-                         const TransferRequest &request, uint32_t now_ms);
+                         const TransferRequest &request, uint32_t now_ms,
+                         uint8_t *reject_reason = nullptr);
 
     // Fill the next request to transmit.  The caller must not call this for a
     // frame it cannot write; on a failed write it must call send_failed().
@@ -688,7 +719,15 @@ public:
         // rebooted, which is exactly what happened on the bench.  After the
         // normal-link window with no activity the session is abandoned: outputs
         // stay inhibited because the caller re-asserts that on every BEGIN.
-        if (_state != State::IDLE &&
+        // Only a session that failed closed may be abandoned.  An active
+        // session -- a transfer that is simply slow between two chunks -- must
+        // never be dropped: the one-second inactivity window is a fault
+        // recovery rule, not a data-phase timeout, and applying it to a live
+        // transfer threw the session back to IDLE in the middle of the image.
+        const bool recoverable =
+            _state == State::ABORTING || _state == State::ABORTED ||
+            _state == State::EXITING || _state == State::WAIT_NORMAL_LINK;
+        if (recoverable &&
             elapsed_ms(now_ms, _last_activity_ms, UPDATE_NORMAL_LINK_TIMEOUT_MS)) {
             _abort_pending = false;
             _begin_pending = false;
@@ -782,6 +821,13 @@ private:
     MaintReplyMatcher _matcher;
 
     TransferRequest _pending;
+    /* The request currently on the wire.  The ESC bus has no retransmission of
+     * its own and the node polls its UART while it programs a chunk, so a single
+     * corrupted frame would otherwise stall the transfer until the window
+     * expires.  Keeping the sent request lets an identical retry be re-sent
+     * instead of refused, which changes no safety rule: it is the same command,
+     * sequence, offset, length and token. */
+    TransferRequest _outstanding_request;
     bool _transfer_pending = false;
     uint16_t _image_length = 0;
     uint32_t _image_crc32 = 0;
@@ -855,10 +901,41 @@ inline bool UpdateSession::begin(const Admission &admission, bool disarmed,
 
 inline bool UpdateSession::submit_transfer(const UpdateRequestContext &source,
                                            const TransferRequest &request,
-                                           uint32_t now_ms)
+                                           uint32_t now_ms,
+                                           uint8_t *reject_reason)
 {
-    if (!same_source(source) || !same_target(request.node, request.uid) ||
-        _outstanding || _transfer_pending || !_safety_ok || _token == 0) {
+    // A refused request answers REJECTED with no other detail, which on the
+    // bench is indistinguishable from "the node went away".  The reason code
+    // travels in the reply's series byte: 1 source/target, 2 outstanding,
+    // 3 transfer pending, 4 safety, 5 token, 6 state, 7 sequence, 8 offset,
+    // 9 chunk length, 10 range, 11 fixed header fields, 12 zero sequence.
+    if (!same_source(source) || !same_target(request.node, request.uid)) {
+        if (reject_reason != nullptr) { *reject_reason = 1; }
+        return false;
+    }
+    if (_outstanding && same_transfer(request, _outstanding_request)) {
+        // A retry of the request that is still on the wire.  Nothing has been
+        // acknowledged, the session has not advanced, and re-sending the exact
+        // same frame is what a lossy bus needs; the matcher is reset so the
+        // answer is correlated against this transmission.
+        _outstanding = false;
+        _pending = request;
+        _transfer_pending = true;
+        _matcher.reset();
+        _last_activity_ms = now_ms;
+        const uint16_t retry_length =
+            request.command == TransferCommand::ERASE ? request.image_length :
+            (request.command == TransferCommand::DATA ? request.chunk_len : 0);
+        push_result(UpdateResultStatus::QUEUED, uint8_t(request.command),
+                    request.node, request.uid, request.sequence, request.offset,
+                    retry_length);
+        return true;
+    }
+    if (_outstanding || _transfer_pending || !_safety_ok || _token == 0) {
+        if (reject_reason != nullptr) {
+            *reject_reason = _outstanding ? 2 : (_transfer_pending ? 3
+                                 : (!_safety_ok ? 4 : 5));
+        }
         return false;
     }
 
@@ -875,12 +952,34 @@ inline bool UpdateSession::submit_transfer(const UpdateRequestContext &source,
         _state = State::ERASING;
         break;
     case TransferCommand::DATA:
-        if (_state != State::RECEIVING || request.image_length != 0 ||
-            request.image_crc32 != 0 || request.image_origin != 0 ||
-            request.image_abi != 0 || request.sequence == 0 ||
-            request.sequence != _next_sequence || request.offset != _next_offset ||
-            request.chunk_len == 0 || request.chunk_len > UPDATE_MAX_CHUNK ||
-            request.offset + request.chunk_len > _image_length) {
+        if (_state != State::RECEIVING) {
+            // 20 + the state the session is actually in: knowing it left
+            // RECEIVING is not the same as knowing where it went (ABORTING from
+            // a safety blip, ABORTED after a timeout, COMMITTED after a RUN...).
+            if (reject_reason != nullptr) {
+                *reject_reason = uint8_t(20u + uint8_t(_state));
+            }
+            return false;
+        }
+        if (request.image_length != 0 || request.image_crc32 != 0 ||
+            request.image_origin != 0 || request.image_abi != 0) {
+            if (reject_reason != nullptr) { *reject_reason = 11; }
+            return false;
+        }
+        if (request.sequence == 0 || request.sequence != _next_sequence) {
+            if (reject_reason != nullptr) { *reject_reason = 7; }
+            return false;
+        }
+        if (request.offset != _next_offset) {
+            if (reject_reason != nullptr) { *reject_reason = 8; }
+            return false;
+        }
+        if (request.chunk_len == 0 || request.chunk_len > UPDATE_MAX_CHUNK) {
+            if (reject_reason != nullptr) { *reject_reason = 9; }
+            return false;
+        }
+        if (request.offset + request.chunk_len > _image_length) {
+            if (reject_reason != nullptr) { *reject_reason = 10; }
             return false;
         }
         break;
@@ -1008,7 +1107,10 @@ inline uint32_t UpdateSession::reply_timeout_ms() const
 {
     switch (_state) {
     case State::ERASING:
-    case State::VERIFYING:
+        // One progress answer per erased page, but a single lost answer must
+        // not end the session: erasing 81 pages is bounded work and the window
+        // is the only recovery path the protocol has.
+        return UPDATE_LONG_WORK_TIMEOUT_MS;
     // A DATA chunk makes the node program up to a chunk of flash bytes before it
     // answers, and one IAP command per byte costs far more than the 20 ms a
     // control-frame reply needs.  Timing out mid-chunk looked exactly like the
@@ -1016,6 +1118,11 @@ inline uint32_t UpdateSession::reply_timeout_ms() const
     // was served normally once the write finished.
     case State::RECEIVING:
         return UPDATE_TRANSFER_TIMEOUT_MS;
+    case State::VERIFYING:
+        // VERIFY reads the whole image, compares its CRC and commits the
+        // manifest before it answers; that is bounded work but far longer than
+        // a page erase, and the node answers progress only once.
+        return UPDATE_LONG_WORK_TIMEOUT_MS;
     default:
         return UPDATE_REPLY_TIMEOUT_MS;
     }
@@ -1300,6 +1407,7 @@ inline bool UpdateSession::next_frame(uint32_t now_ms, OutFrame &out)
         return false;
     }
     _seq = seq;
+    _outstanding_request = _pending;
     _outstanding = true;
     _outstanding_node = node;
     _sent_ms = now_ms;

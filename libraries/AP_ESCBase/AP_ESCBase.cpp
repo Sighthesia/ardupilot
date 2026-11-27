@@ -222,9 +222,15 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
     // the normal-link window (or a latched FAULT), so the retry still has to
     // pass every admission check from scratch.
     _session.clear_fault(now_ms);
-    const bool accepted = _session.submit_transfer(context, request, now_ms);
+    uint8_t reason = 0;
+    const bool accepted = _session.submit_transfer(context, request, now_ms, &reason);
     if (!accepted) {
-        queue_reply(rejected_transfer_result(request, context.owner), context);
+        ESCBus::UpdateResult rejected = rejected_transfer_result(request, context.owner);
+        // The wire has no field for "why", and on the bench a silent refusal is
+        // indistinguishable from a node that stopped answering.  The series
+        // byte is free on REJECTED.
+        rejected.series = reason;
+        queue_reply(rejected, context);
     }
     return accepted;
 }

@@ -524,7 +524,18 @@ int main()
         CHECK(!session.submit_transfer(source, parsed, 2000));
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
-        CHECK(!session.submit_transfer(source, parsed, 2000));
+        // An identical retry of the outstanding request is re-sent rather than
+        // refused: the bus has no retransmission of its own, and nothing has
+        // been acknowledged, so the session has not advanced.
+        CHECK(session.submit_transfer(source, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_ERASE);
+        // A different request is still refused while one is outstanding.
+        {
+            TransferRequest other = parsed;
+            other.image_length = (uint16_t)(UPDATE_MIN_IMAGE_LENGTH + 22);
+            CHECK(!session.submit_transfer(source, other, 2000));
+        }
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::RECEIVING);
         CHECK(session.image_length() == UPDATE_MIN_IMAGE_LENGTH);
@@ -548,7 +559,16 @@ int main()
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_DATA);
         CHECK(out.node == 3);
-        CHECK(!session.submit_transfer(source, parsed, 2000));
+        // Identical retry: re-sent, not refused (see the ERASE case above).
+        CHECK(session.submit_transfer(source, parsed, 2000));
+        CHECK(session.next_frame(2000, out));
+        CHECK(out.request == MAINT_DATA);
+        // A different chunk is still refused while this one is outstanding.
+        {
+            TransferRequest other = parsed;
+            other.chunk[0] = (uint8_t)(other.chunk[0] ^ 0xFF);
+            CHECK(!session.submit_transfer(source, other, 2000));
+        }
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 1, 2000));
         CHECK(session.next_sequence() == 2);
         CHECK(session.next_offset() == 22);
@@ -1075,10 +1095,12 @@ int main()
         CHECK(session.request_outstanding());
 
         // Progress refreshes the activity clock, not the request window: a node
-        // that stops mid-erase still fails closed on the first deadline.
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
+        // that stops mid-erase still fails closed on the first deadline.  That
+        // deadline is the long-work one, because a single lost progress answer
+        // must not end an erase that is still running.
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS - 1, true, true, false);
         CHECK(session.state() == UpdateSession::State::ERASING);
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(!session.request_outstanding());
         CHECK(session.output_blocked());
@@ -1086,7 +1108,7 @@ int main()
 
         // A late progress answer is not a second admission of the erase.
         CHECK(reply(session, out, MAINT_ACCEPTED, token, 3,
-                    2000 + UPDATE_TRANSFER_TIMEOUT_MS));
+                    2000 + UPDATE_LONG_WORK_TIMEOUT_MS));
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.output_blocked());
     }
@@ -1108,18 +1130,18 @@ int main()
         CHECK(session.next_frame(2000, out));
         CHECK(out.request == MAINT_ERASE);
         const UpdateSession::OutFrame erase_sent = out;
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS - 1, true, true, false);
         CHECK(session.state() == UpdateSession::State::ERASING);
         CHECK(session.request_outstanding());
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(!session.request_outstanding());
         CHECK(session.output_blocked());
         // A late ERASE ACK cannot turn the timeout into a success.
         CHECK(reply(session, erase_sent, MAINT_ACCEPTED, token, 0,
-                    2000 + UPDATE_TRANSFER_TIMEOUT_MS));
+                    2000 + UPDATE_LONG_WORK_TIMEOUT_MS));
         CHECK(session.state() == UpdateSession::State::ABORTING);
-        CHECK(session.next_frame(2000 + UPDATE_TRANSFER_TIMEOUT_MS, out));
+        CHECK(session.next_frame(2000 + UPDATE_LONG_WORK_TIMEOUT_MS, out));
         CHECK(out.request == MAINT_ABORT);
     }
 
@@ -1180,10 +1202,13 @@ int main()
         CHECK(reply(session, out, MAINT_CRC_MATCHED, token, 0, 2000));
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(!session.verified());
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        // VERIFY has its own, longer window: the node reads the whole image and
+        // commits the manifest before it answers.
+        const uint32_t verify_deadline = 2000 + UPDATE_LONG_WORK_TIMEOUT_MS;
+        session.tick(verify_deadline, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(!session.verified());
-        CHECK(session.next_frame(2000 + UPDATE_TRANSFER_TIMEOUT_MS, out));
+        CHECK(session.next_frame(verify_deadline, out));
         CHECK(out.request == MAINT_ABORT);
     }
 
@@ -1653,10 +1678,11 @@ int main()
         session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ERASING);
         CHECK(session.request_outstanding());
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS - 1, true, true, false);
+        // ERASE answers inside the long-work window, so that is its deadline.
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS - 1, true, true, false);
         CHECK(session.state() == UpdateSession::State::ERASING);
         CHECK(session.request_outstanding());
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.pop_result(result));
         CHECK(result.command == uint8_t(TransferCommand::ERASE));
@@ -1686,7 +1712,9 @@ int main()
         session.tick(2000 + UPDATE_REPLY_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::VERIFYING);
         CHECK(session.request_outstanding());
-        session.tick(2000 + UPDATE_TRANSFER_TIMEOUT_MS, true, true, false);
+        // The VERIFY window is the long one: reading the image and committing
+        // the manifest both happen before the terminal answer.
+        session.tick(2000 + UPDATE_LONG_WORK_TIMEOUT_MS, true, true, false);
         CHECK(session.state() == UpdateSession::State::ABORTING);
         CHECK(session.pop_result(result));
         CHECK(result.command == uint8_t(TransferCommand::VERIFY));
