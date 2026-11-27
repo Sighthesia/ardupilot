@@ -91,6 +91,23 @@ static ESCBus::UpdateResult rejected_session_result(const ESCBus::UpdateRequest 
     return result;
 }
 
+// The GCS thread must never block on the ESC-bus lock.  A stalled ESC-bus write
+// holds it for a whole frame period and, with a blocking take, that stops every
+// MAVLink transmission on the console link - heartbeats included - which is
+// indistinguishable from a hung flight controller.  Busy is answered as a
+// refusal and retried by the operator; it never stalls the vehicle.
+class ESCBaseTryLock {
+public:
+    explicit ESCBaseTryLock(HAL_Semaphore *sem) : _sem(sem), _ok(sem != nullptr && sem->take(0)) {}
+    ~ESCBaseTryLock() { if (_ok) { _sem->give(); } }
+    ESCBaseTryLock(const ESCBaseTryLock &) = delete;
+    ESCBaseTryLock &operator=(const ESCBaseTryLock &) = delete;
+    bool ok() const { return _ok; }
+private:
+    HAL_Semaphore *_sem;
+    bool _ok;
+};
+
 static ESCBus::UpdateResult rejected_transfer_result(const ESCBus::TransferRequest &request,
                                                       uint32_t owner)
 {
@@ -132,7 +149,10 @@ bool AP_ESCBase::request_update_session(const ESCBus::UpdateRequest &request,
     }
 
     const uint32_t now_ms = AP_HAL::millis();
-    WITH_SEMAPHORE(_sem);
+    ESCBaseTryLock lock(_sem);
+    if (!lock.ok()) {
+        return false;
+    }
 
     bool accepted = false;
     switch (request.command) {
@@ -209,7 +229,10 @@ bool AP_ESCBase::request_transfer(const ESCBus::TransferRequest &request,
     }
 
     const uint32_t now_ms = AP_HAL::millis();
-    WITH_SEMAPHORE(_sem);
+    ESCBaseTryLock lock(_sem);
+    if (!lock.ok()) {
+        return false;
+    }
     // submit_transfer() sees only the last tick().  Refresh the live safety
     // gate here so a request that may write flash is never admitted on a stale
     // disarmed sample; an unsafe sample aborts the session instead.
@@ -254,7 +277,10 @@ bool AP_ESCBase::request_provisioning(const ESCBus::ProvisionRequest &request,
     }
 
     const uint32_t now_ms = AP_HAL::millis();
-    WITH_SEMAPHORE(_sem);
+    ESCBaseTryLock lock(_sem);
+    if (!lock.ok()) {
+        return false;
+    }
     // Expire a stale round first: the worker may have been starved, and a
     // refused request would otherwise look like a silent, permanent failure.
     _provisioning.tick(now_ms, true, true, false);
@@ -316,7 +342,12 @@ void AP_ESCBase::forward_results(ESCBus::UpdateResultQueue &results)
 void AP_ESCBase::send_pending_replies()
 {
     {
-        WITH_SEMAPHORE(_sem);
+        ESCBaseTryLock lock(_sem);
+        if (!lock.ok()) {
+            // The ESC bus is mid-frame; the results stay queued for the next
+            // pass rather than blocking the MAVLink thread on the lock.
+            return;
+        }
         forward_results(_session.results());
         forward_results(_provisioning.results());
     }
