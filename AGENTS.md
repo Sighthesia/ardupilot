@@ -863,3 +863,18 @@ known-good board or swap the cable.
 - A failed live update leaves the FC session occupied: provisioning is then
   refused with `REJECTED` until the session aborts or the FC is reset. Reset the
   FC core (`pyocd ... -c "core 1" -c "reset" -c "go"`) between attempts.
+
+### The flight controller can hang during long ESC-Bus update runs
+
+Bench observation (2026-11-26): while driving a 1309-chunk ESC firmware transfer
+over SERIAL_CONTROL, the flight controller sometimes stops emitting heartbeats
+entirely.  It is not a wiring fault - a manual reset brings it straight back, and
+the ESC keeps answering provisioning the whole time.  Treat "console is dead"
+during these runs as "the FC hung" first, and only then check the wires.
+
+Nothing has root-caused it yet.  Candidates, in order: a busy-wait or unbounded
+loop in the SERIAL_CONTROL path while a transfer is outstanding, the update
+session's own timeout bookkeeping, or the 20 s long-work window interacting with
+the 400 Hz scheduler.  When it reproduces, read `infineon_boot_marker` over SWD
+(15 means the main loop is alive) and dump the task stacks with
+`Tools/scripts/ululu_task_probe.py` before resetting.
