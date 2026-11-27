@@ -40,9 +40,14 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
         return ;
     }
     //init GPIO
+    /* CY_GPIO_DM_HIGHZ is drive mode 0 on this part, i.e. ANALOG with the input
+     * buffer on: the pin cannot read a logic level at all, so the UART receives
+     * nothing while its transmit half works.  Measured on P0.0 (SERIAL0 RX),
+     * CFG nibble 0x8.  A resistive pull-up keeps the input digital and defines
+     * the idle level when the far end is unplugged. */
      Cy_GPIO_Pin_FastInit(MAKE_PORT(def_uart_info.rx),
                         MAKE_NUM(def_uart_info.rx),
-                        CY_GPIO_DM_HIGHZ,
+                        CY_GPIO_DM_PULLUP,
                         1u,
                         (en_hsiom_sel_t)def_uart_info.rxhsiom);
 
@@ -51,6 +56,18 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
                         CY_GPIO_DM_STRONG_IN_OFF,
                         1u,
                         (en_hsiom_sel_t)def_uart_info.txhsiom);
+
+    /* An SCB with no clock does not latch configuration writes, so the
+     * peripheral clock must be running before Cy_SCB_UART_Init().  The same
+     * ordering defect left the SPI buses silently inert on this board. */
+    if (b == 0) {
+        b = def_uart_info.baudrate;
+    }
+    baud = b;
+    const uint32_t uart_clock_divider = uart_divider(PERIPHERAL_CLOCK, b);
+    infineon_init_clock((en_clk_dst_t)def_uart_info.clk_dst,
+                        CY_SYSCLK_DIV_8_BIT, def_uart_info.divider,
+                        uart_clock_divider);
 
     const cy_stc_scb_uart_config_t uart_config =
     {
@@ -85,19 +102,6 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
     cy_en_scb_uart_status_t status;
     status = Cy_SCB_UART_Init((CySCB_Type*)def_uart_info.scb, &uart_config, &uart_context);
     CY_ASSERT(status == CY_SCB_UART_SUCCESS);
-
-    //assign clock
-    if(b == 0)
-    {
-        b = def_uart_info.baudrate;
-    }
-        baud = b;
-    const uint32_t dummy = uart_divider(PERIPHERAL_CLOCK, b);
-    infineon_init_clock(
-        (en_clk_dst_t)def_uart_info.clk_dst,
-        CY_SYSCLK_DIV_8_BIT,
-        def_uart_info.divider,
-    dummy);
 
     //Enable
     Cy_SCB_UART_Enable((CySCB_Type*)def_uart_info.scb);
