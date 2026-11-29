@@ -887,3 +887,26 @@ that moment - the ESC-bus thread takes `_sem` around every frame at 1 kHz and
 the SERIAL_CONTROL path takes the same lock, so a stalled ESC-bus write is the
 prime suspect.  `Tools/scripts/ululu_task_probe.py` prints only the running
 task; dumping every TCB (or the mutex owner) is what this needs next.
+
+## ESC Bus field update is retired (2026-11)
+
+The ESC-side bootloader chain never completed a `VERIFY` on hardware, so the
+update path is parked and the ESCs are delivered as **per-node images with a
+compile-time address** (`ESCBUS_FIXED_NODE=n` in the ESC repository), flashed
+over STC ISP.  What stays in use here is only the 1 kHz control path: the
+flight controller broadcasts `CTRL` frames and each ESC takes the throttle byte
+from its own slot (`escbus_ctrl_for_node()`), so **no provisioning and no
+`ASSIGN` is involved** in normal operation.
+
+Consequences for this repository:
+
+- `AP_ESCBase`'s update session, provisioning and `SERIAL_CONTROL` typed
+  contract remain in the tree but are not exercised; do not build a feature on
+  top of them without first re-opening the ESC-side failure.
+- The ESC's node id is now a build property, not a runtime one: the
+  authoritative mapping is the hand-edited `node_map.json` in the escupdate
+  tools repository, and `uid_registry.json` is history.
+- The ESC-side failure analysis, the measurements that bounded it and the
+  remaining two candidates are recorded in the ESC repository at
+  `docs/BOOTLOADER_ARCHIVE.md`; that document is the entry point if the update
+  path is ever resumed.
