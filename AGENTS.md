@@ -863,3 +863,50 @@ known-good board or swap the cable.
 - A failed live update leaves the FC session occupied: provisioning is then
   refused with `REJECTED` until the session aborts or the FC is reset. Reset the
   FC core (`pyocd ... -c "core 1" -c "reset" -c "go"`) between attempts.
+
+### The console goes silent during long update runs without the FC hanging
+
+Bench observation (2026-11-26): during a 1309-chunk SERIAL_CONTROL transfer the
+console sometimes stops emitting heartbeats and the uploader reports "no
+matching FC heartbeat".  A manual reset brings it back, which made it look like
+a hung MCU.
+
+It is not a hang.  Measured while the console was silent:
+
+```
+xTickCount        advancing (~1000 ticks/s), task switches between APM_MAIN
+                  and Timer Process
+SCB0_CTRL         0x82000007   (UART enabled)
+UART_TX_FIFO_STATUS 0          (empty)
+DW1 ch16 (console TX) enabled=0 (idle)
+```
+
+So the scheduler runs and the UART is idle: nobody is writing to SERIAL0.  The
+next thing to find is which task holds the GCS link or the ESC-bus semaphore at
+that moment - the ESC-bus thread takes `_sem` around every frame at 1 kHz and
+the SERIAL_CONTROL path takes the same lock, so a stalled ESC-bus write is the
+prime suspect.  `Tools/scripts/ululu_task_probe.py` prints only the running
+task; dumping every TCB (or the mutex owner) is what this needs next.
+
+## ESC Bus field update is retired (2026-11)
+
+The ESC-side bootloader chain never completed a `VERIFY` on hardware, so the
+update path is parked and the ESCs are delivered as **per-node images with a
+compile-time address** (`ESCBUS_FIXED_NODE=n` in the ESC repository), flashed
+over STC ISP.  What stays in use here is only the 1 kHz control path: the
+flight controller broadcasts `CTRL` frames and each ESC takes the throttle byte
+from its own slot (`escbus_ctrl_for_node()`), so **no provisioning and no
+`ASSIGN` is involved** in normal operation.
+
+Consequences for this repository:
+
+- `AP_ESCBase`'s update session, provisioning and `SERIAL_CONTROL` typed
+  contract remain in the tree but are not exercised; do not build a feature on
+  top of them without first re-opening the ESC-side failure.
+- The ESC's node id is now a build property, not a runtime one: the
+  authoritative mapping is the hand-edited `node_map.json` in the escupdate
+  tools repository, and `uid_registry.json` is history.
+- The ESC-side failure analysis, the measurements that bounded it and the
+  remaining two candidates are recorded in the ESC repository at
+  `docs/BOOTLOADER_ARCHIVE.md`; that document is the entry point if the update
+  path is ever resumed.
