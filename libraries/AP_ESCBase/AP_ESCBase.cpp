@@ -98,13 +98,13 @@ static ESCBus::UpdateResult rejected_session_result(const ESCBus::UpdateRequest 
 // refusal and retried by the operator; it never stalls the vehicle.
 class ESCBaseTryLock {
 public:
-    explicit ESCBaseTryLock(HAL_Semaphore *sem) : _sem(sem), _ok(sem != nullptr && sem->take(0)) {}
-    ~ESCBaseTryLock() { if (_ok) { _sem->give(); } }
+    explicit ESCBaseTryLock(HAL_Semaphore &sem) : _sem(sem), _ok(sem.take(0)) {}
+    ~ESCBaseTryLock() { if (_ok) { _sem.give(); } }
     ESCBaseTryLock(const ESCBaseTryLock &) = delete;
     ESCBaseTryLock &operator=(const ESCBaseTryLock &) = delete;
     bool ok() const { return _ok; }
 private:
-    HAL_Semaphore *_sem;
+    HAL_Semaphore &_sem;
     bool _ok;
 };
 
