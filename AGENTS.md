@@ -910,3 +910,27 @@ Consequences for this repository:
   remaining two candidates are recorded in the ESC repository at
   `docs/BOOTLOADER_ARCHIVE.md`; that document is the entry point if the update
   path is ever resumed.
+
+### A stuck update session silently stops the throttle stream
+
+`AP_ESCBase` only transmits the 1 kHz `CTRL` frames while no update session
+holds the bus:
+
+```cpp
+normal_frame_allowed = _session.normal_frame_allowed() && !_provisioning.active();
+```
+
+One `BEGIN` that never reaches a terminal state - a wrong UID, a node that does
+not answer `HELLO`, an operator `ABORT` the session does not accept - therefore
+stops every throttle frame for as long as that state lasts, and the session
+state lives only in RAM, so it survives until the flight controller reboots.
+
+The failure is indistinguishable from dead hardware: the ESCs receive nothing
+(lamp dark, no arming tone, no motor response), the flight controller reports a
+healthy link, and `SERIAL3_PROTOCOL` is still correct.  Measured on the bench:
+the ESC-bus TX pin sits **constantly high** with no bursts, which is the one
+direct observation that separates this from a bus or ESC fault.
+
+Before diagnosing an ESC that "stopped answering", reset the flight controller
+and confirm the CTRL bursts are back on the scope; treat a probe that ends
+without a terminal result as leaving the bus unusable until then.
