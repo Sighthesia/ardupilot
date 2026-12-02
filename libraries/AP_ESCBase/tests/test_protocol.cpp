@@ -169,19 +169,22 @@ int main()
     parser.reset();
     CHECK(parse(parser, good, frame));
     ReplyWindow reply {100,3,16};
-    CHECK(reply.accept(frame, 940));
-    CHECK(!reply.accept(frame, 941));
+    CHECK(reply.accept(frame, 100 + REPLY_TIMEOUT_US));
+    CHECK(!reply.accept(frame, 100 + REPLY_TIMEOUT_US));
     reply = {100,2,16};
-    CHECK(!reply.accept(frame, 940));
+    CHECK(!reply.accept(frame, 140));
     reply = {100,3,17};
-    CHECK(!reply.accept(frame, 940));
+    CHECK(!reply.accept(frame, 140));
     reply = {100,3,16};
-    CHECK(!reply.accept(frame, 1100));
+    // A legal TEL can land a whole superframe after its poll on 8-O-1.
+    CHECK(reply.accept(frame, 1000));
+    reply = {100,3,16};
+    CHECK(!reply.accept(frame, 100 + REPLY_TIMEOUT_US + 1));
     reply = {100,3,255};
     frame.payload[13] = 255;
     CHECK(reply.accept(frame, 900));
     reply = {1100,3,0};
-    CHECK(!reply.accept(frame, 1900));
+    CHECK(!reply.accept(frame, 1100 + REPLY_TIMEOUT_US + 1));
     frame.payload[13] = 0;
     CHECK(reply.accept(frame, 1900));
 

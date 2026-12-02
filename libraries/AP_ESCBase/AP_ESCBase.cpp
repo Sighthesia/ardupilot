@@ -14,17 +14,17 @@ extern const AP_HAL::HAL &hal;
 const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Param: POLL
     // @DisplayName: ESC Bus telemetry polling
-    // @Description: Enable only after verifying peer UART timing and removing the R30 TX/RX bridge. The existing AI8051U peer cannot meet the standard reply window. Control output remains enabled with polling disabled.
+    // @Description: Poll one node per control frame for its TEL status, so ESC state, fault bits, RPM, current, voltage and temperature reach AP_ESC_Telem and the GCS. Disable only to run the link as a pure throttle channel. Control output is unaffected either way.
     // @Values: 0:Disabled,1:Enabled
     // @User: Advanced
-    AP_GROUPINFO("POLL", 1, AP_ESCBase, _poll, 0),
+    AP_GROUPINFO("POLL", 1, AP_ESCBase, _poll, 1),
 
     // @Param: POLES
     // @DisplayName: ESC Bus motor poles
     // @Description: Number of magnetic motor poles, shared by all six nodes. Zero disables RPM publication. Must be even. Set while disarmed.
     // @Range: 0 100
     // @User: Advanced
-    AP_GROUPINFO("POLES", 2, AP_ESCBase, _poles, 0),
+    AP_GROUPINFO("POLES", 2, AP_ESCBase, _poles, 14),
 
     // @Param: CAPS
     // @DisplayName: ESC Bus sensor capabilities
@@ -40,6 +40,13 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Range: 1 63
     // @User: Advanced
     AP_GROUPINFO("LOCKS", 4, AP_ESCBase, _lock_nodes, 0x3F),
+
+    // @Param: BENCH
+    // @DisplayName: ESC Bus bench output override
+    // @Description: Allow the ESC Bus to transmit throttle while the vehicle is disarmed, so MAV_CMD_DO_MOTOR_TEST can spin one node at a time for wiring and node-order checks. The safety switch and the emergency stop still gate the output, and every motor still runs at the test throttle only. Leave at 0 for flight: with it set, a disarmed vehicle can drive the ESCs.
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Advanced
+    AP_GROUPINFO("BENCH", 5, AP_ESCBase, _bench, 0),
     AP_GROUPEND
 };
 
@@ -385,7 +392,12 @@ void AP_ESCBase::send_pending_replies()
 
 bool AP_ESCBase::permitted() const
 {
-    return hal.util->get_soft_armed() &&
+    // BENCH exists so a disarmed vehicle can still answer a motor test: the
+    // test command is refused while armed, so without it a per-node check is
+    // impossible.  It never bypasses the safety switch or the emergency stop,
+    // and it is off in every flight configuration.
+    const bool armed_or_bench = hal.util->get_soft_armed() || _bench.get() != 0;
+    return armed_or_bench &&
            safety_switch_not_engaged() &&
            !SRV_Channels::get_emergency_stop();
 }
@@ -403,6 +415,13 @@ void AP_ESCBase::update()
     // Deliver bounded result events even if the UART was never found: a
     // refused request still gets an explicit answer.
     send_pending_replies();
+
+    // The worker may not call GCS_SEND_TEXT, so it latches a failed UART
+    // bring-up and the one error line is sent from here.
+    if (_uart_init_failed && !_uart_init_reported) {
+        _uart_init_reported = true;
+        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "ESC Bus: UART initialization failed");
+    }
 
     // Enforce session deadlines from the vehicle loop even when the UART
     // cannot be resolved or the worker has not started.  An admitted request
@@ -435,7 +454,7 @@ void AP_ESCBase::update()
             SRV_Channels::set_digital_outputs(motor_mask, 0);
         }
         if (!hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_ESCBase::thread, void),
-                                           "ESC Bus", 2048, AP_HAL::Scheduler::PRIORITY_TIMER, 0)) {
+                                           "ESC Bus", 4096, AP_HAL::Scheduler::PRIORITY_TIMER, 0)) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "ESC Bus: thread creation failed");
             return;
         }
@@ -481,6 +500,10 @@ void AP_ESCBase::update()
         next.poll = false;
         memset(next.slots, 0, sizeof(next.slots));
     }
+    // Both the fault edges and the BENCH dump run on the vehicle thread and
+    // report the values that really go on the wire, i.e. after the session
+    // gate above zeroed them.
+    report_telemetry(next, now_ms);
     {
         WITH_SEMAPHORE(_sem);
         if (_suppress_push) {
@@ -492,12 +515,87 @@ void AP_ESCBase::update()
     }
 }
 
+void AP_ESCBase::report_telemetry(const ESCBus::Snapshot &next, uint32_t now_ms)
+{
+    // One coherent copy of the whole table, so every report below sees the same
+    // sample and the worker is interrupted once rather than once per node.
+    NodeTelem telem[ESCBus::NODE_COUNT];
+    {
+        WITH_SEMAPHORE(_sem);
+        memcpy(telem, _node_telem, sizeof(telem));
+    }
+
+    // Fault and state edges are reported in every configuration, not only with
+    // BENCH set: an ESC-side protection trip (over-temperature, low voltage,
+    // stall, desync, over-current, driver nFAULT, comm timeout) has no other
+    // path to the operator.
+    for (uint8_t i = 0; i < ESCBus::NODE_COUNT; i++) {
+        const NodeTelem &t = telem[i];
+        if (!t.seen) {
+            continue;
+        }
+        const bool faulted = t.status != 0 || t.state == 4;
+        const bool previously_faulted = _reported_status[i] != 0 || _reported_state[i] == 4;
+        if (faulted && (!previously_faulted ||
+                        t.status != _reported_status[i] || t.state != _reported_state[i])) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ESCB n%u FAULT st=0x%04x state=%u seq=%u",
+                          unsigned(i + 1), unsigned(t.status), unsigned(t.state),
+                          unsigned(t.last_seq));
+        } else if (!faulted && previously_faulted) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ESCB n%u FAULT cleared st=0x%04x state=%u seq=%u",
+                          unsigned(i + 1), unsigned(t.status), unsigned(t.state),
+                          unsigned(t.last_seq));
+        }
+        _reported_status[i] = t.status;
+        _reported_state[i] = t.state;
+    }
+
+    if (_bench.get() == 0) {
+        return;
+    }
+    if (uint32_t(now_ms - _last_diag_ms) < 1000u) {
+        return;
+    }
+    const uint32_t dt_ms = uint32_t(now_ms - _last_diag_ms);
+    _last_diag_ms = now_ms;
+    // Deltas over the interval just covered, not a rate: the report can be
+    // late when the vehicle thread is busy.
+    const uint32_t tx = _sent_frames - _last_diag_sent;
+    const uint32_t rx = _received_frames - _last_diag_rx;
+    const uint32_t miss = _missed_replies - _last_diag_miss;
+    _last_diag_sent = _sent_frames;
+    _last_diag_rx = _received_frames;
+    _last_diag_miss = _missed_replies;
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "ESCB slots %u %u %u %u %u %u perm=%u dt=%lums tx=%lu rx=%lu miss=%lu",
+                  unsigned(next.slots[0]), unsigned(next.slots[1]),
+                  unsigned(next.slots[2]), unsigned(next.slots[3]),
+                  unsigned(next.slots[4]), unsigned(next.slots[5]),
+                  unsigned(next.permitted), (unsigned long)dt_ms,
+                  (unsigned long)tx, (unsigned long)rx, (unsigned long)miss);
+    // One line per node that answered within the last two seconds, i.e. at
+    // most six lines a second.
+    for (uint8_t i = 0; i < ESCBus::NODE_COUNT; i++) {
+        const NodeTelem &t = telem[i];
+        if (!t.seen || uint32_t(now_ms - t.last_rx_ms) >= 2000u) {
+            continue;
+        }
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "ESCB n%u state=%u st=0x%04x erpm=%u duty=%u v=%u seq=%u",
+                      unsigned(i + 1), unsigned(t.state), unsigned(t.status),
+                      unsigned(t.erpm), unsigned(t.duty), unsigned(t.voltage_cV),
+                      unsigned(t.last_seq));
+    }
+}
+
 void AP_ESCBase::thread()
 {
     // begin() sets RX ownership on HALs such as ChibiOS, so do it here.
     _uart->begin(500000, 128, 64);
     if (!_uart->is_initialized()) {
-        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "ESC Bus: UART initialization failed");
+        // Latch it: MAVLink text belongs to the vehicle thread, so update()
+        // sends the one error line.
+        _uart_init_failed = true;
         return;
     }
     _uart->configure_parity(1);
@@ -543,28 +641,9 @@ void AP_ESCBase::thread()
                     // these can produce a frame.
                     have_maintenance = _provisioning.next_frame(now_ms, out) ||
                                        _session.next_frame(now_ms, out);
-                    if (!have_maintenance && _provisioning.active()) {
-                        // The round is open but produced no frame: report why
-                        // rather than letting it expire silently.
-                        if (uint32_t(now_ms - _prov_report_ms) >= 500u) {
-                            _prov_report_ms = now_ms;
-                            GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                                          "ESCB prov noframe st=%u win=%lu txp=%u sp=%u",
-                                          unsigned(_provisioning.state()),
-                                          (unsigned long)_provisioning.window_ms(),
-                                          unsigned(_uart->tx_pending()),
-                                          unsigned(_uart->txspace()));
-                        }
-                    }
                 }
                 if (have_maintenance) {
                     const size_t wrote = _uart->write(out.bytes, out.len);
-                    if (wrote != out.len) {
-                        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                                      "ESCB prov short %u/%u sp=%u",
-                                      unsigned(wrote), unsigned(out.len),
-                                      unsigned(_uart->txspace()));
-                    }
                     if (wrote == out.len) {
                         _sent_frames++;
                         sent_maintenance = true;
@@ -584,8 +663,6 @@ void AP_ESCBase::thread()
                 WITH_SEMAPHORE(_sem);
                 // A provisioning round pauses the CTRL cadence: the node being
                 // addressed is in provisioning mode and must not see throttle.
-                // Diagnostic: keep the CTRL cadence running so the PROV frame is
-                // delivered inside the same 1 kHz stream the node already decodes.
                 normal_frame_allowed = _session.normal_frame_allowed() &&
                                        !_provisioning.active();
             }
@@ -598,7 +675,12 @@ void AP_ESCBase::thread()
                 ESCBus::encode(ESCBus::CTRL, 0, 15, _seq, payload, sizeof(payload), frame);
                 if (_uart->write(frame, sizeof(frame)) == sizeof(frame)) {
                     _sent_frames++;
-                    _reply = {now, poll, _seq};
+                    // Timestamp the reply window from the moment the frame is
+                    // on the wire, not from the top of the loop: the CTRL plus
+                    // the maintenance work in between can take most of a slot,
+                    // and an early start time would expire the window before
+                    // the node can answer it.
+                    _reply = {AP_HAL::micros(), poll, _seq};
                     _seq++;
                     if (poll) {
                         _next_node = poll % ESCBus::NODE_COUNT + 1;
@@ -611,7 +693,10 @@ void AP_ESCBase::thread()
                     // A partial packet is not repaired by queueing stale bytes.
                     _parser.reset();
                 }
-            } else if (!sent_maintenance) {
+            } else if (!sent_maintenance && normal_frame_allowed) {
+                // Only a frame that may not be sent is a transmit error: while
+                // a session holds the output blocked there is nothing to send
+                // and the counters must not drift as if the bus were faulty.
                 _tx_errors++;
             }
         }
@@ -650,7 +735,20 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
         const uint8_t node = frame.src - 1;
         const uint8_t channel = snapshot.channels[node];
         const uint8_t *p = frame.payload;
-        _status[node] = ESCBus::le16(p);
+        {
+            WITH_SEMAPHORE(_sem);
+            NodeTelem &t = _node_telem[node];
+            t.status = ESCBus::le16(p);
+            t.state = p[2];
+            t.erpm = ESCBus::le16(p + 3);
+            t.current_cA = ESCBus::le16(p + 5);
+            t.voltage_cV = ESCBus::le16(p + 7);
+            t.temp_c = int8_t(p[9]);
+            t.duty = p[10];
+            t.last_seq = p[13];
+            t.last_rx_ms = AP_HAL::millis();
+            t.seen = true;
+        }
 #if HAL_WITH_ESC_TELEM
         if (channel == 255) {
             continue;

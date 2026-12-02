@@ -14,7 +14,12 @@ constexpr uint8_t MAX_PAYLOAD = 32;
 constexpr uint8_t MAX_FRAME = MAX_PAYLOAD + 8;
 constexpr uint32_t PERIOD_US = 1000;
 constexpr uint32_t OUTPUT_TIMEOUT_US = 100000;
-constexpr uint32_t REPLY_TIMEOUT_US = 950;
+// The reply window is closed by the next CTRL frame's SEQ, not by this bound:
+// it only has to reject a TEL that is not answering the poll it claims to.
+// The ESC emits 8-O-1 and its TEL starts after a 352 us CTRL inside a 1 ms
+// superframe, so a legal reply can land well past the 950 us the 8N1 timing
+// implies.
+constexpr uint32_t REPLY_TIMEOUT_US = 1400;
 
 enum Type : uint8_t {
     CTRL = 1, TEL, PARAM_REQ, PARAM_RSP, NODE_CMD, NODE_INFO, NODE_ACK,
