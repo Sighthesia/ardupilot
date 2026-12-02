@@ -992,3 +992,32 @@ Do not "fix" this by shrinking the constants: `PERIOD_US = 500` together with
 controller stops emitting MAVLink entirely and needs a SWD reset plus a reflash
 to recover. Raising the rate requires replacing that delay with a DWT spin, or
 pacing the writes from a timer, and needs its own measurement.
+
+## Repository layout (2026-12 onwards)
+
+This fork is checked out at `~/0_Files/Projects/Drone/ardupilot` (GitHub
+`Sighthesia/ardupilot`).  Its counterpart, the ESC firmware, is the sibling
+`~/0_Files/Projects/Drone/AI8051U_AM32_ESC` (GitHub
+`Sighthesia/AI8051U_AM32_ESC`, private).
+
+- **No permanent worktrees any more.**  For parallel work use
+  `git worktree add ~/0_Files/Projects/Drone/worktrees/fc/<name> <branch>` and
+  remove it afterwards; the SHA and restore command of every retired worktree is
+  in `~/0_Files/Projects/Drone/worktrees/RETIRED.md`.
+- **The ESC-bus pairing lives on this branch (`master`), not on whatever the
+  main checkout has.**  `docs/ESC_BUS_PROTOCOL.md` and `tools/escbus/gen_vectors.py`
+  must stay byte-identical to the ESC repo (`70b1d871…` / `e4dca962…` as of the
+  last merge); a feature branch that predates a protocol change will differ, and
+  that is expected.  Verify against a `master` checkout:
+
+  ```fish
+  cd ~/0_Files/Projects/Drone/ardupilot
+  git worktree add /tmp/ap-master master
+  cd ~/0_Files/Projects/Drone/AI8051U_AM32_ESC
+  python3 tools/escbus/check_sync.py --other /tmp/ap-master
+  cd ~/0_Files/Projects/Drone/ardupilot; and git worktree remove /tmp/ap-master
+  ```
+- Every worktree of this repo carries `modules/`, so `git worktree move` refuses
+  to touch it: move with `mv` plus `git worktree repair`, and if it then reports
+  `gitfile 没有指向一个有效的仓库：modules/<name>/.git`, run
+  `git submodule deinit -f modules/<name>` in the moved tree.
