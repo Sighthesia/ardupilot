@@ -934,3 +934,37 @@ direct observation that separates this from a bus or ESC fault.
 Before diagnosing an ESC that "stopped answering", reset the flight controller
 and confirm the CTRL bursts are back on the scope; treat a probe that ends
 without a terminal result as leaving the bus unusable until then.
+
+## ESC Bus bench notes (2026-12)
+
+`AP_ESCBase` now polls telemetry by default (`SERVO_ESCB_POLL=1`,
+`SERVO_ESCB_POLES=14`) and publishes ESC fault edges from the vehicle thread;
+nothing inside the worker thread calls `GCS_SEND_TEXT` any more.
+
+**Motor test numbering is not the node number.** `MAV_CMD_DO_MOTOR_TEST`
+`param1` is the *testing order* from `AP_MotorsMatrix` HEXA/X, and `slot[i]`
+in the CTRL frame is `k_motor(i+1)`, so node N reads `slot[N-1]`:
+
+| `DO_MOTOR_TEST` param1 | motor function | ESC Bus node |
+|---|---|---|
+| 1 | MOTOR5 | node 5 |
+| 2 | MOTOR1 | node 1 |
+| 3 | MOTOR4 | node 4 |
+| 4 | MOTOR6 | node 6 |
+| 5 | MOTOR2 | node 2 |
+| 6 | MOTOR3 | node 3 |
+
+`param1 = 1` with the `x` field (`num_motors`) set to 6 tests all six motors at
+the same throttle, which is the way to check every node at once.
+
+**Never conclude a node is dead from one telemetry message.** ArduPilot splits
+ESC telemetry into `ESC_TELEMETRY_1_TO_4` (interval 11030) and
+`ESC_TELEMETRY_5_TO_8` (11031); a listener that registers only 11030 can never
+see the nodes whose servo channel maps to ESC index 5 or 6. Request both.
+
+**`WIFIENABLE=1` with no access point stalls the main loop for ~1.35 s every
+2 s.** `WiFiDriver::connect()` is synchronous and runs from the 50 Hz
+`update()` task, so the vehicle thread, `AP_ESCBase::update()` and the ESC Bus
+`CTRL` snapshot all stop for that long. It also looks exactly like a bus fault:
+a node sees >100 ms without a frame, times out, and drops throttle. Leave
+`WIFIENABLE=0` on the bench until the module is being used deliberately.
