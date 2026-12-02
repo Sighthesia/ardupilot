@@ -968,3 +968,27 @@ see the nodes whose servo channel maps to ESC index 5 or 6. Request both.
 `CTRL` snapshot all stop for that long. It also looks exactly like a bus fault:
 a node sees >100 ms without a frame, times out, and drops throttle. Leave
 `WIFIENABLE=0` on the bench until the module is being used deliberately.
+
+## ESC Bus throughput: 643 Hz measured, bounded by the worker, not the wire
+
+The link is fast enough for any ArduPilot loop rate (400–1000 Hz), but the
+achieved frame rate is well below both the wire limit and the configured
+cadence, and the reason is on this side:
+
+| item | value |
+|---|---|
+| wire limit (CTRL 16 B, 500 kbaud 8-O-1, 22 µs/byte) | ≈2840 frames/s |
+| configured cadence (`ESCBus::PERIOD_US`) | 1000 frames/s |
+| **measured sustained rate** | **632–657 frames/s (mean 643)** |
+
+`AP_ESCBase::thread()` ends every iteration with
+`hal.scheduler->delay_microseconds(100)`, which costs several hundred
+microseconds of scheduling, so the loop period is ≈1.55 ms and the 1 kHz
+cadence is never reached. `CTRL` is a broadcast frame, so all six nodes still
+see ≈643 updates/s each, far above what throttle needs.
+
+Do not "fix" this by shrinking the constants: `PERIOD_US = 500` together with
+`delay_microseconds(20)` was tried and **starves the vehicle loop** — the flight
+controller stops emitting MAVLink entirely and needs a SWD reset plus a reflash
+to recover. Raising the rate requires replacing that delay with a DWT spin, or
+pacing the writes from a timer, and needs its own measurement.
