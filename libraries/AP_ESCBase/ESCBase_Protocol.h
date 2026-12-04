@@ -246,13 +246,19 @@ struct Snapshot {
     uint8_t channels[NODE_COUNT] {255, 255, 255, 255, 255, 255};
     bool permitted = false;
     uint32_t bench_until_us = 0;
+    // Bench throttle applies to exactly one node; 0 means "handshake only",
+    // which is the historical all-zero bench payload.
+    uint8_t bench_node = 0;
+    uint8_t bench_throttle = 0;
     bool poll = false;
     uint8_t poles = 0;
     uint8_t caps = 0;
 };
 
-// Bench override can only grant zero-throttle permission while the vehicle
-// remains disarmed, and cannot outlive either its deadline or its producer.
+// Bench override can only grant permission while the vehicle remains disarmed,
+// and cannot outlive either its deadline or its producer. Exactly one node may
+// carry a throttle; every other slot is forced to zero so a bench request can
+// never spin a second motor, whatever the live outputs say.
 inline void bench_payload(const Snapshot &s, uint32_t now, bool vehicle_armed,
                           bool inhibit, uint8_t out[8])
 {
@@ -260,6 +266,9 @@ inline void bench_payload(const Snapshot &s, uint32_t now, bool vehicle_armed,
         s.generation && uint32_t(now - s.produced_us) < OUTPUT_TIMEOUT_US &&
         !vehicle_armed && !inhibit) {
         memset(out, 0, 8);
+        if (s.bench_node >= 1 && s.bench_node <= NODE_COUNT) {
+            out[s.bench_node - 1] = s.bench_throttle;
+        }
         out[6] = 1;
     }
 }

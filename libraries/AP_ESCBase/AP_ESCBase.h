@@ -27,6 +27,9 @@ private:
     AP_Int8 _test;
     bool _test_initialised = false;
     uint32_t _test_until_us = 0;
+    AP_Int8 _bnod;
+    AP_Int8 _bthr;
+    AP_Int8 _btmo;
     AP_Int8 _fmt;
     // Latched by the worker on its first pass. Reading the parameter on every
     // slot would let a stray parameter write change the wire format in flight.

@@ -58,11 +58,22 @@ printed. Both formats are encoded from the same safety snapshot, so they cannot
 disagree about whether output was permitted.
 
 A disarmed bench handshake can be requested by writing `SERVO_ESCB_TEST=1`.
-It sends three seconds of ARM permission with all six throttles forced to zero
-and polling off, then returns to ordinary disarmed output. The parameter resets
-to zero immediately, and a stored value is ignored on boot. Vehicle arming,
-E-stop, hardware safety or stale producer output inhibit the test. Use only
-a prop-free secured motor with a current-limited supply and a matching peer.
+It sends ARM permission with polling off; by default every throttle slot is
+zero, so the handshake alone moves nothing. The parameter resets to zero
+immediately, and a stored value is ignored on boot. Vehicle arming, E-stop,
+hardware safety or stale producer output inhibit the test.
+
+`SERVO_ESCB_BNOD` (1..6) names the one node that may carry a throttle during
+that window and `SERVO_ESCB_BTHR` (0..100 %) is that throttle; the other five
+slots are always forced to zero, so a bench request cannot spin a second motor
+whatever the live mixer output says. `SERVO_ESCB_BTMO` (1..60 s) sets how long
+one handshake stays valid, and extending a sweep means writing
+`SERVO_ESCB_TEST=1` again. The throttle is a step: any ramp belongs to the
+caller. `Tools/scripts/ululu_bench_throttle.py` drives that loop over the WiFi
+MAVLink link, aborts on arming, heartbeat loss, fault text or low battery, and
+writes a `throttle,voltage_V,current_A,rpm` CSV. The ESC's own bench duty
+ceiling still bounds the result; a 100 % request is not 100 % duty.
+Use only a secured airframe with a current-limited supply and a matching peer.
 
 ## Safety and timing
 

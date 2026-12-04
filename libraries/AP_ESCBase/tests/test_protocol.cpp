@@ -174,6 +174,41 @@ int main()
     bench_payload(bench, 100, false, false, out);
     CHECK(out[6] == 1);
 
+    // Bench throttle: exactly one slot may carry a value, all others stay zero.
+    bench.bench_node = 3;
+    bench.bench_throttle = 128;
+    memset(out, 255, sizeof(out));
+    bench_payload(bench, 100, false, false, out);
+    CHECK(out[6] == 1);
+    CHECK(out[2] == 128);
+    CHECK(out[0] == 0 && out[1] == 0 && out[3] == 0 && out[4] == 0 && out[5] == 0);
+    CHECK(out[7] == 0);
+    // An unnamed node (0) or one past the end keeps the payload all-zero.
+    bench.bench_node = 0;
+    bench.bench_throttle = 200;
+    bench_payload(bench, 100, false, false, out);
+    for (unsigned i = 0; i < 6; i++) {
+        CHECK(out[i] == 0);
+    }
+    CHECK(out[6] == 1);
+    bench.bench_node = 7;
+    bench_payload(bench, 100, false, false, out);
+    for (unsigned i = 0; i < 6; i++) {
+        CHECK(out[i] == 0);
+    }
+    // Arming, inhibition, expiry and a stale producer all revoke the throttle.
+    bench.bench_node = 1;
+    bench.bench_throttle = 255;
+    memset(out, 0, sizeof(out));
+    bench_payload(bench, 100, true, false, out);
+    CHECK(out[0] == 0 && out[6] == 0);
+    bench_payload(bench, 100, false, true, out);
+    CHECK(out[0] == 0 && out[6] == 0);
+    bench_payload(bench, 2000, false, false, out);
+    CHECK(out[0] == 0 && out[6] == 0);
+    bench_payload(bench, 100100, false, false, out);
+    CHECK(out[0] == 0 && out[6] == 0);
+
     CHECK(Infineon::uart_divider(100000000, 500000) == 24);
     CHECK(Infineon::uart_divider(160000000, 500000) == 39);
     CHECK(Infineon::uart_divider(100000000, 115200) == 108);

@@ -6,6 +6,7 @@
 
 #if AP_ESCBASE_ENABLED
 #include <AP_SerialManager/AP_SerialManager.h>
+#include <AP_Math/AP_Math.h>
 #include <SRV_Channel/SRV_Channel.h>
 #include <GCS_MAVLink/GCS.h>
 
@@ -46,6 +47,29 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @User: Advanced
     // @RebootRequired: True
     AP_GROUPINFO("FMT", 5, AP_ESCBase, _fmt, 0),
+
+    // @Param: BNOD
+    // @DisplayName: Bench throttle node
+    // @Description: Node that receives the bench throttle while SERVO_ESCB_TEST is running. Zero keeps the historical all-zero handshake, so the bench can never move a motor unless a node is named explicitly. Reading this parameter is only honoured while the vehicle is disarmed.
+    // @Values: 0:Disabled,1:Node 1,2:Node 2,3:Node 3,4:Node 4,5:Node 5,6:Node 6
+    // @User: Advanced
+    AP_GROUPINFO("BNOD", 6, AP_ESCBase, _bnod, 0),
+
+    // @Param: BTHR
+    // @DisplayName: Bench throttle percent
+    // @Description: Throttle percentage sent to SERVO_ESCB_BNOD for the duration of the bench window. The five other slots are always forced to zero. The ESC's own bench duty ceiling still applies, so this cannot exceed what the ESC firmware allows.
+    // @Range: 0 100
+    // @Units: %
+    // @User: Advanced
+    AP_GROUPINFO("BTHR", 7, AP_ESCBase, _bthr, 0),
+
+    // @Param: BTMO
+    // @DisplayName: Bench window timeout
+    // @Description: Seconds a SERVO_ESCB_TEST handshake stays valid. The window ends earlier on arming, emergency stop, hardware safety or a stale producer; extending the bench means writing SERVO_ESCB_TEST again.
+    // @Range: 1 60
+    // @Units: s
+    // @User: Advanced
+    AP_GROUPINFO("BTMO", 8, AP_ESCBase, _btmo, 8),
     AP_GROUPEND
 };
 
@@ -66,6 +90,8 @@ void AP_ESCBase::stop_outputs()
     WITH_SEMAPHORE(_sem);
     _snapshot.permitted = false;
     _snapshot.bench_until_us = 0;
+    _snapshot.bench_node = 0;
+    _snapshot.bench_throttle = 0;
     _test_until_us = 0;
     memset(_snapshot.slots, 0, sizeof(_snapshot.slots));
     _suppress_push = true;
@@ -114,8 +140,9 @@ void AP_ESCBase::update()
         _test.set(0);
         if (requested && !hal.util->get_soft_armed() && !SRV_Channels::get_emergency_stop() &&
             hal.util->safety_switch_state() != AP_HAL::Util::SAFETY_DISARMED) {
-            _test_until_us = next.produced_us + 3000000U;
-            GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "ESC Bus: zero throttle handshake 3s");
+            const int8_t seconds = constrain_int16(_btmo.get(), 1, 60);
+            _test_until_us = next.produced_us + uint32_t(seconds) * 1000000U;
+            GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "ESC Bus: bench window %ds", int(seconds));
         }
     }
     if (hal.util->get_soft_armed() || SRV_Channels::get_emergency_stop() ||
@@ -123,6 +150,18 @@ void AP_ESCBase::update()
         _test_until_us = 0;
     }
     next.bench_until_us = _test_until_us;
+    // A bench throttle is only ever published while disarmed; arming wins over
+    // whatever the parameters say, and an unnamed node keeps the payload zero.
+    next.bench_node = 0;
+    next.bench_throttle = 0;
+    if (!hal.util->get_soft_armed()) {
+        const int8_t node = _bnod.get();
+        if (node >= 1 && node <= int8_t(ESCBus::NODE_COUNT)) {
+            const int8_t percent = constrain_int16(_bthr.get(), 0, 100);
+            next.bench_node = uint8_t(node);
+            next.bench_throttle = uint8_t((uint16_t(percent) * 255U + 50U) / 100U);
+        }
+    }
     // Keep the configuration stable while armed; worker receives one coherent copy.
     {
         WITH_SEMAPHORE(_sem);
@@ -153,6 +192,8 @@ void AP_ESCBase::update()
         if (_suppress_push) {
             next.permitted = false;
             next.bench_until_us = 0;
+            next.bench_node = 0;
+            next.bench_throttle = 0;
             memset(next.slots, 0, sizeof(next.slots));
             _suppress_push = false;
         }
