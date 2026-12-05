@@ -30,10 +30,10 @@ SCB0_REGS = [
     (0x04, 'STATUS'),
     (0x0C, 'INTR_RX'),
     (0x14, 'INTR_TX'),
-    (0x2C, 'UART_RX_FIFO_STATUS'),
-    (0x30, 'UART_TX_FIFO_STATUS'),
-    (0x34, 'UART_TX_FIFO_CTL'),
-    (0x38, 'UART_RX_FIFO_CTL'),
+    (0x208, 'UART_RX_FIFO_STATUS'),
+    (0x308, 'UART_TX_FIFO_STATUS'),
+    (0x240, 'UART_TX_FIFO_WR'),
+    (0x340, 'UART_RX_FIFO_RD'),
     (0x3C, 'UART_FLOW_CTL'),
 ]
 
