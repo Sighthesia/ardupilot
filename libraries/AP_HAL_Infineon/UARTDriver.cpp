@@ -81,23 +81,30 @@ void Infineon::UARTDriver::_begin(uint32_t b, uint16_t rxS, uint16_t txS) {
         .txFifoIntEnableMask        = 0UL
     };
     
-    //init uart peripheral
-    cy_en_scb_uart_status_t status;
-    status = Cy_SCB_UART_Init((CySCB_Type*)def_uart_info.scb, &uart_config, &uart_context);
-    CY_ASSERT(status == CY_SCB_UART_SUCCESS);
-
-    //assign clock
+    /*
+      The clock has to be assigned before the peripheral is configured. An SCB
+      with no clock does not latch configuration writes, so the old order
+      (Init, then assign the clock, then Enable) left SERIAL0 running on its
+      reset configuration: a few stray bytes on the wire and no valid MAVLink,
+      until some later begin() re-ran the clock assignment with the SCB
+      disabled. SPIBus::init() was fixed the same way.
+     */
     if(b == 0)
     {
         b = def_uart_info.baudrate;
     }
-        baud = b;
+    baud = b;
     const uint32_t dummy = uart_divider(PERIPHERAL_CLOCK, b);
     infineon_init_clock(
         (en_clk_dst_t)def_uart_info.clk_dst,
         CY_SYSCLK_DIV_8_BIT,
         def_uart_info.divider,
-    dummy);
+        dummy);
+
+    //init uart peripheral
+    cy_en_scb_uart_status_t status;
+    status = Cy_SCB_UART_Init((CySCB_Type*)def_uart_info.scb, &uart_config, &uart_context);
+    CY_ASSERT(status == CY_SCB_UART_SUCCESS);
 
     //Enable
     Cy_SCB_UART_Enable((CySCB_Type*)def_uart_info.scb);
@@ -415,6 +422,17 @@ void Infineon::UARTDriver::ReloadTxDMA()
 
     len = len>256?256:len;
 
+    /*
+      Claim the channel before it can complete. The completion ISR treats
+      transfering==false as "not ours" and returns after clearing the
+      interrupt, so a short transfer that finishes between Enable() and the
+      old transfering=true left the flag stuck at true with no interrupt
+      pending: every later write queued bytes into a channel that never ran,
+      and only a reboot recovered the port. Measured as a console that stops
+      answering PARAM_VALUE after a few minutes of streaming.
+     */
+    transfering = true;
+
     Cy_DMA_Descriptor_SetSrcAddress(tx_dma_descriptor,
         tx_dma_ring_buffer->getbase()+ tx_dma_ring_buffer->gethead());
     
@@ -427,7 +445,5 @@ void Infineon::UARTDriver::ReloadTxDMA()
     //clean_dcache_for_dma(tx_dma_ring_buffer->getbase()+ tx_dma_ring_buffer->gethead(), len);
     //clean_dcache_for_dma(tx_dma_descriptor, sizeof(*tx_dma_descriptor));
     Cy_DMA_Channel_Enable((DW_Type*)def_uart_info.dma[1]->dw, def_uart_info.dma[1]->channel);
-
-    transfering = true;
     //Cy_DMA_Channel_SetSWTrigger(DW1, 16);
 }
