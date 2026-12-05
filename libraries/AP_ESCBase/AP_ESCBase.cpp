@@ -120,6 +120,14 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Units: s
     // @User: Advanced
     AP_GROUPINFO("BTMO", 8, AP_ESCBase, _btmo, 8),
+
+    // @Param: PGAP
+    // @DisplayName: ESC Bus poll gap
+    // @Description: Control frames between two polls, and therefore the telemetry rate: one node is polled every PGAP frames, so each node is refreshed every PGAP x 6 frames, which is 1000/(6xPGAP) Hz. The AI8051U peer writes its TEL one byte per 50 us main loop tick, so a 22 byte reply holds the wire for 1.1 ms, longer than the 1 ms control period. Polling every frame makes consecutive replies overlap: measured 54 CRC errors and 109 lost replies per second at 1, none at 2 or above. Raise it only to slow telemetry down, never below 2.
+    // @Range: 1 32
+    // @Units: frames
+    // @User: Advanced
+    AP_GROUPINFO("PGAP", 9, AP_ESCBase, _pgap, 2),
     AP_GROUPEND
 };
 
@@ -282,12 +290,17 @@ void AP_ESCBase::thread()
         const uint32_t now = AP_HAL::micros();
         receive(snapshot, now);
         if (cadence.due(now)) {
+            // Poll on the gap schedule rather than every frame. The reply needs
+            // longer than one superframe on the wire, so a poll every frame
+            // means every reply overlaps the following control frame.
+            _slot++;
+            const int8_t gap = constrain_int16(_pgap.get(), 1, 32);
             // The compact frame has no poll field, so a compact peer is never
             // polled. Forcing the node to zero here keeps that invariant in one
             // place instead of relying on the parameter being set consistently.
             if (!_uart->tx_pending() && _uart->txspace() >= 16) {
                 uint8_t payload[8];
-                const uint8_t poll = (!_compact && snapshot.poll) ? _next_node : 0;
+                const uint8_t poll = (!_compact && snapshot.poll && (_slot % uint8_t(gap)) == 0) ? _next_node : 0;
                 _safety.payload(snapshot, now, permitted(), poll, payload);
                 ESCBus::bench_payload(snapshot, now, hal.util->get_soft_armed(),
                     SRV_Channels::get_emergency_stop() ||

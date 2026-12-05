@@ -31,6 +31,7 @@ private:
     AP_Int8 _bthr;
     AP_Int8 _btmo;
     AP_Int8 _fmt;
+    AP_Int8 _pgap;
     // Latched by the worker on its first pass. Reading the parameter on every
     // slot would let a stray parameter write change the wire format in flight.
     bool _compact = false;
@@ -48,6 +49,9 @@ private:
     uint32_t _generation = 0;
     uint8_t _seq = 0;
     uint8_t _next_node = 1;
+    // Counts every cadence slot, not every send: the poll gap has to stay a
+    // frame count even when a slot is dropped.
+    uint32_t _slot = 0;
     uint32_t _sent_frames = 0;
     uint32_t _tx_errors = 0;
     uint32_t _missed_replies = 0;

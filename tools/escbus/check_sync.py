@@ -3,8 +3,8 @@
 
 The protocol is one contract shared by two repositories:
 
-    ArduPilot       /home/Sighthesia/.../Infineon/ardupilot/docs/ESC_BUS_PROTOCOL.md
-    AI8051U AM32    /home/Sighthesia/.../STC32/AI8051U_AM32_ESC/docs/ESC_BUS_PROTOCOL.md
+    ArduPilot       <this repository>/docs/ESC_BUS_PROTOCOL.md
+    AI8051U AM32    <sibling>/Drone/AI8051U_AM32_ESC/docs/ESC_BUS_PROTOCOL.md
 
 Two copies exist because neither project can reach into the other's checkout at
 build time.  Two copies drift unless something checks them, so this script does
@@ -36,7 +36,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-DEFAULT_OTHER = "/home/Sighthesia/0_Files/Producing/Hardware/MCU/STC32/AI8051U_AM32_ESC"
+DEFAULT_OTHER = os.path.abspath(os.path.join(REPO, "..", "AI8051U_AM32_ESC"))
 
 DOC_NAME = "docs/ESC_BUS_PROTOCOL.md"
 GEN_NAME = "tools/escbus/gen_vectors.py"
