@@ -22,6 +22,9 @@ namespace {
     // link is retried before it comes up
     constexpr uint32_t wifi_poll_interval_ms = 2;
     constexpr uint32_t wifi_retry_interval_ms = 2000;
+    // Enough attempts to ride out a module that is still booting, few enough
+    // that a dead or unpowered module cannot starve the main loop.
+    constexpr uint8_t wifi_max_connect_failures = 3;
 
     // never buffer more than this without handing it to the module, so a
     // single slow transfer cannot delay a telemetry stream indefinitely
@@ -426,6 +429,7 @@ void Infineon::WiFiDriver::_begin(uint32_t baud, uint16_t rx_size, uint16_t tx_s
     }
 
     _next_retry_ms = 0;
+    _connect_failures = 0;
 }
 
 void Infineon::WiFiDriver::_end()
@@ -595,13 +599,18 @@ void Infineon::WiFiDriver::update()
     const uint32_t now = AP_HAL::millis();
 
     if (!_wifi.available()) {
+        if (_connect_failures >= wifi_max_connect_failures) {
+            return;
+        }
         if (now < _next_retry_ms) {
             return;
         }
         _next_retry_ms = now + wifi_retry_interval_ms;
         if (!connect()) {
+            _connect_failures++;
             return;
         }
+        _connect_failures = 0;
         // the first poll happens immediately after a successful connect
         _next_poll_ms = now;
     }

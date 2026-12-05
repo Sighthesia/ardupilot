@@ -173,7 +173,7 @@
                 "div16": 1,
                 "prediv": 4,
                 "clock_div" : 3,
-                "miso_late_sample": 0,
+                "miso_late_sample": 1,
                 "mode" : 3
             }
         ]

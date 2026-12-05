@@ -107,6 +107,10 @@ private:
 
     bool _enabled;
     uint32_t _next_retry_ms;
+    // A module that never answers must not keep stalling the main loop: each
+    // failed connect() blocks on its own wait_idle() timeouts, and the scheduler
+    // runs this from the main task, so MAVLink starves while it retries.
+    uint8_t _connect_failures;
     uint32_t _next_poll_ms;
 
     // the module is the only writer of these two buffers, so one lock per
