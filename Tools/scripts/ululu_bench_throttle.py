@@ -39,6 +39,11 @@ from pymavlink import mavutil
 MAV_SEVERITY_ERROR = 3
 MAV_SEVERITY_CRITICAL = 4
 
+# STATUSTEXT lines that are the handshake itself working, not a fault. The
+# driver announces (and re-announces) the bench window it just opened, so
+# aborting on the driver's own messages stopped the ramp at the first step.
+BENIGN_STATUSTEXT = ('esc bus: bench window',)
+
 
 def param_name(base: str) -> str:
     """A subgroup parameter has no separator: SERVO + _ESCB_ + BTHR -> SERVO_ESCB_BTHR."""
@@ -123,7 +128,9 @@ class Bench:
         elif kind == 'STATUSTEXT':
             text = msg.text.rstrip('\x00')
             low = text.lower()
-            if msg.severity >= MAV_SEVERITY_ERROR or 'failsafe' in low:
+            if any(marker in low for marker in BENIGN_STATUSTEXT):
+                print('  . %s' % text)
+            elif msg.severity >= MAV_SEVERITY_ERROR or 'failsafe' in low:
                 print('  ! STATUSTEXT [%d] %s' % (msg.severity, text))
                 if self.abort_reason is None:
                     self.abort_reason = 'STATUSTEXT: %s' % text
