@@ -123,11 +123,11 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
 
     // @Param: PGAP
     // @DisplayName: ESC Bus poll gap
-    // @Description: Control frames between two polls, and therefore the telemetry rate: one node is polled every PGAP frames, so each node is refreshed every PGAP x 6 frames, which is 1000/(6xPGAP) Hz. The AI8051U peer writes its TEL one byte per 50 us main loop tick, so a 22 byte reply holds the wire for 1.1 ms, longer than the 1 ms control period. Polling every frame makes consecutive replies overlap: measured 54 CRC errors and 109 lost replies per second at 1, none at 2 or above. Raise it only to slow telemetry down, never below 2.
+    // @Description: Control frames between two polls, and therefore the telemetry rate: one node is polled every PGAP frames, so each node is refreshed every PGAP x 6 frames, which is 1000/(6xPGAP) Hz. One is safe only when the peer sends its TEL fast enough to fit inside the 1 ms control period, which the DMA image does in 484 us; it measured 1000 accepted replies per second with no CRC errors. A peer that still writes one byte per 50 us main loop tick needs 1.1 ms for the same 22 bytes, and polling it every frame produced 54 CRC errors and 109 lost replies per second, so it needs 2 or more, which halves the rate to 83 Hz per node. Set this to match the firmware actually flashed on the ESCs.
     // @Range: 1 32
     // @Units: frames
     // @User: Advanced
-    AP_GROUPINFO("PGAP", 9, AP_ESCBase, _pgap, 2),
+    AP_GROUPINFO("PGAP", 9, AP_ESCBase, _pgap, 1),
     AP_GROUPEND
 };
 
