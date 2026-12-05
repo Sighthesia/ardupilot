@@ -24,6 +24,12 @@ PROBE = '134244834153'
 TARGET = 'cyt4bb7cee'
 BINARY = 'build/UluluDriveDayun/bin/arducopter'
 
+# Scalars first; ARRAYS holds the counters that are indexed by node.
+ARRAYS = {
+    'escbase_poll_node_hist': 6,
+    'escbase_rx_src_hist': 6,
+}
+
 COUNTERS = [
     'escbase_tx_frames',
     'escbase_tx_errors',
@@ -33,7 +39,19 @@ COUNTERS = [
     'escbase_crc_errors',
     'escbase_rx_frames',
     'escbase_rx_accepted',
+    'escbase_last_src',
+    'escbase_reply_missed',
+    'escbase_reply_age_us',
+    'escbase_reply_age_min',
+    'escbase_reply_age_max',
+    'escbase_reject_idle',
+    'escbase_reject_shape',
+    'escbase_reject_node',
+    'escbase_reject_seq',
 ]
+
+# The histograms are not scalars: one word per node.
+HISTOGRAMS = ('escbase_poll_node_hist', 'escbase_rx_src_hist')
 
 # What each counter rules out when it is the first one that stays at zero.
 MEANING = {
@@ -46,18 +64,28 @@ MEANING = {
     'escbase_rx_accepted': 'replies parsed but rejected by the reply window: timing/seq',
 }
 
+# The reply window refused a parsed reply. Ordered by how much they say about
+# the peer: a wrong sequence is an older answer, a late one is a marginal window.
+REJECTIONS = [
+    ('escbase_reject_seq', 'the polled node answering a frame that expired'),
+    ('escbase_reject_node', 'came from a node that was not polled inside the window'),
+    ('escbase_reject_shape', 'not a 14 byte TEL addressed to us'),
+    ('escbase_reject_idle', 'arrived with no poll outstanding (already answered)'),
+]
+
 
 def symbols(binary):
     out = subprocess.run(['arm-none-eabi-nm', '-C', binary],
                          capture_output=True, text=True, timeout=180).stdout
     found = {}
+    wanted = set(COUNTERS) | set(ARRAYS)
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 3:
             continue
-        if parts[2] in COUNTERS:
+        if parts[2] in wanted:
             found[parts[2]] = int(parts[0], 16)
-    missing = [name for name in COUNTERS if name not in found]
+    missing = sorted(wanted - set(found))
     if missing:
         raise SystemExit('missing symbols in %s: %s\n'
                          'the flashed image predates the link counters'
@@ -75,11 +103,22 @@ def read_words(addrs, probe):
     return [int(x, 16) for x in re.findall(r'^[0-9a-f]{8}:\s+([0-9a-fA-F]{8})', out, re.M)]
 
 
+def addresses(addrs):
+    """Scalar addresses in COUNTERS order, then the histogram words."""
+    order = [(name, addrs[name]) for name in COUNTERS]
+    for histogram in HISTOGRAMS:
+        base = addrs[histogram]
+        for index in range(ARRAYS[histogram]):
+            order.append(('%s[%u]' % (histogram, index + 1), base + 4 * index))
+    return order
+
+
 def sample(addrs, probe):
-    values = read_words(list(addrs.values()), probe)
-    if len(values) != len(addrs):
-        raise SystemExit('short read: wanted %u words, got %u' % (len(addrs), len(values)))
-    return dict(zip(addrs.keys(), values))
+    order = addresses(addrs)
+    values = read_words([addr for _, addr in order], probe)
+    if len(values) != len(order):
+        raise SystemExit('short read: wanted %u words, got %u' % (len(order), len(values)))
+    return dict(zip([name for name, _ in order], values))
 
 
 def verdict(values, seconds):
@@ -97,7 +136,8 @@ def verdict(values, seconds):
             return MEANING['escbase_rx_foreign']
         return MEANING['escbase_rx_frames']
     if values['escbase_rx_accepted'] == 0:
-        return MEANING['escbase_rx_accepted']
+        top = max(REJECTIONS, key=lambda item: values[item[0]])
+        return 'reply refused, mostly: %s' % top[1]
     return 'reply accepted: telemetry values are a mapping question (POLES/CAPS/channel)'
 
 
@@ -111,27 +151,40 @@ def main(argv):
 
     addrs = symbols(args.binary)
     first = sample(addrs, args.probe)
-    print('counters from %s' % args.binary)
-    for name in COUNTERS:
-        print('  %-22s %10u' % (name, first[name]))
     if args.interval > 0:
         time.sleep(args.interval)
         second = sample(addrs, args.probe)
-        print('\ndeltas over %.2f s' % args.interval)
+        span = args.interval
+        # The deltas carry the sample latency, so report the elapsed time the
+        # counters themselves imply for the 1 kHz transmit instead of trusting
+        # the sleep: a rate computed from the sleep reads about 5 % high.
         delta = {name: second[name] - first[name] for name in COUNTERS}
-        for name in COUNTERS:
-            rate = delta[name] / args.interval
-            print('  %-22s %+10d  %9.1f/s' % (name, delta[name], rate))
-        values = second
+        if delta['escbase_tx_frames'] > 0:
+            span = delta['escbase_tx_frames'] / 1000.0
     else:
-        values = first
-        delta = None
+        second = first
+        delta = {name: 0 for name in COUNTERS}
+        span = 1.0
 
-    print('\nverdict: %s' % verdict(values, args.interval or 1.0))
-    if delta is not None and delta['escbase_tx_frames'] > 0:
-        # Nominal is one CTRL frame every 1 ms; the worker drops slots rather
-        # than queueing, so anything below about 800/s means the loop is late.
-        print('expected tx rate: ~1000/s, poll rate: ~160/s')
+    print('counters from %s' % args.binary)
+    for name in COUNTERS:
+        rate = delta[name] / span
+        print('  %-22s %10u  %+9d  %8.1f/s' % (name, second[name], delta[name], rate))
+    for histogram in HISTOGRAMS:
+        hist = ', '.join('%u:%u' % (index + 1, second['%s[%u]' % (histogram, index + 1)])
+                         for index in range(ARRAYS[histogram]))
+        print('  %-22s %s' % (histogram, hist))
+
+    print('\nverdict: %s' % verdict(second, span))
+    if second['escbase_rx_frames'] and not second['escbase_rx_accepted']:
+        print('refusals:')
+        for name, text in REJECTIONS:
+            print('  %-22s %10u  %s' % (name, second[name], text))
+        print('  reply age: last %u us, youngest %u us, oldest %u us'
+              % (second['escbase_reply_age_us'], second['escbase_reply_age_min'],
+                 second['escbase_reply_age_max']))
+    # Nominal is one CTRL every 1 ms; the worker drops a slot rather than
+    # queueing, so anything much below 1000/s means the loop is running late.
     return 0
 
 

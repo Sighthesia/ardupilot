@@ -14,7 +14,6 @@ constexpr uint8_t MAX_PAYLOAD = 32;
 constexpr uint8_t MAX_FRAME = MAX_PAYLOAD + 8;
 constexpr uint32_t PERIOD_US = 1000;
 constexpr uint32_t OUTPUT_TIMEOUT_US = 100000;
-constexpr uint32_t REPLY_TIMEOUT_US = 950;
 
 // Optional fixed 12-byte control broadcast: SYNC(2) SEQ(1) FLAGS(1) THR(6)
 // CRC(2).  See docs/ESC_BUS_PROTOCOL.md section 4.2.1.  It carries no node,
@@ -348,23 +347,144 @@ private:
     bool _sent = false;
 };
 
-struct ReplyWindow {
-    ReplyWindow(uint32_t time = 0, uint8_t address = 0, uint8_t sequence = 0) :
-        sent_us(time), node(address), seq(sequence) {}
+/*
+  Reply matching.
 
-    uint32_t sent_us = 0;
-    uint8_t node = 0;
-    uint8_t seq = 0;
+  The document budgets 600 us for a TEL, which assumes an 8N1 peer that shift
+  registers the whole frame. The AI8051U peer writes one byte per 50 us main
+  loop tick, so 22 bytes need 1.1 ms on the wire before the last one arrives -
+  measured 1.9 to 2.1 ms after the control frame that asked for it, always
+  past the 950 us window. Matching only the newest poll therefore cannot work.
+
+  Keeping the last few polls keeps every safety property that mattered: a reply
+  still has to come from the node that was polled, still has to carry the
+  sequence of the frame that asked, and is still accepted only once. It just no
+  longer has to be answered inside the current superframe.
+
+  The document's section 4.1 timeline ("wait for TEL until t=920, timeout
+  600 us") describes a peer that cannot exist on this bus, so the document and
+  both copies of the generator still need this correction before either side
+  claims the timing is contractual.
+ */
+struct ReplyWindow {
+    static constexpr uint8_t DEPTH = 6;
+    static constexpr uint32_t TIMEOUT_US = 3000;
+
+    struct Pending {
+        uint32_t sent_us;
+        uint8_t node;
+        uint8_t seq;
+        bool armed;
+    };
+
+    ReplyWindow(uint32_t time = 0, uint8_t address = 0, uint8_t sequence = 0)
+    {
+        if (address) {
+            arm(time, address, sequence);
+        }
+    }
+
+    // Arm one outstanding poll. A frame with no poll arms nothing.
+    void arm(uint32_t now, uint8_t address, uint8_t sequence)
+    {
+        expire(now);
+        _newest_us = now;
+        for (auto &entry : _pending) {
+            if (!entry.armed) {
+                entry = {now, address, sequence, true};
+                return;
+            }
+        }
+        // Full: the oldest entry is the one that has waited longest.
+        Pending *oldest = &_pending[0];
+        for (auto &entry : _pending) {
+            if (int32_t(entry.sent_us - oldest->sent_us) < 0) {
+                oldest = &entry;
+            }
+        }
+        *oldest = {now, address, sequence, true};
+    }
+
+    // Retire polls that can no longer be answered. Each one is a lost reply,
+    // which is what the driver reports rather than "no telemetry at all".
+    void expire(uint32_t now)
+    {
+        for (auto &entry : _pending) {
+            if (entry.armed && uint32_t(now - entry.sent_us) > TIMEOUT_US) {
+                entry.armed = false;
+                missed++;
+            }
+        }
+    }
+
+    uint8_t outstanding() const
+    {
+        uint8_t count = 0;
+        for (const auto &entry : _pending) {
+            if (entry.armed) {
+                count++;
+            }
+        }
+        return count;
+    }
 
     bool accept(const Frame &f, uint32_t now)
     {
-        if (!node || f.type != TEL || f.len != 14 || f.src != node || f.dst != 0 ||
-            f.payload[13] != seq || uint32_t(now - sent_us) > REPLY_TIMEOUT_US) {
+        // Age relative to the newest poll: what the peer's latency looks like,
+        // independent of which entry ends up matching.
+        last_age_us = _newest_us ? uint32_t(now - _newest_us) : 0;
+        if (last_age_us > max_age_us) {
+            max_age_us = last_age_us;
+        }
+        if (last_age_us && (min_age_us == 0 || last_age_us < min_age_us)) {
+            min_age_us = last_age_us;
+        }
+        expire(now);
+        if (f.type != TEL || f.len != 14 || f.dst != 0) {
+            reject_shape++;
             return false;
         }
-        node = 0; // Only one reply for each poll, including across sequence wrap.
-        return true;
+        bool node_polled = false;
+        for (auto &entry : _pending) {
+            if (!entry.armed || entry.node != f.src) {
+                continue;
+            }
+            node_polled = true;
+            if (f.payload[13] != entry.seq) {
+                // The right node answering an older frame: not a reply to this
+                // poll, and the entry stays armed for the real one.
+                continue;
+            }
+            entry.armed = false;
+            accepted++;
+            return true;
+        }
+        if (node_polled) {
+            reject_seq++;
+        } else if (outstanding() == 0) {
+            reject_idle++;
+        } else {
+            reject_node++;
+        }
+        return false;
     }
+
+    // Diagnostics: an accepted-reply count and why replies were refused. The
+    // age counters exist because "no telemetry" is the same symptom whether the
+    // reply was late, from the wrong node or carried the wrong sequence.
+    uint32_t accepted = 0;
+    uint32_t missed = 0;
+    uint32_t last_age_us = 0;
+    uint32_t min_age_us = 0;
+    uint32_t max_age_us = 0;
+    uint32_t reject_idle = 0;
+    uint32_t reject_shape = 0;
+    uint32_t reject_node = 0;
+    uint32_t reject_seq = 0;
+
+private:
+    Pending _pending[DEPTH] {};
+    uint32_t _newest_us = 0;
 };
 
 } // namespace ESCBus

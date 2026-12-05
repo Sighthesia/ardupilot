@@ -30,6 +30,38 @@ volatile uint32_t escbase_crc_errors;     // candidates that were complete but f
 volatile uint32_t escbase_poll_frames;    // frames built with a non-zero poll node
 volatile uint32_t escbase_rx_foreign;     // CRC-valid frames that are not ours (bus echo)
 
+/*
+  Reply matching. `rx_frames` says a reply was parsed; these say whether it was
+  the one we asked for. A late reply, a reply from a node we had already moved
+  off, and a reply carrying the wrong sequence are three different faults with
+  the same symptom, and the driver cannot tell them apart after the fact.
+ */
+volatile uint32_t escbase_last_src;        // node address of the last parsed frame
+volatile uint32_t escbase_reply_missed;    // polls that expired unanswered
+volatile uint32_t escbase_reply_age_us;    // age of the last parsed reply
+volatile uint32_t escbase_reply_age_min;   // youngest reply seen (0 = none yet)
+volatile uint32_t escbase_reply_age_max;   // oldest reply seen
+volatile uint32_t escbase_reject_idle;     // replies that arrived with no poll outstanding
+volatile uint32_t escbase_reject_shape;    // replies that were not a 14 byte TEL to us
+volatile uint32_t escbase_reject_node;     // replies from a node that was not polled
+volatile uint32_t escbase_reject_seq;      // replies answering an older control frame
+
+// Which node each control frame actually asked for, and which node answered.
+// Six responders are indistinguishable from one without these two.
+volatile uint32_t escbase_poll_node_hist[ESCBus::NODE_COUNT];
+volatile uint32_t escbase_rx_src_hist[ESCBus::NODE_COUNT];
+
+// Last accepted reply, verbatim. The counters prove the link carries replies;
+// these bytes are what says whether the peer is filling its payload or sending
+// a structurally valid all-zero frame.
+volatile uint8_t escbase_last_payload[ESCBus::MAX_PAYLOAD];
+// Rolling copy of the last bytes the UART delivered, header included. Reading a
+// payload alone cannot tell a peer that sends zeros from a frame that was
+// reassembled out of somebody else's bytes.
+volatile uint8_t escbase_last_rx_raw[32];
+volatile uint32_t escbase_last_payload_src;
+volatile uint32_t escbase_last_payload_len;
+
 const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Param: POLL
     // @DisplayName: ESC Bus telemetry polling
@@ -250,10 +282,6 @@ void AP_ESCBase::thread()
         const uint32_t now = AP_HAL::micros();
         receive(snapshot, now);
         if (cadence.due(now)) {
-            if (_reply.node) {
-                _missed_replies++;
-                _reply.node = 0;
-            }
             // The compact frame has no poll field, so a compact peer is never
             // polled. Forcing the node to zero here keeps that invariant in one
             // place instead of relying on the parameter being set consistently.
@@ -282,7 +310,13 @@ void AP_ESCBase::thread()
                 } else if (_uart->write(frame, frame_len) == frame_len) {
                     escbase_tx_frames++;
                     _sent_frames++;
-                    _reply = {now, poll, _seq};
+                    if (poll) {
+                        // A peer that answers one superframe late is still
+                        // answering the frame that asked; keeping only the
+                        // newest poll would discard every reply it sends.
+                        _reply.arm(now, poll, _seq);
+                        escbase_poll_node_hist[poll - 1]++;
+                    }
                     _seq++;
                     if (poll) {
                         _next_node = poll % ESCBus::NODE_COUNT + 1;
@@ -335,6 +369,8 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
     const ssize_t count = wanted ? _uart->read(buf, wanted) : 0;
     if (count > 0) {
         escbase_rx_bytes += uint32_t(count);
+        const ssize_t keep = count > int(ssize_t(sizeof(escbase_last_rx_raw))) ? ssize_t(sizeof(escbase_last_rx_raw)) : count;
+        memcpy((void *)escbase_last_rx_raw, buf + (count - keep), size_t(keep));
     }
     ESCBus::Frame frame;
     for (ssize_t i = 0; i < count; i++) {
@@ -342,11 +378,16 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
             continue;
         }
         escbase_rx_frames++;
+        escbase_last_src = frame.src;
+        escbase_rx_src_hist[frame.src - 1]++;
         if (!_reply.accept(frame, now)) {
             continue;
         }
         escbase_rx_accepted++;
         _received_frames++;
+        escbase_last_payload_src = frame.src;
+        escbase_last_payload_len = frame.len;
+        memcpy((void *)escbase_last_payload, frame.payload, frame.len);
         const uint8_t node = frame.src - 1;
         const uint8_t channel = snapshot.channels[node];
         const uint8_t *p = frame.payload;
@@ -386,5 +427,13 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
     }
     escbase_crc_errors = _parser.crc_errors();
     escbase_rx_foreign = _parser.foreign_frames();
+    escbase_reply_missed = _reply.missed;
+    escbase_reply_age_us = _reply.last_age_us;
+    escbase_reply_age_min = _reply.min_age_us;
+    escbase_reply_age_max = _reply.max_age_us;
+    escbase_reject_idle = _reply.reject_idle;
+    escbase_reject_shape = _reply.reject_shape;
+    escbase_reject_node = _reply.reject_node;
+    escbase_reject_seq = _reply.reject_seq;
 }
 #endif // AP_ESCBASE_ENABLED

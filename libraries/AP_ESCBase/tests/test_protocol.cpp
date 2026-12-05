@@ -158,15 +158,61 @@ int main()
     CHECK(!reply.accept(frame, 940));
     reply = {100,3,17};
     CHECK(!reply.accept(frame, 940));
-    reply = {100,3,16};
-    CHECK(!reply.accept(frame, 1100));
     reply = {100,3,255};
     frame.payload[13] = 255;
     CHECK(reply.accept(frame, 900));
-    reply = {1100,3,0};
-    CHECK(!reply.accept(frame, 1900));
+    // The peer shifts a 22 byte TEL one byte per 50 us tick, so 1.1 ms is the
+    // floor for any reply. A window shorter than that rejects every answer.
+    reply = {100,3,0};
     frame.payload[13] = 0;
-    CHECK(reply.accept(frame, 1900));
+    CHECK(reply.accept(frame, 2900));
+    reply = {100,3,0};
+    CHECK(!reply.accept(frame, 4000)); // 3900 us: past the peer's worst case
+    CHECK(reply.missed == 1);
+    CHECK(reply.reject_idle == 1);
+    // Only one reply per poll, including across sequence wrap.
+    reply = {100,3,16};
+    CHECK(reply.accept(frame, 200) == false && reply.reject_seq == 1);
+
+    // A reply that lands after the next control frame still belongs to the poll
+    // that asked for it. Matching only the newest poll is what kept the whole
+    // stream from ever being accepted.
+    {
+        ReplyWindow ring;
+        frame.src = 3;
+        frame.payload[13] = 16;
+        ring.arm(1000, 3, 16);
+        ring.arm(2000, 4, 17);
+        CHECK(ring.accept(frame, 2900));
+        CHECK(ring.accepted == 1);
+        CHECK(ring.last_age_us == 900);   // relative to the newest poll
+        CHECK(!ring.accept(frame, 2901)); // never twice
+        CHECK(ring.outstanding() == 1);   // node 4 is still owed an answer
+        ring.expire(5001);
+        CHECK(ring.outstanding() == 0);
+        CHECK(ring.missed == 1);
+    }
+    // Refusals keep their own count, and a full ring drops the oldest poll.
+    {
+        ReplyWindow ring;
+        frame.src = 4;
+        frame.payload[13] = 20;
+        ring.arm(1000, 4, 20);
+        frame.src = 3;
+        CHECK(!ring.accept(frame, 1100));
+        CHECK(ring.reject_node == 1);
+        frame.src = 4;
+        frame.payload[13] = 19;
+        CHECK(!ring.accept(frame, 1100));
+        CHECK(ring.reject_seq == 1);
+        for (uint8_t i = 0; i < ReplyWindow::DEPTH + 1; i++) {
+            ring.arm(1200 + 100 * i, uint8_t(i + 1), 0);
+        }
+        CHECK(ring.outstanding() == ReplyWindow::DEPTH);
+        frame.src = 1; // the oldest poll is the one that had to give way
+        CHECK(!ring.accept(frame, 1900));
+        CHECK(ring.reject_node == 2);
+    }
 
     Snapshot bench;
     bench.generation = 1;
