@@ -158,7 +158,7 @@ def main(argv) -> int:
     parser.add_argument('--connection', default='udpin:0.0.0.0:14550',
                         help='MAVLink endpoint; default listens for the WiFi link')
     parser.add_argument('--node', type=int, default=3, help='ESC node 1..6 (default 3)')
-    parser.add_argument('--steps', default='0,5,10,15,20,30,40,50,60,70,80,90,100',
+    parser.add_argument('--steps', default='0,2,4,6,8,10',
                         help='bench throttle percentages to visit in order')
     parser.add_argument('--dwell', type=float, default=2.5, help='seconds per step')
     parser.add_argument('--settle', type=float, default=0.8,
@@ -212,7 +212,7 @@ def main(argv) -> int:
 
     steps = [float(s) for s in args.steps.split(',')]
     rows = []
-    csv_path = Path(args.csv % args.node)
+    csv_path = Path(args.csv % args.node if '%' in args.csv else args.csv)
     try:
         with csv_path.open('w', encoding='utf-8') as out:
             out.write('throttle,voltage_V,current_A,rpm\n')
