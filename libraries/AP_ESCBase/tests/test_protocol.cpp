@@ -53,6 +53,20 @@ int main()
         CHECK(!parse(parser, corrupt, frame));
         CHECK(parse(parser, good, frame));
     }
+    // A candidate whose header and length are plausible but whose CRC fails is
+    // a byte-level mismatch. It has to be counted exactly once: the same header
+    // stays buffered afterwards and every following byte rescans it.
+    {
+        Parser counting;
+        auto corrupt = good;
+        corrupt[sizeof(tel) - 1] ^= 0xFF;
+        CHECK(!parse(counting, corrupt, frame));
+        CHECK(counting.crc_errors() == 1);
+        CHECK(counting.foreign_frames() == 0);
+        CHECK(parse(counting, good, frame));
+        CHECK(counting.crc_errors() == 1);
+        CHECK(counting.foreign_frames() == 0);
+    }
     // An incomplete bogus header must not hide a complete frame behind it.
     auto nested = std::vector<uint8_t>{0xB5,0xEB,0x42,0x30,0,32,0xB5};
     nested.insert(nested.end(), good.begin(), good.end());
@@ -70,7 +84,11 @@ int main()
     for (uint8_t address : {uint8_t(0), uint8_t(7), uint8_t(15)}) {
         const auto len = encode(TEL, address, 0, 1, tel + 6, 14, encoded);
         parser.reset();
+        const uint32_t foreign = parser.foreign_frames();
         CHECK(!parse(parser, std::vector<uint8_t>(encoded, encoded + len), frame));
+        // A CRC-valid frame that is not one of our six unicast replies is the
+        // bus echo the wired-or link produces, never a reply.
+        CHECK(parser.foreign_frames() == foreign + 1);
     }
     parser.reset();
     for (unsigned i = 0; i < 10; i++) {

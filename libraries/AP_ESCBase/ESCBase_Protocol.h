@@ -95,6 +95,16 @@ class Parser {
 public:
     void reset() { _used = 0; }
 
+    /*
+      Counters for diagnosing a silent link. A candidate whose header, framing
+      bits and length were all plausible but whose CRC failed is a byte-level
+      mismatch; a CRC-valid frame that is not addressed to this node is what a
+      wired-or bus echo looks like, so the two must not be confused with a real
+      reply.
+     */
+    uint32_t crc_errors() const { return _crc_errors; }
+    uint32_t foreign_frames() const { return _foreign_frames; }
+
     bool feed(uint8_t b, uint32_t now, Frame &frame)
     {
         if (_used && uint32_t(now - _last_byte_us) > 3000) {
@@ -118,7 +128,16 @@ public:
                 continue;
             }
             const uint8_t size = len + 8;
-            if (_used - pos < size || crc16(p + 2, len + 4) != uint16_t((uint16_t(p[len + 6]) << 8) | p[len + 7])) {
+            if (_used - pos < size) {
+                continue;
+            }
+            if (crc16(p + 2, len + 4) != uint16_t((uint16_t(p[len + 6]) << 8) | p[len + 7])) {
+                // Count on the byte that completed the candidate only: the same
+                // header stays buffered afterwards and would otherwise be
+                // counted once per following byte.
+                if (_used - pos == size) {
+                    _crc_errors++;
+                }
                 continue;
             }
             frame.type = type;
@@ -131,7 +150,11 @@ public:
             memmove(_buf, p + size, remaining);
             _used = remaining;
             // FC only accepts unicast replies from one of its six ESCs.
-            return frame.src >= 1 && frame.src <= NODE_COUNT && frame.dst == 0;
+            if (frame.src < 1 || frame.src > NODE_COUNT || frame.dst != 0) {
+                _foreign_frames++;
+                return false;
+            }
+            return true;
         }
         return false;
     }
@@ -144,6 +167,8 @@ private:
     uint8_t _buf[MAX_FRAME] {};
     uint8_t _used = 0;
     uint32_t _last_byte_us = 0;
+    uint32_t _crc_errors = 0;
+    uint32_t _foreign_frames = 0;
 };
 
 // Encoder for the compact broadcast.  `flags` and `thr` come from the same

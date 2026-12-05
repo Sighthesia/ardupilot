@@ -12,6 +12,24 @@
 
 extern const AP_HAL::HAL &hal;
 
+/*
+  Bring-up counters, read over SWD with Tools/scripts/ululu_esc_counters.py.
+
+  They have external linkage and are never reset, so one read after a bench run
+  answers where a silent link stops: nothing arriving, bytes arriving that never
+  form a frame, frames arriving that the reply window rejects, or a transmitter
+  that simply is not running at 1 kHz. A static member would be renamed or
+  folded away by the optimiser and its address would move every build.
+ */
+volatile uint32_t escbase_tx_frames;      // frames handed to the UART
+volatile uint32_t escbase_tx_errors;      // frames that could not be encoded or written
+volatile uint32_t escbase_rx_bytes;       // bytes read from the UART
+volatile uint32_t escbase_rx_frames;      // complete CRC-valid frames addressed to us
+volatile uint32_t escbase_rx_accepted;    // of those, answered inside the reply window
+volatile uint32_t escbase_crc_errors;     // candidates that were complete but failed CRC
+volatile uint32_t escbase_poll_frames;    // frames built with a non-zero poll node
+volatile uint32_t escbase_rx_foreign;     // CRC-valid frames that are not ours (bus echo)
+
 const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Param: POLL
     // @DisplayName: ESC Bus telemetry polling
@@ -246,6 +264,9 @@ void AP_ESCBase::thread()
                 ESCBus::bench_payload(snapshot, now, hal.util->get_soft_armed(),
                     SRV_Channels::get_emergency_stop() ||
                     hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED, payload);
+                if (poll) {
+                    escbase_poll_frames++;
+                }
                 uint8_t frame[16] {};
                 uint8_t frame_len;
                 if (_compact) {
@@ -257,7 +278,9 @@ void AP_ESCBase::thread()
                 }
                 if (frame_len == 0) {
                     _tx_errors++;
+                    escbase_tx_errors++;
                 } else if (_uart->write(frame, frame_len) == frame_len) {
+                    escbase_tx_frames++;
                     _sent_frames++;
                     _reply = {now, poll, _seq};
                     _seq++;
@@ -266,11 +289,13 @@ void AP_ESCBase::thread()
                     }
                 } else {
                     _tx_errors++;
+                    escbase_tx_errors++;
                     // A partial packet is not repaired by queueing stale bytes.
                     _parser.reset();
                 }
             } else {
                 _tx_errors++;
+                escbase_tx_errors++;
             }
         }
         // Service RX within the reply window without busy-spinning the CPU.
@@ -308,11 +333,19 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
     const uint32_t available = _uart->available();
     const uint16_t wanted = available > sizeof(buf) ? sizeof(buf) : available;
     const ssize_t count = wanted ? _uart->read(buf, wanted) : 0;
+    if (count > 0) {
+        escbase_rx_bytes += uint32_t(count);
+    }
     ESCBus::Frame frame;
     for (ssize_t i = 0; i < count; i++) {
-        if (!_parser.feed(buf[i], now, frame) || !_reply.accept(frame, now)) {
+        if (!_parser.feed(buf[i], now, frame)) {
             continue;
         }
+        escbase_rx_frames++;
+        if (!_reply.accept(frame, now)) {
+            continue;
+        }
+        escbase_rx_accepted++;
         _received_frames++;
         const uint8_t node = frame.src - 1;
         const uint8_t channel = snapshot.channels[node];
@@ -351,5 +384,7 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
         (void)channel;
 #endif
     }
+    escbase_crc_errors = _parser.crc_errors();
+    escbase_rx_foreign = _parser.foreign_frames();
 }
 #endif // AP_ESCBASE_ENABLED
