@@ -55,6 +55,9 @@ volatile uint32_t escbase_rx_src_hist[ESCBus::NODE_COUNT];
 // these bytes are what says whether the peer is filling its payload or sending
 // a structurally valid all-zero frame.
 volatile uint8_t escbase_last_payload[ESCBus::MAX_PAYLOAD];
+// One snapshot per node. The last-reply copy above is whichever node happened
+// to answer most recently, which cannot answer "what does node 3 report".
+volatile uint8_t escbase_payload_by_node[ESCBus::NODE_COUNT][ESCBus::MAX_PAYLOAD];
 // Rolling copy of the last bytes the UART delivered, header included. Reading a
 // payload alone cannot tell a peer that sends zeros from a frame that was
 // reassembled out of somebody else's bytes.
@@ -402,6 +405,7 @@ void AP_ESCBase::receive(const ESCBus::Snapshot &snapshot, uint32_t now)
         escbase_last_payload_len = frame.len;
         memcpy((void *)escbase_last_payload, frame.payload, frame.len);
         const uint8_t node = frame.src - 1;
+        memcpy((void *)escbase_payload_by_node[node], frame.payload, frame.len);
         const uint8_t channel = snapshot.channels[node];
         const uint8_t *p = frame.payload;
         _status[node] = ESCBus::le16(p);
