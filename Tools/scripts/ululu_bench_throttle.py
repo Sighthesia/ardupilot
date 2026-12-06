@@ -240,12 +240,17 @@ def main(argv) -> int:
         print('no heartbeat: is the vehicle powered and streaming?')
         return 1
     print('heartbeat from system %d component %d' % (conn.target_system, conn.target_component))
+    # The heartbeat on this link arrives with srcComponent 0, and parameter
+    # requests or writes addressed to component 0 are silently ignored: the
+    # port then streams telemetry while every PARAM_VALUE wait times out.
+    conn.target_component = mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
     bench.last_heartbeat = time.monotonic()
 
     for name in ('SERVO_ESCB_POLL', 'SERVO_ESCB_POLES', 'SERVO_ESCB_CAPS',
                  'SERVO_ESCB_BNOD', 'SERVO_ESCB_BTHR', 'SERVO_ESCB_BTMO',
                  'SERVO_ESCB_FMT', 'SERIAL3_PROTOCOL'):
-        bench.get_param(name)
+        value = bench.get_param(name)
+        print('  %-18s = %s' % (name, 'no answer' if value is None else '%.2f' % value))
     bench.drain(2.0)
     bench.report()
 
