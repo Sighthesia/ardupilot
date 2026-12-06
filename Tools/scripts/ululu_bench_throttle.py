@@ -130,9 +130,13 @@ class Bench:
             first = 0 if kind == 'ESC_TELEMETRY_1_TO_4' else 4
             for offset in range(len(msg.rpm)):
                 index = first + offset
+                # MAVLink sends ESC voltage in centivolts and current in
+                # centiamps; the CSV the propulsion model reads is in volts and
+                # amps, so convert at the edge instead of leaving the units to
+                # whoever opens the file.
                 rpm = float(msg.rpm[offset])
-                current = float(msg.current[offset])
-                voltage = float(msg.voltage[offset])
+                current = float(msg.current[offset]) * 0.01
+                voltage = float(msg.voltage[offset]) * 0.01
                 if rpm or current or voltage:
                     self.esc[index] = {'rpm': rpm, 'current': current, 'voltage': voltage}
                 if index == self.node - 1:
