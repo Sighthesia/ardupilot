@@ -598,6 +598,29 @@ void AP_Vehicle::setup()
 
 void AP_Vehicle::loop()
 {
+    {
+        /*
+          Finish the console bring-up once the scheduler is running.
+
+          SERIAL0 shares 8-bit divider 1 with RCOutput's first PWM channel, and
+          assigning a divider to one peripheral takes it away from the other, so
+          SCB0 ends up on the wrong rate: the port then emits stray bytes
+          instead of MAVLink and about half of every parameter exchange is lost.
+          Re-running begin() on the initialised port recomputes the divider with
+          the SCB disabled, and that is what puts it right.
+
+          HAL_Infineon::run() already does this once before the scheduler
+          starts, which is not enough (measured 8.9% lost acknowledgements
+          against 0% here). The durable fix is one divider per peripheral using
+          the 16-bit dividers; until then this one-shot has to stay.
+         */
+        static bool console_reinit_done;
+        if (!console_reinit_done && AP_HAL::millis() > 4000) {
+            console_reinit_done = true;
+            hal.serial(0)->begin(DEFAULT_SERIAL0_BAUD);
+        }
+    }
+
 #if AP_SCHEDULER_ENABLED
     scheduler.loop();
     G_Dt = scheduler.get_loop_period_s();

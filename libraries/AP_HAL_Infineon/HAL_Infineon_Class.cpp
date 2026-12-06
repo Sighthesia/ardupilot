@@ -164,6 +164,25 @@ void HAL_Infineon::run(int argc, char* const argv[], Callbacks* callbacks) const
     Infineon::MT9V034Capture::run_probe();
     infineon_boot_mark(INFINEON_BOOT_CAMERA_PROBED);
 
+    /*
+      Re-establish the console's clock now that every peripheral has claimed
+      one. There are eight 8-bit dividers on this part and this board spends
+      them on SCB0, SCB2, SCB3, SCB4, SCB5, SCB7, SCB8, SCB9 and RCOutput, so
+      several peripherals name the same divider number: SERIAL0 uses divider 1
+      and RCOutput::init() assigns divider 1 to the first PWM channel's clock
+      destination. Assigning a divider to one peripheral takes it away from
+      whatever held it, which leaves SCB0 running on the wrong rate - the
+      console then emits a few stray bytes instead of MAVLink and half of every
+      parameter exchange is lost. begin() on an initialised port recomputes the
+      divider with the SCB disabled, which is what puts it right; this is the
+      same reorder SPIBus::init() needed for its own clock.
+
+      The durable fix is one divider per peripheral (16-bit dividers, see the
+      board notes in AGENTS.md); until then this call has to stay last.
+     */
+    console->begin(DEFAULT_SERIAL0_BAUD);
+    infineon_boot_mark(INFINEON_BOOT_CONSOLE_READY);
+
     scheduler_._main = 
     xTaskCreateStatic(hal_infineon_main_task,
         "APM_MAIN",
