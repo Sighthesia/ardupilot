@@ -513,7 +513,8 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 
 - `ARM=1` 且 `directAppMotorEnablePermitted()` 返回 false → 保持 `IDLE`，
   `state` 报 `FAULT`，`status` 报具体原因。
-- 收到 `ARM=0` → 立即 `IDLE`，不管当前是什么状态。
+- AI8051U release 要求连续 1 s 的合法 `ARM=1` 零油门、至少 31 帧零输入，以及电池电压达到配置阈值，才进入 `ARMED`。
+- 收到 `ARM=0` 立即撤销输出。堵转锁存由 `ARM=0` 清除，低压锁存由重新上电清除。
 - `COMM_TIMEOUT`（100 ms 无合法 CTRL）→ `allOff()` + `maskPhaseInterrupts()`
   + `running = 0`，进入 `FAULT`。**不复位**，等飞控重新 `ARM`。
 
@@ -547,6 +548,8 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
   3     2   value   当前值（写入失败时回旧值）
   5     1   rsv     0
 ```
+
+响应帧头的 `SEQ` 回显请求的 `SEQ`。
 
 `status`：
 
