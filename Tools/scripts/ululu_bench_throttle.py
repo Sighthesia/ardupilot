@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """
-Bench throttle sweep for one ESC Bus node over the WiFi MAVLink link.
+Bench throttle sweep for one ESC Bus node over the WiFi or USB MAVLink link.
 
 The flight controller only moves a motor while disarmed through a bounded bench
 window (`SERVO_ESCB_TEST`), and only for the node named by `SERVO_ESCB_BNOD`;
 the other five slots are forced to zero by AP_ESCBase. This script opens that
-window step by step, reads back ESC telemetry, and writes the same CSV shape
-`sim/propulsion_model.py:calibrate_from_bench_csv()` consumes:
+window at 0 %, waits for the ESC to arm, then walks the throttle in dense steps
+and writes the same CSV shape `sim/propulsion_model.py:calibrate_from_bench_csv()`
+consumes:
 
     throttle,voltage_V,current_A,rpm[,thrust_gf]
+
+Why steps and not a continuous sweep: the fit is a quasi-static one, the
+telemetry channel samples at about 20 Hz, and this motor desyncs near the bottom
+of its range, so each step needs its transient discarded and its steady part
+summarised. `--down` repeats the staircase downwards and prints the difference,
+which is the check that the numbers are static rather than following the ESC's
+own ramp.
 
 Safety gates, all of which abort the sweep and force the throttle to zero:
 
@@ -16,9 +24,11 @@ Safety gates, all of which abort the sweep and force the throttle to zero:
   - heartbeat lost for more than `--heartbeat-timeout`
   - a STATUSTEXT at severity ERROR and above, or containing "failsafe"
   - battery below `--min-voltage`
+  - rpm above `--max-rpm` (the bench build has no overspeed guard of its own)
+  - a stall: rpm staying at zero with throttle applied
   - Ctrl-C
 
-The ESC keeps its own bench duty ceiling, so a 100% request here is still
+The ESC keeps its own bench duty ceiling, so a 100 % request here is still
 whatever the ESC firmware allows; do not read the CSV throttle column as duty.
 
 Read-only mode: `--guard` prints the state and exits without writing anything.
@@ -30,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -44,10 +55,8 @@ MAV_SEVERITY_CRITICAL = 4
 # aborting on the driver's own messages stopped the ramp at the first step.
 BENIGN_STATUSTEXT = ('esc bus: bench window',)
 
-
-def param_name(base: str) -> str:
-    """A subgroup parameter has no separator: SERVO + _ESCB_ + BTHR -> SERVO_ESCB_BTHR."""
-    return base
+ESC_TELEMETRY_1_TO_4 = 11030
+ESC_TELEMETRY_5_TO_8 = 11031
 
 
 class Bench:
@@ -59,6 +68,7 @@ class Bench:
         self.armed = False
         self.abort_reason = None
         self.esc = {}       # esc index -> dict(rpm, current, voltage)
+        self.series = []    # (rpm, current, voltage) for self.node, current step only
         self.battery = None
         self.params = {}
 
@@ -91,6 +101,13 @@ class Bench:
                 return msg.param_value
         return None
 
+    def request_telemetry_rate(self, hz: float) -> None:
+        interval_us = int(round(1e6 / hz))
+        for message_id in (ESC_TELEMETRY_1_TO_4, ESC_TELEMETRY_5_TO_8):
+            self.m.mav.command_long_send(self.m.target_system, self.m.target_component,
+                                         mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                         message_id, interval_us, 0, 0, 0, 0, 0)
+
     def drain(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
@@ -107,21 +124,17 @@ class Bench:
             if self.armed and self.abort_reason is None:
                 self.abort_reason = 'vehicle armed'
         elif kind.startswith('ESC_TELEMETRY'):
-            index = msg.get_srcComponent() & 0xFF
-            if kind == 'ESC_TELEMETRY_1_TO_4':
-                entries = [(0, msg.rpm_1, msg.current_1, msg.voltage_1),
-                           (1, msg.rpm_2, msg.current_2, msg.voltage_2),
-                           (2, msg.rpm_3, msg.current_3, msg.voltage_3),
-                           (3, msg.rpm_4, msg.current_4, msg.voltage_4)]
-            elif kind == 'ESC_TELEMETRY_5_TO_8':
-                entries = [(4, msg.rpm_5, msg.current_5, msg.voltage_5),
-                           (5, msg.rpm_6, msg.current_6, msg.voltage_6)]
-            else:
-                entries = [(index, msg.rpm, msg.current, msg.voltage)]
-            for idx, rpm, current, voltage in entries:
+            # pymavlink exposes these as arrays, not rpm_1/rpm_2 attributes.
+            first = 0 if kind == 'ESC_TELEMETRY_1_TO_4' else 4
+            for offset in range(len(msg.rpm)):
+                index = first + offset
+                rpm = float(msg.rpm[offset])
+                current = float(msg.current[offset])
+                voltage = float(msg.voltage[offset])
                 if rpm or current or voltage:
-                    self.esc[idx] = {'rpm': float(rpm), 'current': float(current),
-                                     'voltage': float(voltage)}
+                    self.esc[index] = {'rpm': rpm, 'current': current, 'voltage': voltage}
+                if index == self.node - 1:
+                    self.series.append((rpm, current, voltage))
         elif kind == 'BATTERY_STATUS':
             if msg.voltages and msg.voltages[0] != 65535:
                 self.battery = msg.voltages[0] * 0.001
@@ -147,6 +160,22 @@ class Bench:
             return 'battery %.2f V below %.2f V' % (self.battery, self.args.min_voltage)
         return ''
 
+    def summarise(self):
+        """Median of the steady part of the current step, or None if empty."""
+        if not self.series:
+            return None
+        rpms = [s[0] for s in self.series]
+        return {
+            'n': len(rpms),
+            'rpm': statistics.median(rpms),
+            'rpm_stdev': statistics.pstdev(rpms) if len(rpms) > 1 else 0.0,
+            'rpm_min': min(rpms),
+            'rpm_max': max(rpms),
+            'stall_frac': sum(1 for r in rpms if r == 0) / len(rpms),
+            'current': statistics.median([s[1] for s in self.series]),
+            'voltage': statistics.median([s[2] for s in self.series]),
+        }
+
     def report(self) -> None:
         print('  params: POLL=%.0f POLES=%.0f CAPS=%.0f BNOD=%.0f BTHR=%.0f BTMO=%.0f FMT=%.0f' % tuple(
             self.params.get(k, float('nan')) for k in (
@@ -160,18 +189,35 @@ class Bench:
         print('  battery: %s' % ('none' if self.battery is None else '%.2f V' % self.battery))
 
 
+def parse_steps(spec: str, step_pct: float) -> list:
+    if spec:
+        return [float(s) for s in spec.split(',')]
+    count = int(round(100.0 / step_pct))
+    return [round(i * step_pct, 2) for i in range(count + 1)]
+
+
 def main(argv) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--connection', default='udpin:0.0.0.0:14550',
                         help='MAVLink endpoint; default listens for the WiFi link')
     parser.add_argument('--node', type=int, default=3, help='ESC node 1..6 (default 3)')
-    parser.add_argument('--steps', default='0,2,4,6,8,10',
-                        help='bench throttle percentages to visit in order')
-    parser.add_argument('--dwell', type=float, default=2.5, help='seconds per step')
+    parser.add_argument('--steps', default='',
+                        help='explicit throttle percentages; default is 0..100 in --step-pct steps')
+    parser.add_argument('--step-pct', type=float, default=2.5, help='step size in percent')
+    parser.add_argument('--dwell', type=float, default=3.0,
+                        help='seconds held at each step, counted after --settle')
     parser.add_argument('--settle', type=float, default=0.8,
-                        help='seconds to discard after each step change')
+                        help='seconds discarded after each step change')
+    parser.add_argument('--rate', type=float, default=20.0, help='ESC telemetry rate to request, Hz')
     parser.add_argument('--heartbeat-timeout', type=float, default=2.0)
     parser.add_argument('--min-voltage', type=float, default=20.0)
+    parser.add_argument('--max-rpm', type=float, default=0.0,
+                        help='abort above this rpm (0 disables); the bench image has no overspeed guard')
+    parser.add_argument('--max-stall', type=int, default=3,
+                        help='abort after this many steps that never leave zero rpm (0 disables)')
+    parser.add_argument('--down', action='store_true',
+                        help='repeat the staircase downwards and report the up/down difference')
     parser.add_argument('--guard', action='store_true', help='print state only, write nothing')
     parser.add_argument('--csv', default='bench_throttle_node%d.csv')
     args = parser.parse_args(argv)
@@ -185,7 +231,7 @@ def main(argv) -> int:
     bench = Bench(conn, args.node, args)
     hb = conn.wait_heartbeat(timeout=30)
     if hb is None:
-        print('no heartbeat: is the vehicle powered, joined to the hotspot and streaming?')
+        print('no heartbeat: is the vehicle powered and streaming?')
         return 1
     print('heartbeat from system %d component %d' % (conn.target_system, conn.target_component))
     bench.last_heartbeat = time.monotonic()
@@ -194,68 +240,115 @@ def main(argv) -> int:
                  'SERVO_ESCB_BNOD', 'SERVO_ESCB_BTHR', 'SERVO_ESCB_BTMO',
                  'SERVO_ESCB_FMT', 'SERIAL3_PROTOCOL'):
         bench.get_param(name)
-    bench.drain(3.0)
+    bench.drain(2.0)
     bench.report()
 
     if args.guard:
         print('guard mode: nothing written')
         return 0
 
-    if bench.params.get('SERVO_ESCB_BNOD', 0) is None:
-        print('SERVO_ESCB_BNOD missing: the flashed firmware has no single-node bench throttle')
-        return 1
     if bench.params.get('SERVO_ESCB_POLL', 0) != 1:
         print('SERVO_ESCB_POLL is 0: no telemetry will come back, only the motor will spin')
     if bench.params.get('SERVO_ESCB_FMT', 0) != 0:
         print('SERVO_ESCB_FMT=%.0f: the TEL path needs the legacy 16 byte CTRL'
               % bench.params.get('SERVO_ESCB_FMT', -1))
         return 1
+    if bench.params.get('SERVO_ESCB_POLES', 0) == 0:
+        print('SERVO_ESCB_POLES is 0: rpm will stay zero, set the motor pole count first')
+        return 1
 
-    print('arming bench window for node %d, ramping over %s' % (args.node, args.steps))
+    steps = parse_steps(args.steps, args.step_pct)
+    print('staircase %s' % (steps[:3] + ['...'] + steps[-2:] if len(steps) > 6 else steps))
+
+    bench.request_telemetry_rate(args.rate)
     if not bench.set_param('SERVO_ESCB_BNOD', args.node):
         return 1
     if not bench.set_param('SERVO_ESCB_BTHR', 0):
         return 1
 
-    steps = [float(s) for s in args.steps.split(',')]
+    # Open the window at zero throttle: AM32 arms on a sustained zero input, so
+    # ramping straight in leaves the ESC in IDLE and the sweep measures nothing.
+    print('arming bench window at 0 %% for node %d' % args.node)
+    if not bench.set_param('SERVO_ESCB_TEST', 1):
+        return 1
+    bench.drain(2.0)
+
     rows = []
     csv_path = Path(args.csv % args.node if '%' in args.csv else args.csv)
+    stalls = 0
     try:
         with csv_path.open('w', encoding='utf-8') as out:
-            out.write('throttle,voltage_V,current_A,rpm\n')
+            out.write('throttle,voltage_V,current_A,rpm,rpm_stdev,rpm_samples,stall_frac\n')
             for step in steps:
                 reason = bench.check_gates()
                 if reason:
                     print('ABORT: %s' % reason)
                     break
-                bench.set_param('SERVO_ESCB_BTHR', step)
-                # Each handshake opens (or extends) the window; the throttle is a
-                # step, so the ramp shape is this loop, not the driver.
-                bench.set_param('SERVO_ESCB_TEST', 1)
+                if not bench.set_param('SERVO_ESCB_BTHR', step):
+                    break
                 bench.drain(args.settle)
+                bench.series.clear()
                 bench.drain(args.dwell)
-                esc = bench.esc.get(args.node - 1)
-                bench.drain(0.05)
-                if esc is None:
+                stats = bench.summarise()
+                if stats is None:
                     print('  %5.1f %% : no telemetry' % step)
-                    rows.append((step, float('nan'), float('nan'), float('nan')))
+                    rows.append((step, None))
                     continue
-                voltage = esc['voltage']
-                current = esc['current']
-                rpm = esc['rpm']
-                print('  %5.1f %% : %6.2f V  %6.2f A  %7.0f rpm'
-                      % (step, voltage, current, rpm))
-                out.write('%.1f,%.3f,%.3f,%.1f\n' % (step, voltage, current, rpm))
+                if args.max_rpm and stats['rpm_max'] > args.max_rpm:
+                    bench.set_param('SERVO_ESCB_BTHR', 0)
+                    print('ABORT: %.0f rpm above --max-rpm %.0f at %.1f %%'
+                          % (stats['rpm_max'], args.max_rpm, step))
+                    break
+                if step > 0 and stats['stall_frac'] > 0.9:
+                    stalls += 1
+                    if args.max_stall and stalls >= args.max_stall:
+                        bench.set_param('SERVO_ESCB_BTHR', 0)
+                        print('ABORT: no rotation at %.1f %% for %d steps' % (step, stalls))
+                        break
+                else:
+                    stalls = 0
+                print('  %5.1f %% : rpm %7.0f +-%5.0f (min %6.0f max %6.0f, n=%3d, stall %.0f%%)'
+                      '  %5.2f V %5.2f A'
+                      % (step, stats['rpm'], stats['rpm_stdev'], stats['rpm_min'],
+                         stats['rpm_max'], stats['n'], 100 * stats['stall_frac'],
+                         stats['voltage'], stats['current']))
+                out.write('%.2f,%.3f,%.3f,%.1f,%.1f,%d,%.3f\n' % (
+                    step, stats['voltage'], stats['current'], stats['rpm'],
+                    stats['rpm_stdev'], stats['n'], stats['stall_frac']))
                 out.flush()
-                rows.append((step, voltage, current, rpm))
+                rows.append((step, stats))
+
+        if args.down and rows:
+            print('down sweep for the hysteresis check (not written to the CSV)')
+            down = {}
+            for step in reversed([r[0] for r in rows if r[1] is not None]):
+                reason = bench.check_gates()
+                if reason:
+                    print('ABORT: %s' % reason)
+                    break
+                bench.set_param('SERVO_ESCB_BTHR', step)
+                bench.drain(args.settle)
+                bench.series.clear()
+                bench.drain(args.dwell)
+                stats = bench.summarise()
+                if stats is None:
+                    continue
+                down[step] = stats['rpm']
+            print('  throttle   up rpm   down rpm   delta')
+            for step, stats in rows:
+                if stats is None or step not in down:
+                    continue
+                delta = down[step] - stats['rpm']
+                print('  %5.1f %%  %8.0f  %8.0f  %+6.0f (%.1f%%)'
+                      % (step, stats['rpm'], down[step], delta,
+                         100.0 * delta / max(stats['rpm'], 1.0)))
     finally:
-        # Whatever happened, close the window and drop the throttle before leaving.
         bench.set_param('SERVO_ESCB_BTHR', 0)
         print('bench throttle returned to 0')
 
     print('CSV: %s' % csv_path)
-    if rows and all(math.isnan(r[3]) for r in rows):
-        print('no telemetry rows: check SERVO_ESCB_POLL/CAPS/POLES and that the ESC image answers')
+    if not any(r[1] is not None for r in rows):
+        print('no telemetry rows: check SERVO_ESCB_POLL/POLES and that the ESC answers')
         return 1
     return 0
 
