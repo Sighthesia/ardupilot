@@ -25,6 +25,8 @@ Safety gates, all of which abort the sweep and force the throttle to zero:
   - a STATUSTEXT at severity ERROR and above, or containing "failsafe"
   - battery below `--min-voltage`
   - rpm above `--max-rpm` (the bench build has no overspeed guard of its own)
+  - current above `--max-current`, which keeps the bench off the supply's
+    constant-current limit instead of sitting against it
   - a stall: rpm staying at zero with throttle applied
   - Ctrl-C
 
@@ -173,6 +175,7 @@ class Bench:
             'rpm_max': max(rpms),
             'stall_frac': sum(1 for r in rpms if r == 0) / len(rpms),
             'current': statistics.median([s[1] for s in self.series]),
+            'current_max': max(s[1] for s in self.series),
             'voltage': statistics.median([s[2] for s in self.series]),
         }
 
@@ -214,6 +217,9 @@ def main(argv) -> int:
     parser.add_argument('--min-voltage', type=float, default=20.0)
     parser.add_argument('--max-rpm', type=float, default=0.0,
                         help='abort above this rpm (0 disables); the bench image has no overspeed guard')
+    parser.add_argument('--max-current', type=float, default=0.0,
+                        help='abort above this current in amps (0 disables). Set it below the '
+                             'supply\'s limit so the bench never sits against it')
     parser.add_argument('--max-stall', type=int, default=3,
                         help='abort after this many steps that never leave zero rpm (0 disables)')
     parser.add_argument('--down', action='store_true',
@@ -298,6 +304,15 @@ def main(argv) -> int:
                     bench.set_param('SERVO_ESCB_BTHR', 0)
                     print('ABORT: %.0f rpm above --max-rpm %.0f at %.1f %%'
                           % (stats['rpm_max'], args.max_rpm, step))
+                    break
+                if args.max_current and stats['current_max'] > args.max_current:
+                    out.write('%.2f,%.3f,%.3f,%.1f,%.1f,%d,%.3f\n' % (
+                        step, stats['voltage'], stats['current'], stats['rpm'],
+                        stats['rpm_stdev'], stats['n'], stats['stall_frac']))
+                    out.flush()
+                    bench.set_param('SERVO_ESCB_BTHR', 0)
+                    print('ABORT: %.2f A above --max-current %.2f A at %.1f %%'
+                          % (stats['current_max'], args.max_current, step))
                     break
                 if step > 0 and stats['stall_frac'] > 0.9:
                     stalls += 1
