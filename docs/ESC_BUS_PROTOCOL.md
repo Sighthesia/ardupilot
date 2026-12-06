@@ -564,10 +564,10 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
 
 | 偏移 | 字段 | 说明 |
 |---|---|---|
-| 1 | `eeprom_version` | 布局版本，当前 4 |
+| 1 | `eeprom_version` | 本版 AI8051U 使用布局 2 |
 | 3-4 | `version.major/minor` | 固件版本 |
 
-其余字节可写，但 `tune[128]`（48..175）当前没有消费方，写入会被保存但不生效。
+AI8051U release 可写偏移为 17、19、20、22–28、30、37、44、184–186，其余偏移只读。184 为电芯数，185 为开环启动占空比上限（百分比），186 为节点地址。37 的单位为 `250 + 原始值` cV/节，44 的单位为 A。
 
 ### 5.4 约束
 
@@ -590,16 +590,9 @@ CTRL（任一格式）能表达 `ARM`，解码器按 TYPE 分派。
   擦除 4~6 ms 期间换相中断不执行，电机在转时必然失步。
 - **`SAVE` 会让该节点错过 4~6 个超帧**（8-O-1 下 6 ms 内只能发完约 4.5 个超帧）。
   飞控侧必须把这段时间内的 TEL 超时计入允许值，否则会误判该节点失联。
-- **只写单字节（`WRITE`）不需要停转**：30~40 µs 只丢 1 个周期，换相能容忍。
-  但为了行为可预测，仍建议在 `IDLE` 下改参数。
-- `SAVE` 之后必须回读校验：`read_flash_bin()` 比对 `eepromBuffer.buffer`，
-  不一致返回 status 5。
-- **中断不需要额外关闭**：手册 20.2（p.590）只说“主循环和中断代码中**都有**
-  使用 IAP 时才必须关中断”。本协议只在主环调用 IAP，所以不用动 `EA`。
-- **一次只能有一个节点在配置**：飞控侧必须串行化，等 PARAM_RSP 或超时
-  （20 ms）再发下一个。配置期间 CTRL 照常发送（不影响 1 kHz 环）。
-- 配置不是原子的：一次 `WRITE` 只改 1 字节。改 `motor_kv` 这种会影响
-  `low_rpm_level` 的参数后，电调侧在收到 `RELOAD` 或下一次 `SAVE` 时重算派生量。
+- `WRITE` 校验并暂存一个字节。解锁期间、已解锁或电机运行时，拒绝 `WRITE`、`SAVE`、`RELOAD`。
+- `SAVE` 将暂存页写入另一独立扇区并逐字节回读校验，失败返回 status 5。读取暂存值可用 `READ`，`RELOAD` 丢弃未保存的修改。已保存的配置在电调下次上电时生效。
+- 配置时总线上只保留一个主机。直连使用 `tools/escbus/configure.py`，暂停飞控发送并保留 TX 上拉，逐个节点、逐条请求配置。主机至少等待 100 ms 的 SAVE 响应。
 
 > **`IAP_TPS` 必须正确**，否则上述时间是错的。手册 20.1：
 > `IAP_TPS = 系统工作频率 / 1 MHz`。本机 40 MHz，
@@ -841,10 +834,7 @@ update_telem_data(esc_index, data, mask);
    Define 必须保持为空**（见 AGENTS.md 的安全闸门），所以只能改
    `targets.h`，或在 BenchRun target 的 Define 末尾追加。
 
-2. **运行期**：EEPROM 的 `input_type` 必须是 `SERIAL_IN`（3）。
-   当前没有实现参数写入通道（§5 的 PARAM_REQ），所以只能用
-   `firmware/Src/bench_run.c` 的设置页或 STC-ISP 以外的工具写 EEPROM。
-   详见 `docs/FLASHING.md` §5（EEPROM 区必须为 0）。
+2. **运行期**：release 固定使用 `SERIAL_IN`（3），电机和保护设置经 §5 的配置通道维护。IAP 地址空间见电调仓库 `docs/FLASHING.md` §5。
 
 #### 为 1 时改变的行为
 
@@ -980,10 +970,10 @@ CTRL 320 µs、TEL 440 µs、总占用 760 µs。
 | CTRL disarmed | `B5 EB 41 0F 11 08 00 00 00 00 00 00 00 00 03 D3` | 16 | 352 µs |
 | TEL nominal node3 | `B5 EB 42 30 20 0E 00 00 10 39 30 7E 04 90 06 2A 78 00 00 10 99 3A` | 22 | 484 µs |
 | TEL faulted node3 | `B5 EB 42 30 21 0E 26 00 04 00 00 00 00 DC 05 5F 00 07 00 11 4F 59` | 22 | 484 µs |
-| PARAM_REQ read motor_kv | `B5 EB 43 03 30 05 00 02 00 00 00 55 7E` | 13 | 286 µs |
-| PARAM_RSP read ok | `B5 EB 44 30 31 06 00 02 00 00 2A 00 C7 90` | 14 | 308 µs |
-| PARAM_REQ write motor_kv=43 | `B5 EB 43 03 32 05 01 02 00 2B 00 45 D0` | 13 | 286 µs |
-| PARAM_RSP refused (armed) | `B5 EB 44 30 33 06 01 02 03 00 2A 00 96 4A` | 14 | 308 µs |
+| PARAM_REQ read motor_kv | `B5 EB 43 03 30 05 00 1A 00 00 00 CB 1A` | 13 | 286 µs |
+| PARAM_RSP read ok | `B5 EB 44 30 31 06 00 1A 00 2A 00 00 69 CD` | 14 | 308 µs |
+| PARAM_REQ write motor_kv=43 | `B5 EB 43 03 32 05 01 1A 00 2B 00 DB B4` | 13 | 286 µs |
+| PARAM_RSP refused (armed) | `B5 EB 44 30 33 06 01 1A 03 2A 00 00 38 17` | 14 | 308 µs |
 | PARAM_REQ save | `B5 EB 43 03 34 05 02 00 00 00 00 3D 53` | 13 | 286 µs |
 | NODE_CMD set address 4 | `B5 EB 45 0F 40 04 01 04 00 00 4C DB` | 12 | 264 µs |
 | NODE_ACK set address 4 | `B5 EB 47 40 41 04 01 00 04 00 C1 DC` | 12 | 264 µs |
