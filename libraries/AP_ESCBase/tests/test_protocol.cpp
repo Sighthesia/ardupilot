@@ -220,10 +220,18 @@ int main()
     bench.bench_until_us = 3000100;
     memset(out, 255, sizeof(out));
     bench_payload(bench, 101, false, false, out);
-    CHECK(out[6] == 1 && out[7] == 0);
+    // Every slot is zeroed but the poll byte is whatever the policy decided:
+    // clearing it is what silenced telemetry for the whole bench window.
+    CHECK(out[6] == 1 && out[7] == 255);
     for (unsigned i = 0; i < 6; i++) {
         CHECK(out[i] == 0);
     }
+    // The poll byte survives the bench override: clearing it silenced telemetry
+    // for the whole window, which is exactly when it is needed.
+    memset(out, 0, sizeof(out));
+    out[7] = 4;
+    bench_payload(bench, 102, false, false, out);
+    CHECK(out[7] == 4 && out[6] == 1 && out[2] == 0);
     memset(out, 0, sizeof(out));
     bench_payload(bench, 3000100, false, false, out);
     CHECK(out[6] == 0);
@@ -246,7 +254,7 @@ int main()
     CHECK(out[6] == 1);
     CHECK(out[2] == 128);
     CHECK(out[0] == 0 && out[1] == 0 && out[3] == 0 && out[4] == 0 && out[5] == 0);
-    CHECK(out[7] == 0);
+    CHECK(out[7] == 255);   // poll untouched, see above
     // An unnamed node (0) or one past the end keeps the payload all-zero.
     bench.bench_node = 0;
     bench.bench_throttle = 200;

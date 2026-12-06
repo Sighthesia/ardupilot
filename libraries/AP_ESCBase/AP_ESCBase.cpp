@@ -65,6 +65,15 @@ volatile uint8_t escbase_last_rx_raw[32];
 volatile uint32_t escbase_last_payload_src;
 volatile uint32_t escbase_last_payload_len;
 
+// What the producer published for the next control frame. Without these, a
+// bench window that refused to open and one that opened but was ignored by the
+// peer look identical from outside.
+volatile uint32_t escbase_bench_until_us;
+volatile uint32_t escbase_bench_node;
+volatile uint32_t escbase_bench_throttle;
+volatile uint32_t escbase_permitted;
+volatile uint32_t escbase_slots;
+
 const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Param: POLL
     // @DisplayName: ESC Bus telemetry polling
@@ -248,6 +257,12 @@ void AP_ESCBase::update()
         }
     }
     next.permitted &= have_output;
+    escbase_permitted = next.permitted ? 1 : 0;
+    escbase_bench_until_us = next.bench_until_us;
+    escbase_bench_node = next.bench_node;
+    escbase_bench_throttle = next.bench_throttle;
+    escbase_slots = uint32_t(next.slots[0]) | (uint32_t(next.slots[1]) << 8) |
+                    (uint32_t(next.slots[2]) << 16) | (uint32_t(next.slots[3]) << 24);
     {
         WITH_SEMAPHORE(_sem);
         if (_suppress_push) {

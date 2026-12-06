@@ -289,11 +289,16 @@ inline void bench_payload(const Snapshot &s, uint32_t now, bool vehicle_armed,
     if (s.bench_until_us && int32_t(s.bench_until_us - now) > 0 &&
         s.generation && uint32_t(now - s.produced_us) < OUTPUT_TIMEOUT_US &&
         !vehicle_armed && !inhibit) {
+        // The poll byte is not ours to clear: it was decided by the safety
+        // policy, and clearing it would silence every reply for the length of
+        // the window - the bench run would ramp a motor it cannot measure.
+        const uint8_t poll = out[7];
         memset(out, 0, 8);
         if (s.bench_node >= 1 && s.bench_node <= NODE_COUNT) {
             out[s.bench_node - 1] = s.bench_throttle;
         }
         out[6] = 1;
+        out[7] = poll;
     }
 }
 
