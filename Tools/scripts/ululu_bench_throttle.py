@@ -226,6 +226,17 @@ def main(argv) -> int:
                              'supply\'s limit so the bench never sits against it')
     parser.add_argument('--max-stall', type=int, default=3,
                         help='abort after this many steps that never leave zero rpm (0 disables)')
+    parser.add_argument('--ramp', action='store_true',
+                        help='sweep continuously instead of in steps: raise the throttle at '
+                             '--ramp-rate percent per second and record a time series. AM32 runs '
+                             'its own start ramp, so a jump can leave it in a failed-start loop '
+                             'where a smooth climb gets the motor going')
+    parser.add_argument('--ramp-start', type=float, default=0.0)
+    parser.add_argument('--ramp-end', type=float, default=100.0)
+    parser.add_argument('--ramp-rate', type=float, default=10.0, help='percent per second')
+    parser.add_argument('--ramp-step', type=float, default=1.0, help='percent per command')
+    parser.add_argument('--hold', type=float, default=0.0,
+                        help='seconds to hold the final throttle of a ramp')
     parser.add_argument('--down', action='store_true',
                         help='repeat the staircase downwards and report the up/down difference')
     parser.add_argument('--guard', action='store_true', help='print state only, write nothing')
@@ -271,6 +282,9 @@ def main(argv) -> int:
     if bench.params.get('SERVO_ESCB_POLES', 0) == 0:
         print('SERVO_ESCB_POLES is 0: rpm will stay zero, set the motor pole count first')
         return 1
+
+    if args.ramp:
+        return run_ramp(bench, args)
 
     steps = parse_steps(args.steps, args.step_pct)
     print('staircase %s' % (steps[:3] + ['...'] + steps[-2:] if len(steps) > 6 else steps))
@@ -374,6 +388,86 @@ def main(argv) -> int:
     if not any(r[1] is not None for r in rows):
         print('no telemetry rows: check SERVO_ESCB_POLL/POLES and that the ESC answers')
         return 1
+    return 0
+
+
+def run_ramp(bench: Bench, args: argparse.Namespace) -> int:
+    """Raise the throttle continuously, recording a time series as it goes."""
+    bench.request_telemetry_rate(args.rate)
+    if not bench.set_param('SERVO_ESCB_BNOD', args.node):
+        return 1
+    if not bench.set_param('SERVO_ESCB_BTHR', 0):
+        return 1
+    print('arming bench window at 0 %% for node %d' % args.node)
+    if not bench.set_param('SERVO_ESCB_TEST', 1):
+        return 1
+    bench.drain(2.0)
+
+    csv_path = Path(args.csv % args.node if '%' in args.csv else args.csv)
+    rows = []
+    interval = args.ramp_step / max(args.ramp_rate, 0.1)
+    percent = args.ramp_start
+    start = time.monotonic()
+    print('ramp %.0f -> %.0f %% at %.1f %%/s (%.2f s per %.1f %% step)'
+          % (args.ramp_start, args.ramp_end, args.ramp_rate, interval, args.ramp_step))
+    try:
+        with csv_path.open('w', encoding='utf-8') as out:
+            out.write('time_s,throttle,voltage_V,current_A,rpm\n')
+            while percent <= args.ramp_end + 1e-6:
+                reason = bench.check_gates()
+                if reason:
+                    print('ABORT: %s' % reason)
+                    break
+                if not bench.set_param('SERVO_ESCB_BTHR', round(percent)):
+                    break
+                step_end = time.monotonic() + interval
+                while time.monotonic() < step_end:
+                    bench.series.clear()
+                    bench.drain(min(0.05, max(step_end - time.monotonic(), 0.01)))
+                    for rpm, current, voltage in bench.series:
+                        now = time.monotonic() - start
+                        if args.max_current and current > args.max_current:
+                            out.write('%.3f,%.1f,%.3f,%.3f,%.0f\n'
+                                      % (now, percent, voltage, current, rpm))
+                            out.flush()
+                            bench.set_param('SERVO_ESCB_BTHR', 0)
+                            print('ABORT: %.2f A above --max-current %.2f A at %.1f %%'
+                                  % (current, args.max_current, percent))
+                            return 0
+                        if args.max_rpm and rpm > args.max_rpm:
+                            bench.set_param('SERVO_ESCB_BTHR', 0)
+                            print('ABORT: %.0f rpm above --max-rpm %.0f at %.1f %%'
+                                  % (rpm, args.max_rpm, percent))
+                            return 0
+                        rows.append((now, percent, voltage, current, rpm))
+                        out.write('%.3f,%.1f,%.3f,%.3f,%.0f\n'
+                                  % (now, percent, voltage, current, rpm))
+                out.flush()
+                percent += args.ramp_step
+            if args.hold > 0:
+                print('holding %.1f %% for %.0f s' % (args.ramp_end, args.hold))
+                hold_end = time.monotonic() + args.hold
+                while time.monotonic() < hold_end:
+                    bench.series.clear()
+                    bench.drain(0.05)
+                    for rpm, current, voltage in bench.series:
+                        out.write('%.3f,%.1f,%.3f,%.3f,%.0f\n'
+                                  % (time.monotonic() - start, args.ramp_end,
+                                     voltage, current, rpm))
+                    out.flush()
+    finally:
+        bench.set_param('SERVO_ESCB_BTHR', 0)
+        print('bench throttle returned to 0')
+
+    print('CSV: %s (%d samples)' % (csv_path, len(rows)))
+    moving = [r for r in rows if r[4] > 500]
+    if moving:
+        print('first sample above 500 rpm: %.1f %% at t=%.1f s (%.0f rpm)'
+              % (moving[0][1], moving[0][0], moving[0][4]))
+        print('throttle range with rotation: %.1f .. %.1f %%'
+              % (min(r[1] for r in moving), max(r[1] for r in moving)))
+    else:
+        print('the motor never exceeded 500 rpm during the ramp')
     return 0
 
 

@@ -32,6 +32,10 @@ private:
     AP_Int8 _btmo;
     AP_Int8 _fmt;
     AP_Int8 _pgap;
+    // Configuration bridge: leaves the port to MAVLink SERIAL_CONTROL and
+    // suppresses every control frame, so the wire has exactly one writer.
+    AP_Int8 _pass;
+    AP_Int8 _force;
     // Latched by the worker on its first pass. Reading the parameter on every
     // slot would let a stray parameter write change the wire format in flight.
     bool _compact = false;

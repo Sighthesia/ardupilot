@@ -73,6 +73,10 @@ volatile uint32_t escbase_bench_node;
 volatile uint32_t escbase_bench_throttle;
 volatile uint32_t escbase_permitted;
 volatile uint32_t escbase_slots;
+// The eight payload bytes the worker assembled for the control frame that is
+// about to go on the wire. Without this, "the producer published a bench
+// throttle" and "the frame carried it" cannot be told apart from outside.
+volatile uint8_t escbase_last_tx[8];
 
 const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Param: POLL
@@ -139,7 +143,20 @@ const AP_Param::GroupInfo AP_ESCBase::var_info[] = {
     // @Range: 1 32
     // @Units: frames
     // @User: Advanced
-    AP_GROUPINFO("PGAP", 9, AP_ESCBase, _pgap, 1),
+    // @Param: PASS
+    // @DisplayName: ESC Bus configuration bridge
+    // @Description: Stops the control loop and leaves SERIAL3 open at its ESC Bus framing (500000 8O1) for MAVLink SERIAL_CONTROL, so an ESC can be configured through the flight controller when its CN3 pins are not reachable. While this is 1 no control frames are sent, so the ESC's 100 ms link timeout stops the motor: use it disarmed only, and set it back to 0 afterwards.
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Advanced
+    AP_GROUPINFO("PASS", 10, AP_ESCBase, _pass, 0),
+
+    // @Param: FORCE
+    // @DisplayName: ESC Bus bench window force
+    // @Description: Bench only. While 1 and the vehicle stays disarmed the bench window is refreshed every loop instead of expiring, so a single write cannot be lost to the one-shot handshake. Ignored when armed, on emergency stop, or when the safety switch reports disarmed.
+    // @Values: 0:Disabled,1:Force window open while disarmed
+    // @User: Advanced
+    AP_GROUPINFO("FORCE", 11, AP_ESCBase, _force, 0),
+
     AP_GROUPEND
 };
 
@@ -218,6 +235,11 @@ void AP_ESCBase::update()
     if (hal.util->get_soft_armed() || SRV_Channels::get_emergency_stop() ||
         hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED) {
         _test_until_us = 0;
+    } else if (_force.get() != 0) {
+        /* Sticky bench window: the one-shot SERVO_ESCB_TEST handshake proved
+         * unreliable on this link (single writes were dropped and the window
+         * only opened when the parameter was written hundreds of times). */
+        _test_until_us = next.produced_us + 1000000U;
     }
     next.bench_until_us = _test_until_us;
     // A bench throttle is only ever published while disarmed; arming wins over
@@ -299,6 +321,16 @@ void AP_ESCBase::thread()
     ESCBus::Snapshot snapshot;
     ESCBus::Cadence cadence;
     while (true) {
+        // Configuration bridge: the port keeps its ESC Bus framing but nothing
+        // is transmitted, and nothing is read here either, so MAVLink
+        // SERIAL_CONTROL has the wire to itself. The ESC therefore sees no
+        // control frame and its link timeout stops it, which is why this is a
+        // disarmed-only mode.
+        if (_pass.get() != 0) {
+            _parser.reset();
+            hal.scheduler->delay(5);
+            continue;
+        }
         if (_sem.take_nonblocking()) {
             snapshot = _snapshot;
             _sem.give();
@@ -323,6 +355,7 @@ void AP_ESCBase::thread()
                 ESCBus::bench_payload(snapshot, now, hal.util->get_soft_armed(),
                     SRV_Channels::get_emergency_stop() ||
                     hal.util->safety_switch_state() == AP_HAL::Util::SAFETY_DISARMED, payload);
+                memcpy((void *)escbase_last_tx, payload, sizeof(escbase_last_tx));
                 if (poll) {
                     escbase_poll_frames++;
                 }

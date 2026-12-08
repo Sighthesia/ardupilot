@@ -34,14 +34,22 @@ void RCOutput::init() {
         Cy_TCPWM_PWM_Init(TCPWM0, rcout_list[a]->tcpwm_counter, &pwmConfig);
 
         /*
-          Assign a per-channel divider. Divider 0 is already used by the
-          FreeRTOS tick timer (Scheduler::init), and a divider can only feed
-          one peripheral: assigning 0 here would steal the tick's clock and
-          stop the scheduler.
+          Deliberately no divider assignment here.
+
+          This part has eight 8-bit dividers and this board already spends all
+          of them: the FreeRTOS tick on 0, SCB0 (SERIAL0) on 1, SCB5 on 2, SCB9
+          on 3, SCB3 (ESC bus) on 4, SCB2 on 5, SCB4 on 6, SCB8 on 7. Handing
+          divider 1 to the first PWM channel took it away from SCB0, which then
+          ran without a clock: its TX FIFO filled with 73 bytes that never
+          drained and the console went silent, surviving neither a reset nor a
+          power cycle. Assigning a divider to one peripheral removes it from
+          whichever peripheral held it, and infineon_init_clock() cannot report
+          the failure because CY_ASSERT compiles out under NDEBUG.
+
+          The PWM outputs are unused on this board - the motors are driven over
+          the ESC bus - so the channels are left on whatever they inherited.
          */
-        Cy_SysClk_PeriPclkAssignDivider((en_clk_dst_t)rcout_list[a]->divider,
-                                        CY_SYSCLK_DIV_8_BIT,
-                                        RCOUT_CLOCK_DIVIDER_BASE + a);
+        (void)a;
 
         channel_states[a].period = 2500;
         channel_states[a].counter = 500;
